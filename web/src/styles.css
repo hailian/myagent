@@ -231,3 +231,57 @@ button.ghost { background: var(--panel-2); color: var(--text); border: 1px solid
 .kb-hit pre { margin: 0; font-size: 12px; white-space: pre-wrap; max-height: 140px; overflow: auto; }
 .banner-ok { padding: 8px 12px; background: rgba(63, 185, 112, 0.12); color: var(--green); border-radius: 8px; margin-bottom: 10px; }
 button.ghost.danger { color: var(--red); border-color: var(--red); }
+
+/* ───────── markdown 与思考折叠 ───────── */
+.markdown-body { line-height: 1.6; overflow-wrap: break-word; }
+.markdown-body h1, .markdown-body h2, .markdown-body h3 { font-size: 1.05em; margin: 0.5em 0 0.3em; }
+.markdown-body p { margin: 0.35em 0; }
+.markdown-body ul, .markdown-body ol { margin: 0.35em 0; padding-left: 1.4em; }
+.markdown-body li { margin: 0.15em 0; }
+.markdown-body code {
+  background: rgba(79, 140, 255, 0.12);
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 0.92em;
+  font-family: ui-monospace, monospace;
+}
+.markdown-body pre {
+  background: rgba(0, 0, 0, 0.25);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  margin: 0.4em 0;
+}
+.markdown-body pre code { background: transparent; padding: 0; }
+.markdown-body table { border-collapse: collapse; margin: 0.4em 0; font-size: 0.92em; }
+.markdown-body th, .markdown-body td { border: 1px solid var(--border); padding: 4px 8px; }
+.markdown-body blockquote {
+  border-left: 3px solid var(--accent);
+  margin: 0.4em 0;
+  padding: 2px 10px;
+  color: var(--muted);
+}
+.markdown-body hr { border: none; border-top: 1px solid var(--border); margin: 0.6em 0; }
+
+details.reasoning { margin-bottom: 8px; }
+details.reasoning summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  list-style: none;
+}
+details.reasoning summary::before { content: "▸ "; }
+details.reasoning[open] summary::before { content: "▾ "; }
+.reasoning-body {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-left: 3px solid var(--amber);
+  color: var(--muted);
+  font-size: 12px;
+  background: rgba(217, 165, 63, 0.06);
+  border-radius: 6px;
+  white-space: pre-wrap;
+  max-height: 260px;
+  overflow-y: auto;
+}

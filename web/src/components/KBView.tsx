@@ -69,8 +69,7 @@ export function KBView() {
 
   const search = async () => {
     if (!query.trim() || busy) return;
-    setBusy("search");
-    setMessage(null);
+    setBusy("search");  // 保留操作成功提示，不被检索流程覆盖
     try {
       const { results } = await api.kbSearch(query, null, 5); // 跨全部知识库
       setHits(results);
@@ -106,7 +105,11 @@ export function KBView() {
             ref={fileInputRef}
             type="file"
             accept={ACCEPT}
-            onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+            onChange={(event) => {
+              const picked = event.target.files?.[0] ?? null;
+              setFile(picked);
+              if (picked) setFileTitle(picked.name.replace(/\.[^.]+$/, ""));  // 默认标题=去扩展名文件名
+            }}
           />
           <input
             value={fileTitle}

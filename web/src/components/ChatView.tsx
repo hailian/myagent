@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import DOMPurify from "dompurify";
+import { marked } from "marked";
 import {
   api,
   streamChat,
@@ -7,6 +9,12 @@ import {
   type MessageInfo,
   type SessionInfo,
 } from "../api";
+
+marked.setOptions({ breaks: true, gfm: true });
+
+function renderMarkdown(content: string): string {
+  return DOMPurify.sanitize(marked.parse(content, { async: false }) as string);
+}
 
 interface ChatMessage {
   role: "user" | "assistant" | "tool";
@@ -30,6 +38,8 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
   const [approval, setApproval] = useState<{ runId: string; toolCallId: string; tool: string; args: string } | null>(null);
   const [error, setError] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const runIdRef = useRef<string>("");
 
   const refreshSessions = useCallback(async () => {
     const { sessions } = await api.sessions();
@@ -62,6 +72,8 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     setError("");
     setBusy(true);
     setInput("");
+    const controller = new AbortController();
+    abortRef.current = controller;
     const stream: ChatMessage[] = [];
     setLive([{ role: "user", content }]);
     let pending: { runId: string; toolCallId: string; tool: string; args: string } | null = null;
@@ -69,8 +81,10 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
       await streamChat(
         { content, session_id: activeId || undefined, agent },
         {
+          signal: controller.signal,
           onEvent: (event) => {
             const { type, data, runId } = event;
+            if (runId && !runIdRef.current) runIdRef.current = runId;
             if (type === "reasoning.delta" && data.text) {
               const last = stream[stream.length - 1];
               if (last && last.role === "assistant") last.reasoning = (last.reasoning || "") + data.text;
@@ -120,9 +134,24 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      abortRef.current = null;
       setLive([]);
       setApproval(null);
       setBusy(false);
+    }
+  };
+
+  const stopRun = async () => {
+    abortRef.current?.abort();
+    if (runIdRef.current) {
+      await api.cancel(runIdRef.current).catch(() => undefined);
+    }
+    setBusy(false);
+    setApproval(null);
+    await refreshSessions().catch(() => undefined);
+    if (activeId) {
+      const { session } = await api.session(activeId).catch(() => ({ session: null }));
+      if (session) setMessages(session.messages || []);
     }
   };
 
@@ -198,7 +227,12 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
               </option>
             ))}
           </select>
-          {busy && <span style={{ color: "var(--muted)" }}>运行中…</span>}
+          {busy && (
+            <>
+              <span style={{ color: "var(--muted)" }}>运行中…</span>
+              <button className="ghost" onClick={stopRun}>■ 停止</button>
+            </>
+          )}
         </div>
         <div className="messages">
           {messages.map((message) => (
@@ -282,8 +316,17 @@ function MessageBubble(props: {
   return (
     <div className={`msg ${props.role}`}>
       {props.agentTag && <div className="agent-tag">{props.agentTag}</div>}
-      {props.reasoning && <div className="reasoning">💭 {props.reasoning}</div>}
-      {props.content}
+      {props.reasoning && (
+        <details className="reasoning">
+          <summary>💭 思考过程（点击展开）</summary>
+          <div className="reasoning-body">{props.reasoning}</div>
+        </details>
+      )}
+      {props.role === "assistant" ? (
+        <div className="markdown-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(props.content || "") }} />
+      ) : (
+        props.content
+      )}
       {props.citations && props.citations.length > 0 && (
         <div className="citations">
           来源：
