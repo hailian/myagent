@@ -7,25 +7,36 @@ clear error instead of crashing ingestion.
 from __future__ import annotations
 
 import html
+import logging
 import re
 from pathlib import Path
+from typing import Any
 
 from ..errors import RetrievalError
+
+logger = logging.getLogger(__name__)
 
 MAX_DOCUMENT_CHARS = 2_000_000  # ~500K tokens; bigger files should be split upstream
 
 _MARKDOWN_NOISE = re.compile(r"<[^>]+>|\{[^}]{0,80}\}")
 
 
-def parse_file(path: Path | str) -> tuple[str, list[tuple[int, int, int]] | None]:
-    """Parse a file into text plus an optional (start, end, page) offset map."""
+def parse_file(
+    path: Path | str, ocr: Any | None = None
+) -> tuple[str, list[tuple[int, int, int]] | None]:
+    """Parse a file into text plus an optional (start, end, page) offset map.
+
+    ``ocr`` is an :class:`~myagent.config.OCRSettings`; when the PDF's text
+    layer is (nearly) empty, the OCR fallback renders pages and runs
+    PP-OCRv6-small instead.
+    """
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix in (".txt", ".md", ".markdown", ".rst", ""):
         text = path.read_text(encoding="utf-8", errors="replace")
         return _clean(text), None
     if suffix == ".pdf":
-        return _parse_pdf(path)
+        return _parse_pdf(path, ocr)
     if suffix in (".docx",):
         return _parse_docx(path)
     if suffix in (".html", ".htm"):
@@ -35,13 +46,15 @@ def parse_file(path: Path | str) -> tuple[str, list[tuple[int, int, int]] | None
     raise RetrievalError(f"unsupported file type '{suffix}' for knowledge ingestion")
 
 
-def parse_bytes(data: bytes, filename: str) -> tuple[str, list[tuple[int, int, int]] | None]:
+def parse_bytes(
+    data: bytes, filename: str, ocr: Any | None = None
+) -> tuple[str, list[tuple[int, int, int]] | None]:
     """Parse uploaded bytes by filename extension (API uploads)."""
     import tempfile
 
     suffix = Path(filename).suffix.lower()
     if suffix == ".pdf":
-        return _parse_pdf_bytes(data)
+        return _parse_pdf_bytes(data, ocr)
     if suffix == ".docx":
         return _parse_docx_bytes(data)
     with tempfile.NamedTemporaryFile(suffix=suffix or ".txt", delete=False) as handle:
@@ -62,7 +75,7 @@ def _clean(text: str) -> str:
     return text.strip()[:MAX_DOCUMENT_CHARS]
 
 
-def _parse_pdf(path: Path) -> tuple[str, list[tuple[int, int, int]] | None]:
+def _parse_pdf(path: Path, ocr: Any | None = None) -> tuple[str, list[tuple[int, int, int]] | None]:
     try:
         from pypdf import PdfReader
     except ImportError as exc:  # pragma: no cover
@@ -79,17 +92,47 @@ def _parse_pdf(path: Path) -> tuple[str, list[tuple[int, int, int]] | None]:
         page_map.append((offset, offset + len(page_text) + 1, number))
         parts.append(page_text)
         offset += len(page_text) + 1  # +1 for the join newline
-    return _clean("\n".join(parts)), page_map
+    text = _clean("\n".join(parts))
+    if ocr is not None and _should_ocr(text, ocr):
+        return _parse_pdf_with_ocr(path, ocr)
+    return text, page_map
 
 
-def _parse_pdf_bytes(data: bytes) -> tuple[str, list[tuple[int, int, int]] | None]:
+def _should_ocr(text: str, ocr: Any) -> bool:
+    mode = getattr(ocr, "enabled", "auto")
+    if mode == "off":
+        return False
+    if mode == "always":
+        return True
+    return len(text.strip()) < getattr(ocr, "min_text_chars", 30)
+
+
+def _parse_pdf_with_ocr(path: Path, ocr: Any) -> tuple[str, list[tuple[int, int, int]] | None]:
+    """Render pages (pymupdf) and run PP-OCRv6-small over them."""
+    try:
+        from .ocr_ppocrv6 import get_ocr
+    except ImportError as exc:  # pragma: no cover - onnxruntime/pymupdf/cv2 missing
+        raise RetrievalError(
+            "扫描版 PDF 需要 OCR 支持：pip install 'myagent[ocr]'（onnxruntime/pymupdf/opencv）"
+        ) from exc
+    model_dir = getattr(ocr, "model_dir", None) or Path("data/models/ppocrv6")
+    pipeline = get_ocr(
+        model_dir,
+        dpi=getattr(ocr, "dpi", 200),
+        max_pages=getattr(ocr, "max_pages", 50),
+    )
+    logger.info("PDF '%s' has no usable text layer; running PP-OCRv6 small OCR", path.name)
+    return pipeline.recognize_pdf(path)
+
+
+def _parse_pdf_bytes(data: bytes, ocr: Any | None = None) -> tuple[str, list[tuple[int, int, int]] | None]:
     import tempfile
 
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as handle:
         handle.write(data)
         temp_path = Path(handle.name)
     try:
-        return _parse_pdf(temp_path)
+        return _parse_pdf(temp_path, ocr)
     finally:
         temp_path.unlink(missing_ok=True)
 

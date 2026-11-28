@@ -33,7 +33,9 @@ class KnowledgeService:
         metrics: Any | None = None,
         vector_weight: float = 1.0,
         lexical_weight: float = 1.0,
+        ocr: Any | None = None,
     ) -> None:
+        self.ocr = ocr
         self.store = store
         self.embedder = embedder
         self.retriever = HybridRetriever(metrics=metrics, vector_weight=vector_weight, lexical_weight=lexical_weight)
@@ -123,7 +125,7 @@ class KnowledgeService:
     ) -> Document:
         self._require_write(principal)
         path = Path(path)
-        text, page_map = await _to_thread(parse_file, path)
+        text, page_map = await _to_thread(parse_file, path, self.ocr)
         if not text.strip():
             raise RetrievalError(f"'{path.name}' contains no extractable text")
         resolved_title = title or guess_title(path, text)
@@ -168,7 +170,7 @@ class KnowledgeService:
         principal: Principal | None = None,
     ) -> Document:
         self._require_write(principal)
-        text, page_map = await _to_thread(parse_bytes, data, filename)
+        text, page_map = await _to_thread(parse_bytes, data, filename, self.ocr)
         if not text.strip():
             raise RetrievalError(f"'{filename}' contains no extractable text")
         resolved_title = title or guess_title(filename, text)
@@ -264,6 +266,14 @@ class KnowledgeService:
             raise PermissionDeniedError("knowledge ingestion requires 'kb:write'")
 
 
+def ocr_settings(settings: Any) -> Any:
+    """OCRSettings with model_dir defaulted to <data_dir>/models/ppocrv6."""
+    ocr = settings.ocr
+    if getattr(ocr, "model_dir", None) is None:
+        ocr.model_dir = Path(settings.data_dir) / "models" / "ppocrv6"
+    return ocr
+
+
 def build_knowledge(settings: Any, embedder: Any, llm: Callable[..., Any] | None = None) -> KnowledgeService:
     """Assemble the service from Settings (SQLite store under data_dir)."""
     store = VectorStore(Path(settings.data_dir) / "knowledge.db")
@@ -274,6 +284,7 @@ def build_knowledge(settings: Any, embedder: Any, llm: Callable[..., Any] | None
         reranker=reranker,
         vector_weight=1.0,
         lexical_weight=1.0,
+        ocr=ocr_settings(settings),
     )
 
 

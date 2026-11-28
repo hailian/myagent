@@ -8,6 +8,7 @@ reorders the fused candidates when accuracy matters more than latency.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections.abc import Callable
@@ -17,6 +18,8 @@ from typing import Any
 import numpy as np
 
 from ..utils import truncate_text
+
+logger = logging.getLogger(__name__)
 
 try:  # jieba is optional but much better for Chinese
     import jieba
@@ -168,11 +171,22 @@ class HybridRetriever:
             return []
         # lexical leg
         lexical = self.bm25.search(query, top_k=candidate_k)
-        # semantic leg
+        # semantic leg — chunks embedded with a *different* model (dimension
+        # mismatch) must not poison the stack; they simply drop out of the
+        # vector leg and remain reachable through the BM25 leg.
         vector: list[tuple[str, float]] = []
         embedded = [chunk for chunk in chunks if chunk.embedding is not None]
+        query_vec = embedder  # already a vector when caller pre-embedded
+        expected_dim = int(query_vec.shape[0])
+        mismatched = sum(1 for c in embedded if int(c.embedding.shape[0]) != expected_dim)
+        if mismatched:
+            logger.warning(
+                "skipping %d chunk(s) embedded with a different model (dim != %d); "
+                "re-ingest the affected documents to restore vector recall",
+                mismatched, expected_dim,
+            )
+        embedded = [chunk for chunk in embedded if int(chunk.embedding.shape[0]) == expected_dim]
         if embedded:
-            query_vec = embedder  # already a vector when caller pre-embedded
             matrix = np.stack([chunk.embedding for chunk in embedded])
             sims = cosine_similarity_rows(query_vec, matrix)
             order = np.argsort(-sims)[:candidate_k]

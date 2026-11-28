@@ -32,6 +32,9 @@ dependencies = [
 rag = ["pypdf>=4.0", "python-docx>=1.1", "beautifulsoup4>=4.12", "jieba>=0.42"]
 # Local embedding models via ONNX (no torch): e.g. BAAI/bge-small-zh-v1.5
 localembed = ["fastembed>=0.9"]
+# 扫描版 PDF 的 OCR 回退：官方 PP-OCRv6 small ONNX 权重 + onnxruntime（纯 CPU，
+# 无 paddle 运行时），页面栅格化用 pymupdf，DB 后处理用 OpenCV
+ocr = ["onnxruntime>=1.17", "pymupdf>=1.24", "opencv-python-headless>=4.8", "pyyaml>=6.0"]
 # Libraries made available inside the data-analysis sandbox.
 data = ["pandas>=2.0", "matplotlib>=3.8"]
 postgres = ["asyncpg>=0.29"]

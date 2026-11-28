@@ -96,6 +96,36 @@ def test_parse_rejects_unknown_type(tmp_path: Path):
         parse_file(path)  # unknown extension rejected without reading
 
 
+def _ocr_model_available() -> bool:
+    """PP-OCRv6 small ONNX 权重已下载到 data/models 时才跑 OCR 测试（首次由脚本下载）。"""
+
+    probe = Path("data/models/ppocrv6/det.onnx")
+    return probe.exists()
+
+
+def _make_scanned_pdf(tmp_path: Path, pages: list[str]) -> Path:
+    """构造"扫描版"PDF：每页是一张文字位图，没有文本层（OCR 测试素材）。"""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from PIL import Image
+
+    plt.rcParams["font.family"] = "Noto Serif CJK SC"  # 否则中文变豆腐块，OCR 只能识别出方块
+
+    images = []
+    for page_text in pages:
+        fig = plt.figure(figsize=(8.27, 11.69), dpi=110)
+        fig.text(0.1, 0.9, page_text, fontsize=13, va="top", wrap=True)
+        canvas_path = tmp_path / "page.png"
+        plt.savefig(canvas_path, format="png")
+        plt.close(fig)
+        images.append(Image.open(canvas_path).convert("RGB"))
+    path = tmp_path / "scanned.pdf"
+    images[0].save(path, save_all=True, append_images=images[1:], resolution=110)
+    return path
+
+
 def _make_pdf(tmp_path: Path, pages: list[str]) -> Path:
     """matplotlib PdfPages (data extra) 生成真实的多页含文本 PDF。"""
     import matplotlib
@@ -135,6 +165,49 @@ def test_parse_html_strips_scripts(tmp_path: Path):
     path.write_text("<html><body><script>alert(1)</script><p>正文内容</p></body></html>", encoding="utf-8")
     text, _ = parse_file(path)
     assert "正文内容" in text and "alert" not in text
+
+
+# ───────────────────────── scanned-PDF OCR fallback ─────────────────────────
+@pytest.mark.skipif(not _ocr_model_available(), reason="PP-OCRv6 small ONNX 模型未下载（data/models/ppocrv6）")
+async def test_scanned_pdf_ocr_fallback(kb: KnowledgeService, tmp_path: Path):
+    """无文本层的扫描版 PDF：自动 OCR → 入库 → 语义检索命中。"""
+    from myagent.config import OCRSettings
+
+    path = _make_scanned_pdf(tmp_path, ["XX-3000 智能网关保修 24 个月", "长按复位键 8 秒恢复出厂设置"])
+    # 文本层为空，pypdf 提取不到东西
+    from myagent.rag.parsers import parse_file as _pf
+
+    raw_text, _pm = _pf(path, OCRSettings(enabled="off"))
+    assert len(raw_text.strip()) < 10
+    # auto 模式触发 OCR 回退
+    text, page_map = _pf(path, OCRSettings(enabled="auto", model_dir="data/models/ppocrv6", dpi=140))
+    assert "保修" in text and "复位" in text
+    assert [m[2] for m in page_map] == [1, 2]
+    # 入库 + 检索
+    await kb.ingest_text(text, title="扫描手册", kb="ocr", chunk_size=120)
+    hits = await kb.search("保修多久", top_k=2)
+    assert hits and "保修" in hits[0].text
+
+
+def test_retriever_filters_dimension_mismatch(embedder):
+    """不同 embedding 模型（维度不匹配）的历史块不应污染向量检索。"""
+    import numpy as np
+
+    class FakeChunk:
+        def __init__(self, cid, text, embedding):
+            self.id, self.text, self.embedding = cid, text, embedding
+            self.document_id, self.kb, self.page, self.heading = "d", "kb", None, ""
+
+    chunks = [
+        FakeChunk("old", "旧维度块", np.zeros((1, 128), dtype=np.float32)),
+        FakeChunk("new", "7 天无理由退货", np.asarray(embedder.embed_sync(["7 天无理由退货"])[0])),
+    ]
+    retriever = HybridRetriever()
+    for c in chunks:
+        retriever.bm25.add(c.id, c.text)
+    query_vec = np.asarray(embedder.embed_sync(["退货"])[0])
+    hits = retriever.search("退货", chunks, query_vec, top_k=5)
+    assert [h.chunk_id for h in hits] == ["new"]  # 维度不匹配的块被跳过
 
 
 # ───────────────────────── BM25 / fusion ─────────────────────────

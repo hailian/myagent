@@ -107,6 +107,21 @@ class EmbeddingSettings(BaseModel):
     cache_size: int = 10_000
 
 
+class OCRSettings(BaseModel):
+    """扫描版 PDF 的 OCR 回退（PaddleOCR）。
+
+    enabled="auto"：pypdf 提取文本少于 min_text_chars 时视为扫描件并走 OCR；
+    "off"：完全禁用；"always"：PDF 一律 OCR（不推荐，慢且丢失原生文本层质量）。
+    """
+
+    enabled: Literal["auto", "always", "off"] = "auto"
+    model_tier: Literal["tiny", "small", "medium"] = "small"
+    min_text_chars: int = 30
+    dpi: int = 200
+    max_pages: int = 50
+    model_dir: Path | None = None  # 默认 <data_dir>/models/ppocrv6
+
+
 class RerankSettings(BaseModel):
     enabled: bool = False
     provider: Literal["llm"] = "llm"
@@ -242,6 +257,7 @@ class Settings(BaseSettings):
     routing: RoutingSettings = Field(default_factory=RoutingSettings)
     embeddings: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     rerank: RerankSettings = Field(default_factory=RerankSettings)
+    ocr: OCRSettings = Field(default_factory=OCRSettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
     context: ContextSettings = Field(default_factory=ContextSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)
