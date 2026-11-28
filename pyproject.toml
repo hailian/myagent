@@ -30,6 +30,8 @@ dependencies = [
 [project.optional-dependencies]
 # Document parsers for the RAG ingestion pipeline + Chinese tokenizer for BM25.
 rag = ["pypdf>=4.0", "python-docx>=1.1", "beautifulsoup4>=4.12", "jieba>=0.42"]
+# Local embedding models via ONNX (no torch): e.g. BAAI/bge-small-zh-v1.5
+localembed = ["fastembed>=0.9"]
 # Libraries made available inside the data-analysis sandbox.
 data = ["pandas>=2.0", "matplotlib>=3.8"]
 postgres = ["asyncpg>=0.29"]

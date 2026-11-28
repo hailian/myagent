@@ -98,7 +98,7 @@ class RoutingSettings(BaseModel):
 
 
 class EmbeddingSettings(BaseModel):
-    provider: Literal["auto", "openai", "hash"] = "auto"
+    provider: Literal["auto", "openai", "hash", "fastembed"] = "auto"
     model: str = "text-embedding-3-small"
     api_key: str | None = None
     base_url: str | None = None

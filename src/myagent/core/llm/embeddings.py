@@ -12,6 +12,7 @@ import hashlib
 import re
 from collections import OrderedDict
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -78,6 +79,54 @@ class HashingEmbedder(Embedder):
 
     async def embed(self, texts: Sequence[str]) -> np.ndarray:
         return await asyncio.to_thread(self.embed_sync, list(texts))
+
+
+class FastEmbedEmbedder(Embedder):
+    """Local embeddings via fastembed (ONNX, no torch).
+
+    Models run in-process on CPU — e.g. ``BAAI/bge-small-zh-v1.5`` (~100MB,
+    strong Chinese retrieval quality). Weights are downloaded once from
+    HuggingFace (set ``HF_ENDPOINT=https://hf-mirror.com`` behind the GFW)
+    and cached under ``<data_dir>/models``; afterwards it works offline.
+    """
+
+    def __init__(self, model: str = "BAAI/bge-small-zh-v1.5", *, cache_dir: str | None = None, max_length: int = 512) -> None:
+        self.model_name = model
+        self.name = f"fastembed:{model.split('/')[-1]}"
+        self._cache_dir = cache_dir
+        self.max_length = max_length
+        self._model: Any | None = None
+        self._lock = asyncio.Lock()
+
+    @property
+    def dim(self) -> int | None:  # type: ignore[override]
+        self._ensure_loaded()
+        return self._dim
+
+    def _load_sync(self) -> Any:
+        from fastembed import TextEmbedding
+
+        return TextEmbedding(self.model_name, cache_dir=self._cache_dir or None)
+
+    def _ensure_loaded(self) -> Any:
+        if self._model is None:
+            self._model = self._load_sync()
+            probe = next(iter(self._model.embed(["dim"])))
+            self._dim = int(np.asarray(probe).shape[0])
+        return self._model
+
+    def embed_sync(self, texts: list[str]) -> np.ndarray:
+        model = self._ensure_loaded()
+        vectors = np.asarray(list(model.embed(texts)), dtype=np.float32)
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        return vectors / norms
+
+    async def embed(self, texts: Sequence[str]) -> np.ndarray:
+        if not texts:
+            return np.zeros((0, self.dim or 1), dtype=np.float32)
+        async with self._lock:  # one ONNX inference at a time (small CPU box)
+            return await asyncio.to_thread(self.embed_sync, list(texts))
 
 
 class OpenAICompatEmbedder(Embedder):
@@ -183,6 +232,12 @@ def build_embedder(settings: Any, metrics: Any | None = None) -> Embedder:
     cfg = settings.embeddings
     if settings.embedding_provider == "hash":
         return CachedEmbedder(HashingEmbedder(cfg.dim), max_entries=cfg.cache_size, metrics=metrics)
+    if settings.embedding_provider == "fastembed":
+        local = FastEmbedEmbedder(
+            cfg.model if cfg.model != "text-embedding-3-small" else "BAAI/bge-small-zh-v1.5",
+            cache_dir=str(Path(settings.data_dir) / "models"),
+        )
+        return CachedEmbedder(local, max_entries=cfg.cache_size, metrics=metrics)
     api_key = cfg.api_key or settings.llm.api_key
     base_url = cfg.base_url or settings.llm.base_url
     inner = OpenAICompatEmbedder(
