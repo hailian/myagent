@@ -16,9 +16,9 @@ make test                     # 全量测试（离线，无需网络）
 
 ---
 
-## 功能地图（与岗位 JD 逐条对应）
+## 功能地图
 
-### 岗位职责 1 — Agent 系统设计与迭代
+### Agent 系统设计与迭代
 
 | 能力 | 实现 |
 |---|---|
@@ -29,11 +29,11 @@ make test                     # 全量测试（离线，无需网络）
 | 多轮对话 | 会话持久化（SQLite/PostgreSQL）、SSE 流式、断线按 seq 重放（`core/runtime/runner.py`、`server/routers.py`） |
 | 多智能体 | Supervisor 编排 + Handoff：分类转交专家子代理 → 汇总整合（`SupervisorLoop`）；另有 LangGraph 对照实现（`integrations/langgraph_adapter.py`） |
 
-### 岗位职责 2 — 业务场景落地
+### 业务场景落地
 
 五个开箱即用的场景（`examples/`，离线可跑）：**智能客服**（订单/退款审批/工单）、**知识库问答**（严格引用溯源）、**数据分析**（只读 SQL + Python 沙箱，计划式执行）、**自动化办公**（邮件/日程，写操作先确认）、**业务助手**（Supervisor 多智能体协作）。
 
-### 岗位职责 3 — 外部系统集成
+### 外部系统集成
 
 - **API**：SSRF 防护的 HTTP 工具（私网/元数据地址拦截、逐跳重定向校验）
 - **数据库**：只读 SQL 工具——单语句 SELECT 白名单 + SQLite authorizer 双保险
@@ -42,7 +42,7 @@ make test                     # 全量测试（离线，无需网络）
 - **MCP**：客户端桥接 stdio/Streamable HTTP 远端服务器（含重连与注解→风险级映射），服务端把平台工具反向暴露为 MCP server（`core/tools/mcp_client.py`、`mcp_server.py`）
 - **企业内部系统**：订单/工单等业务工具（`tools/business.py`）演示内部系统集成模式
 
-### 岗位职责 4 — 后端工程化
+### 后端工程化
 
 - **接口设计**：REST + SSE（`POST /api/v1/chat`），审批暂停恢复在同一条流上完成
 - **异步任务**：每会话并发运行、协作式取消、预算（步数/成本/墙钟）硬约束
@@ -52,13 +52,13 @@ make test                     # 全量测试（离线，无需网络）
 - **日志审计**：结构化 JSON 日志（trace/run/session 关联）+ 审计表（敏感参数自动脱敏）
 - **异常处理**：全错误体系统一 `{"error": {code, message, details, retryable}}`；工具失败转模型可见结果
 
-### 岗位职责 5 — 评测与可观测
+### 评测与可观测
 
 - **评测**：YAML/JSON 评测集（内容断言/工具召回/引用义务/延迟成本预算）+ LLM 评审员；运行器走与生产同一条 Runner 路径；报告持久化 + 控制台可视化（`evals/`、`datasets/`）
 - **指标**：Prometheus 文本端点 `/metrics`（LLM 延迟/Token/成本、工具成功率、检索延迟、缓存命中）
 - **追踪**：运行级 span 树（LLM/工具/检索分项耗时）持久化在 run 记录，控制台时间线可视化；OTLP 桥接可导出 OpenTelemetry
 
-### 岗位职责 6 — 效果/稳定性/成本优化
+### 效果/稳定性/成本优化
 
 - **Prompt/Context 优化**：系统提示按 agent 分离；摘要作为稳定前缀提升 prompt cache 命中
 - **缓存**：精确 + 语义两级应答缓存（阈值可配），命中事件流可见
