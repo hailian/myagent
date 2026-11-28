@@ -12,11 +12,12 @@
     },
     {
       "id": "order-lookup",
-      "query": "查一下订单 ORD20240001 现在什么状态",
+      "query": "查一下订单 ORD20240002 现在什么状态",
       "agent": "customer_service",
       "expected_tools": ["get_order"],
-      "expected_contains": ["已发货"],
-      "tags": ["tools", "order"]
+      "expected_contains": ["已签收"],
+      "tags": ["tools", "order"],
+      "notes": "ORD20240002 未被其他流程改动，状态稳定"
     },
     {
       "id": "chitchat",
