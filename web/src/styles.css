@@ -210,3 +210,24 @@ table.grid th { color: var(--muted); font-weight: 500; font-size: 12px; }
 
 button.ghost { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; cursor: pointer; font-size: 12px; }
 .empty { color: var(--muted); padding: 30px; text-align: center; }
+
+/* ───────── knowledge base ───────── */
+.kb-layout { display: flex; gap: 24px; }
+.kb-column { flex: 1; min-width: 320px; }
+.kb-column.wide { flex: 1.4; border-left: 1px solid var(--border); padding-left: 24px; }
+.kb-field { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.kb-field label { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.kb-field input { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 6px 10px; width: 200px; }
+.kb-upload { border: 1px dashed var(--border); border-radius: 10px; padding: 12px; margin-bottom: 14px; display: flex; flex-direction: column; gap: 8px; }
+.kb-upload input[type="file"] { color: var(--muted); font-size: 12px; }
+.kb-upload input:not([type="file"]) { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 6px 10px; }
+.kb-upload textarea { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 8px; font-family: inherit; resize: vertical; }
+.kb-upload .hint { font-size: 11px; color: var(--muted); }
+.kb-row { display: flex; gap: 8px; }
+.kb-row input { flex: 1; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 6px 10px; }
+.kb-hits { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+.kb-hit { border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; background: var(--panel); }
+.kb-hit .head { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+.kb-hit pre { margin: 0; font-size: 12px; white-space: pre-wrap; max-height: 140px; overflow: auto; }
+.banner-ok { padding: 8px 12px; background: rgba(63, 185, 112, 0.12); color: var(--green); border-radius: 8px; margin-bottom: 10px; }
+button.ghost.danger { color: var(--red); border-color: var(--red); }

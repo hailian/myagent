@@ -3,11 +3,12 @@
 import { useEffect, useState } from "react";
 import { api, type AgentInfo, type ToolInfo } from "./api";
 import { ChatView } from "./components/ChatView";
+import { KBView } from "./components/KBView";
 import { EvalsView } from "./components/EvalsView";
 import { RunsView } from "./components/RunsView";
 import { ToolsView } from "./components/ToolsView";
 
-type Tab = "chat" | "runs" | "tools" | "evals";
+type Tab = "chat" | "kb" | "runs" | "tools" | "evals";
 
 export function App() {
   const [tab, setTab] = useState<Tab>("chat");
@@ -39,6 +40,7 @@ export function App() {
           {(
             [
               ["chat", "对话"],
+              ["kb", "知识库"],
               ["runs", "运行与 Trace"],
               ["tools", "工具与模型"],
               ["evals", "评测"],
@@ -59,6 +61,7 @@ export function App() {
       {error && <div className="banner banner-error">{error}</div>}
       <main className="content">
         {tab === "chat" && <ChatView agents={agents} />}
+        {tab === "kb" && <KBView />}
         {tab === "runs" && <RunsView />}
         {tab === "tools" && <ToolsView tools={tools} agents={agents} />}
         {tab === "evals" && <EvalsView />}

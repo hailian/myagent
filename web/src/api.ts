@@ -70,6 +70,27 @@ export interface AgentInfo {
   subagents: string[];
 }
 
+export interface KBDocument {
+  id: string;
+  kb: string;
+  title: string;
+  source: string;
+  chunk_count: number;
+  created_at: number;
+}
+
+export interface KBSearchHit {
+  chunk_id: string;
+  document_id: string;
+  kb: string;
+  title: string;
+  source: string;
+  text: string;
+  score: number;
+  page: number | null;
+  heading: string;
+}
+
 export interface EvalReport {
   eval_id: string;
   dataset: string;
@@ -105,6 +126,19 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+async function requestForm<T>(path: string, form: FormData): Promise<T> {
+  // multipart：不能手动设置 Content-Type（浏览器需要写入 boundary）
+  const headers: HeadersInit = {};
+  const key = localStorage.getItem("myagent.apiKey") || "";
+  if (key) headers["X-API-Key"] = key;
+  const response = await fetch(path, { method: "POST", body: form, headers });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({ error: { message: response.statusText } }));
+    throw new Error(body?.error?.message || `HTTP ${response.status}`);
+  }
+  return response.json() as Promise<T>;
+}
+
 export const api = {
   health: () => request<{ status: string; offline: boolean; agents: string[] }>("/health"),
   sessions: () => request<{ sessions: SessionInfo[] }>("/api/v1/sessions"),
@@ -127,6 +161,27 @@ export const api = {
       body: JSON.stringify({ decision, tool_call_id: toolCallId }),
     }),
   cancel: (runId: string) => request<{ requested: boolean }>(`/api/v1/runs/${runId}/cancel`, { method: "POST" }),
+  kbDocuments: (kb?: string) =>
+    request<{ documents: KBDocument[] }>(`/api/v1/kb/documents${kb ? `?kb=${encodeURIComponent(kb)}` : ""}`),
+  kbIngestFile: (file: File, kb: string, title: string) => {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("kb", kb);
+    if (title) form.append("title", title);
+    return requestForm<{ document: KBDocument }>("/api/v1/kb/ingest/file", form);
+  },
+  kbIngestText: (text: string, kb: string, title: string, chunkSize = 500, chunkOverlap = 80) =>
+    request<{ document: KBDocument }>("/api/v1/kb/ingest/text", {
+      method: "POST",
+      body: JSON.stringify({ text, kb, title, chunk_size: chunkSize, chunk_overlap: chunkOverlap }),
+    }),
+  kbDelete: (documentId: string) =>
+    request<{ deleted: boolean }>(`/api/v1/kb/documents/${documentId}`, { method: "DELETE" }),
+  kbSearch: (query: string, kb: string | null, topK = 5) =>
+    request<{ results: KBSearchHit[] }>("/api/v1/kb/search", {
+      method: "POST",
+      body: JSON.stringify({ query, kb, top_k: topK }),
+    }),
   invokeTool: (name: string, args: Record<string, unknown>) =>
     request<{ result: { output: string; success: boolean } }>(`/api/v1/tools/${name}/invoke`, {
       method: "POST",
