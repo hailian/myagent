@@ -1,0 +1,145 @@
+import { useCallback, useEffect, useState } from "react";
+import { api, type RunEvent, type RunInfo } from "../api";
+
+const TERMINAL = new Set(["run.completed", "run.failed", "run.cancelled"]);
+
+export function RunsView() {
+  const [runs, setRuns] = useState<RunInfo[]>([]);
+  const [active, setActive] = useState<RunInfo | null>(null);
+  const [error, setError] = useState("");
+
+  const refresh = useCallback(async () => {
+    try {
+      const data = await fetch("/api/v1/runs?limit=50", { headers: authHeaders() }).then((r) => r.json());
+      setRuns(data.runs || []);
+      if (data.runs?.length) {
+        const detail = await api.run(data.runs[0].id);
+        setActive(detail.run);
+      }
+    } catch (err) {
+      setError(String(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    const timer = setInterval(refresh, 5000);
+    return () => clearInterval(timer);
+  }, [refresh]);
+
+  const open = async (id: string) => {
+    const { run } = await api.run(id);
+    setActive(run);
+  };
+
+  const cancel = async (id: string) => {
+    await api.cancel(id);
+    refresh();
+  };
+
+  const summary = active ? summarize(active.events || []) : null;
+
+  return (
+    <div className="split">
+      <aside className="list">
+        <button className="ghost" style={{ width: "100%", marginBottom: 8 }} onClick={refresh}>
+          刷新
+        </button>
+        {runs.map((run) => (
+          <div key={run.id} className={`run-item ${active?.id === run.id ? "active" : ""}`} onClick={() => open(run.id)}>
+            <div className="input">{run.input || "(无输入)"}</div>
+            <div className="meta">
+              <span className={`status ${run.status}`}>{run.status}</span> · {run.agent} ·{" "}
+              {new Date(run.created_at * 1000).toLocaleTimeString()}
+            </div>
+          </div>
+        ))}
+        {!runs.length && <div className="empty">暂无运行记录</div>}
+      </aside>
+      <section className="panel">
+        {error && <div className="banner banner-error">{error}</div>}
+        {!active && <div className="empty">选择左侧运行查看详情</div>}
+        {active && (
+          <>
+            <h2>
+              {active.agent} · <span className={`status ${active.status}`}>{active.status}</span>
+              {["running", "waiting_approval"].includes(active.status) && (
+                <button className="ghost" style={{ marginLeft: 10 }} onClick={() => cancel(active.id)}>
+                  取消运行
+                </button>
+              )}
+            </h2>
+            <div className="kv">
+              <div className="card">输入<b style={{ fontSize: 13 }}>{active.input.slice(0, 40) || "-"}</b></div>
+              <div className="card">模型<b>{active.routed_model || "-"}</b></div>
+              <div className="card">步骤<b>{active.usage?.steps ?? "-"}</b></div>
+              <div className="card">工具调用<b>{active.usage?.tool_calls ?? 0}</b></div>
+              <div className="card">Token<b>{active.usage?.input_tokens ?? 0} → {active.usage?.output_tokens ?? 0}</b></div>
+              <div className="card">成本<b>${(active.usage?.cost ?? 0).toFixed(4)}</b></div>
+            </div>
+            {active.error && <div className="banner banner-error">{active.error}</div>}
+            {summary && (
+              <div className="kv">
+                {Object.entries(summary.durationByKind).map(([kind, ms]) => (
+                  <div className="card" key={kind}>
+                    {kind} 耗时<b>{ms}ms × {summary.counts[kind]}</b>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="timeline">
+              {(active.events || []).map((event) => (
+                <EventRow key={event.seq} event={event} />
+              ))}
+              {!(active.events || []).length && <div className="empty">无事件</div>}
+            </div>
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function EventRow({ event }: { event: RunEvent }) {
+  const interesting = new Set([
+    "message.completed", "tool.call", "tool.result", "approval.required",
+    "plan.created", "plan.updated", "handoff", "guardrail.blocked", "cache.hit", "run.failed", "retrieval",
+  ]);
+  if (!interesting.has(event.type) && !TERMINAL.has(event.type)) return null;
+  let payload = "";
+  if (event.type === "tool.call") payload = `${event.data.tool}(${JSON.stringify(event.data.arguments)})`;
+  else if (event.type === "tool.result") payload = `${event.data.tool} → ${String(event.data.output).slice(0, 220)}`;
+  else if (event.type === "message.completed") payload = String(event.data.content).slice(0, 400);
+  else if (event.type === "handoff") payload = `转交 ${event.data.to}: ${String(event.data.instruction || "").slice(0, 120)}`;
+  else if (event.type === "plan.created") payload = (event.data.steps as { title: string }[] | undefined)?.map((s) => s.title).join(" → ") || "";
+  else if (event.type === "approval.required") payload = `${event.data.tool} 需要审批`;
+  else payload = JSON.stringify(event.data).slice(0, 220);
+  return (
+    <div className="event">
+      <div className="head">
+        <code>{event.type}</code> {new Date(event.timestamp * 1000).toLocaleTimeString()} {event.agent || ""}
+      </div>
+      {payload && <pre>{payload}</pre>}
+    </div>
+  );
+}
+
+function summarize(events: RunEvent[]) {
+  const durationByKind: Record<string, number> = {};
+  const counts: Record<string, number> = {};
+  let previous = events[0]?.timestamp;
+  for (const event of events) {
+    const kind = event.type.split(".")[0];
+    if (previous !== undefined) {
+      durationByKind[kind] = (durationByKind[kind] || 0) + (event.timestamp - previous) * 1000;
+    }
+    counts[kind] = (counts[kind] || 0) + 1;
+    previous = event.timestamp;
+  }
+  return { durationByKind, counts };
+}
+
+function authHeaders(): HeadersInit {
+  const key = localStorage.getItem("myagent.apiKey") || "";
+  return key ? { "X-API-Key": key } : {};
+}

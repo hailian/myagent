@@ -1,0 +1,370 @@
+"""Database-backed persistence: sessions/runs/events + audit + feedback.
+
+Implements the same surface as the runner's in-memory :class:`SessionStore`,
+so the API server can swap one for the other without touching the kernel.
+Messages are stored as individual rows (position-indexed) so sessions can be
+rehydrated exactly, including tool-call protocols.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from sqlalchemy import Integer, delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ..core.events import AgentEvent
+from ..core.runtime.runner import RunRecord, RunStatus, SessionRecord, SessionStore
+from ..core.types import Message, Role, ToolCall
+from ..security.redact import redact_mapping
+from ..utils import new_id
+from .models import AuditRow, EvalResultRow, FeedbackRow, MessageRow, RunEventRow, RunRow, SessionRow
+
+
+class DatabaseStore(SessionStore):
+    """Async SQLAlchemy implementation of the runner's persistence protocol."""
+
+    def __init__(self, factory: async_sessionmaker[AsyncSession], *, audit_enabled: bool = True) -> None:
+        self.factory = factory
+        self.audit_enabled = audit_enabled
+
+    # ───────────────────────── sessions ─────────────────────────
+    async def create_session(self, subject: str, agent: str, title: str = "", session_id: str | None = None) -> SessionRecord:
+        record = SessionRecord(id=session_id or new_id("sess"), subject=subject, agent=agent, title=title)
+        async with self.factory() as session:
+            session.add(SessionRow(id=record.id, subject=subject, agent=agent, title=title))
+            await session.commit()
+        return record
+
+    async def _load_messages(self, session: AsyncSession, session_id: str) -> list[Message]:
+        rows = (
+            (await session.execute(select(MessageRow).where(MessageRow.session_id == session_id).order_by(MessageRow.idx)))
+            .scalars()
+            .all()
+        )
+        return [_row_to_message(row) for row in rows]
+
+    async def get_session(self, session_id: str) -> SessionRecord | None:
+        async with self.factory() as session:
+            row = (await session.execute(select(SessionRow).where(SessionRow.id == session_id))).scalar_one_or_none()
+            if row is None:
+                return None
+            record = SessionRecord(
+                id=row.id,
+                subject=row.subject,
+                agent=row.agent,
+                title=row.title,
+                rolling_summary=row.rolling_summary,
+                scratchpad=json.loads(row.scratchpad_json or "{}"),
+                archived=row.archived,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+            )
+            record.messages = await self._load_messages(session, session_id)
+            return record
+
+    async def list_sessions(self, subject: str | None = None, include_archived: bool = False) -> list[SessionRecord]:
+        query = select(SessionRow)
+        if not include_archived:
+            query = query.where(SessionRow.archived.is_(False))
+        if subject is not None:
+            query = query.where(SessionRow.subject == subject)
+        async with self.factory() as session:
+            rows = (await session.execute(query.order_by(SessionRow.updated_at.desc()))).scalars().all()
+        records = [
+            SessionRecord(
+                id=row.id,
+                subject=row.subject,
+                agent=row.agent,
+                title=row.title,
+                rolling_summary=row.rolling_summary,
+                archived=row.archived,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+            )
+            for row in rows
+        ]
+        return records
+
+    async def save_session(self, record: SessionRecord) -> None:
+        record.updated_at = time.time()
+        async with self.factory() as session:
+            await session.execute(
+                update(SessionRow)
+                .where(SessionRow.id == record.id)
+                .values(
+                    agent=record.agent,
+                    title=record.title,
+                    rolling_summary=record.rolling_summary,
+                    scratchpad_json=json.dumps(record.scratchpad, ensure_ascii=False),
+                    archived=record.archived,
+                    updated_at=record.updated_at,
+                )
+            )
+            # Replace the message tail strategy: simplest correct approach is to
+            # rewrite rows for the session (conversation sizes are bounded).
+            await session.execute(delete(MessageRow).where(MessageRow.session_id == record.id))
+            for index, message in enumerate(record.messages):
+                session.add(_message_to_row(message, record.id, index))
+            await session.commit()
+
+    async def delete_session(self, session_id: str) -> bool:
+        async with self.factory() as session:
+            await session.execute(delete(MessageRow).where(MessageRow.session_id == session_id))
+            await session.execute(
+                delete(RunEventRow).where(RunEventRow.run_id.in_(select(RunRow.id).where(RunRow.session_id == session_id)))
+            )
+            await session.execute(delete(RunRow).where(RunRow.session_id == session_id))
+            result = await session.execute(delete(SessionRow).where(SessionRow.id == session_id))
+            await session.commit()
+            return result.rowcount > 0
+
+    # ───────────────────────── runs ─────────────────────────
+    async def create_run(self, run: RunRecord) -> RunRecord:
+        async with self.factory() as session:
+            session.add(_run_to_row(run))
+            await session.commit()
+        return run
+
+    async def update_run(self, run: RunRecord) -> None:
+        async with self.factory() as session:
+            await session.merge(_run_to_row(run))
+            await session.execute(delete(RunEventRow).where(RunEventRow.run_id == run.id))
+            for event in run.events:
+                session.add(
+                    RunEventRow(
+                        run_id=event.run_id,
+                        seq=event.seq,
+                        type=event.type,
+                        agent=event.agent,
+                        data_json=json.dumps(event.data, ensure_ascii=False, default=str),
+                        created_at=event.timestamp,
+                    )
+                )
+            await session.commit()
+
+    async def get_run(self, run_id: str) -> RunRecord | None:
+        async with self.factory() as session:
+            row = (await session.execute(select(RunRow).where(RunRow.id == run_id))).scalar_one_or_none()
+            if row is None:
+                return None
+            events = (
+                (await session.execute(select(RunEventRow).where(RunEventRow.run_id == run_id).order_by(RunEventRow.seq)))
+                .scalars()
+                .all()
+            )
+            return _row_to_run(row, events)
+
+    async def list_runs(self, session_id: str | None = None, limit: int = 50) -> list[RunRecord]:
+        query = select(RunRow).order_by(RunRow.created_at.desc()).limit(limit)
+        if session_id:
+            query = query.where(RunRow.session_id == session_id)
+        async with self.factory() as session:
+            rows = (await session.execute(query)).scalars().all()
+        return [_row_to_run(row, []) for row in rows]
+
+    # ───────────────────────── audit ─────────────────────────
+    async def audit(
+        self,
+        *,
+        actor: str,
+        action: str,
+        resource: str = "",
+        session_id: str | None = None,
+        run_id: str | None = None,
+        outcome: str = "ok",
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        if not self.audit_enabled:
+            return
+        async with self.factory() as session:
+            session.add(
+                AuditRow(
+                    actor=actor,
+                    action=action,
+                    resource=resource,
+                    session_id=session_id,
+                    run_id=run_id,
+                    outcome=outcome,
+                    detail_json=json.dumps(redact_mapping(detail or {}), ensure_ascii=False),
+                )
+            )
+            await session.commit()
+
+    async def list_audit(
+        self, *, limit: int = 100, action: str | None = None, outcome: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = select(AuditRow).order_by(AuditRow.created_at.desc()).limit(limit)
+        if action:
+            query = query.where(AuditRow.action == action)
+        if outcome:
+            query = query.where(AuditRow.outcome == outcome)
+        async with self.factory() as session:
+            rows = (await session.execute(query)).scalars().all()
+        return [
+            {
+                "id": row.id,
+                "created_at": row.created_at,
+                "actor": row.actor,
+                "action": row.action,
+                "resource": row.resource,
+                "session_id": row.session_id,
+                "run_id": row.run_id,
+                "outcome": row.outcome,
+                "detail": json.loads(row.detail_json or "{}"),
+            }
+            for row in rows
+        ]
+
+    # ───────────────────────── feedback ─────────────────────────
+    async def add_feedback(
+        self, run_id: str, rating: int, comment: str = "", subject: str = "", session_id: str | None = None
+    ) -> None:
+        async with self.factory() as session:
+            session.add(FeedbackRow(run_id=run_id, rating=rating, comment=comment, subject=subject, session_id=session_id))
+            await session.commit()
+
+    async def feedback_stats(self) -> dict[str, Any]:
+        async with self.factory() as session:
+            total = (await session.execute(select(func.count(FeedbackRow.id)))).scalar_one()
+            positive = (await session.execute(select(func.count(FeedbackRow.id)).where(FeedbackRow.rating > 0))).scalar_one()
+        return {"total": total, "positive": positive, "negative": total - positive, "ratio": positive / total if total else 0.0}
+
+    # ───────────────────────── eval persistence ─────────────────────────
+    async def save_eval_results(self, eval_id: str, dataset: str, agent: str, results: list[dict[str, Any]]) -> None:
+        async with self.factory() as session:
+            for result in results:
+                session.add(
+                    EvalResultRow(
+                        eval_id=eval_id,
+                        dataset=dataset,
+                        agent=agent,
+                        case_id=str(result.get("case_id", "")),
+                        score_json=json.dumps(result.get("scores", {}), ensure_ascii=False),
+                        passed=bool(result.get("passed")),
+                        output=result.get("output", "")[:8000],
+                        latency_ms=float(result.get("latency_ms", 0.0)),
+                        cost_usd=float(result.get("cost_usd", 0.0)),
+                    )
+                )
+            await session.commit()
+
+    async def list_eval_runs(self, limit: int = 20) -> list[dict[str, Any]]:
+        async with self.factory() as session:
+            rows = (
+                await session.execute(
+                    select(
+                        EvalResultRow.eval_id,
+                        EvalResultRow.dataset,
+                        EvalResultRow.agent,
+                        func.count(EvalResultRow.id).label("cases"),
+                        func.sum(func.cast(EvalResultRow.passed, type_=Integer)).label("passed"),
+                        func.avg(EvalResultRow.latency_ms).label("latency"),
+                        func.sum(EvalResultRow.cost_usd).label("cost"),
+                        func.max(EvalResultRow.created_at).label("last"),
+                    )
+                    .group_by(EvalResultRow.eval_id, EvalResultRow.dataset, EvalResultRow.agent)
+                    .order_by(func.max(EvalResultRow.created_at).desc())
+                    .limit(limit)
+                )
+            ).all()
+        return [
+            {
+                "eval_id": row.eval_id,
+                "dataset": row.dataset,
+                "agent": row.agent,
+                "cases": row.cases,
+                "passed": int(row.passed or 0),
+                "avg_latency_ms": float(row.latency or 0),
+                "cost_usd": float(row.cost or 0),
+                "created_at": row.last,
+            }
+            for row in rows
+        ]
+
+
+# ───────────────────────── row ↔ record converters ─────────────────────────
+def _message_to_row(message: Message, session_id: str, index: int) -> MessageRow:
+    return MessageRow(
+        id=message.id,
+        session_id=session_id,
+        idx=index,
+        role=message.role.value,
+        content=message.content,
+        tool_calls_json=json.dumps([call.model_dump(mode="json") for call in message.tool_calls], ensure_ascii=False),
+        tool_call_id=message.tool_call_id,
+        name=message.name,
+        reasoning=message.reasoning,
+        agent=message.agent,
+        metadata_json=json.dumps(message.metadata, ensure_ascii=False, default=str),
+        created_at=message.created_at,
+    )
+
+
+def _row_to_message(row: MessageRow) -> Message:
+    calls = [ToolCall.model_validate(item) for item in json.loads(row.tool_calls_json or "[]")]
+    return Message(
+        id=row.id,
+        role=Role(row.role),
+        content=row.content,
+        tool_calls=calls,
+        tool_call_id=row.tool_call_id,
+        name=row.name,
+        reasoning=row.reasoning,
+        agent=row.agent,
+        metadata=json.loads(row.metadata_json or "{}"),
+        created_at=row.created_at,
+    )
+
+
+def _run_to_row(run: RunRecord) -> RunRow:
+    return RunRow(
+        id=run.id,
+        session_id=run.session_id,
+        agent=run.agent,
+        status=run.status.value,
+        input=run.input,
+        output=run.output,
+        error=run.error,
+        pending_call_json=run.pending_call.model_dump_json() if run.pending_call else None,
+        citations_json=json.dumps(run.citations, ensure_ascii=False),
+        handoffs_json=json.dumps(run.handoffs, ensure_ascii=False),
+        plan_json=json.dumps(run.plan, ensure_ascii=False),
+        usage_json=json.dumps(run.usage, ensure_ascii=False),
+        routed_model=run.routed_model,
+        created_at=run.created_at,
+        finished_at=run.finished_at,
+    )
+
+
+def _row_to_run(row: RunRow, event_rows: list[Any]) -> RunRecord:
+    events = [
+        AgentEvent(
+            run_id=row.id, seq=e.seq, type=e.type, agent=e.agent, timestamp=e.created_at, data=json.loads(e.data_json or "{}")
+        )
+        for e in event_rows
+    ]
+    pending_raw = row.pending_call_json
+    return RunRecord(
+        id=row.id,
+        session_id=row.session_id,
+        agent=row.agent,
+        status=RunStatus(row.status),
+        input=row.input,
+        output=row.output,
+        error=row.error,
+        pending_call=ToolCall.model_validate(json.loads(pending_raw)) if pending_raw else None,
+        citations=json.loads(row.citations_json or "[]"),
+        handoffs=json.loads(row.handoffs_json or "[]"),
+        plan=json.loads(row.plan_json or "[]"),
+        usage=json.loads(row.usage_json or "{}"),
+        routed_model=row.routed_model,
+        created_at=row.created_at,
+        finished_at=row.finished_at,
+        events=events,
+    )
+
+
+__all__ = ["DatabaseStore"]

@@ -1,0 +1,322 @@
+"""Resilience around any :class:`BaseLLM`: retries with backoff, a circuit
+breaker per backing model and a fallback chain.
+
+Deliberate design points:
+
+* **Retries are error-class aware.** 429/timeout/connection/5xx are retried
+  with exponential backoff + jitter; 400/401/403 are surfaced immediately.
+* **Streams retry only before the first chunk.** Once a token has been shown to
+  the user a replay would duplicate output, so mid-stream failures are raised
+  (the caller decides whether to degrade the answer).
+* **Fallbacks are last resort.** Each fallback model gets a single attempt so a
+  run cannot multiply latency across an outage.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from ...errors import LLMError
+from ..events import EventType
+from ..types import Message, Usage
+from .base import BaseLLM, ChatParams, LLMChunk, LLMResponse, StreamAccumulator
+
+EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+
+
+@dataclass
+class RetryPolicy:
+    max_attempts: int = 3
+    base_delay: float = 0.5
+    max_delay: float = 15.0
+    jitter: float = 0.25
+
+    def delay_for(self, attempt: int) -> float:
+        """Backoff before retry number ``attempt`` (1-based), with full jitter."""
+        backoff = min(self.max_delay, self.base_delay * (2 ** (attempt - 1)))
+        spread = 1 + random.uniform(-self.jitter, self.jitter)
+        return max(0.0, backoff * spread)
+
+
+_RETRYABLE_TRANSPORT_ERRORS = {
+    "ConnectError",
+    "ReadTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "ConnectTimeout",
+    "RemoteProtocolError",
+    "ReadError",
+    "WriteError",
+    "TransportError",
+}
+
+
+def is_retryable(exc: BaseException) -> bool:
+    if isinstance(exc, asyncio.CancelledError):
+        return False
+    if isinstance(exc, LLMError):
+        return exc.retryable
+    if isinstance(exc, asyncio.TimeoutError | TimeoutError | ConnectionError):
+        return True
+    return type(exc).__name__ in _RETRYABLE_TRANSPORT_ERRORS
+
+
+class CircuitBreaker:
+    """Closed → open (``failure_threshold`` consecutive failures) → half-open
+    (one probe after ``reset_timeout``) → closed/open."""
+
+    def __init__(self, name: str, *, failure_threshold: int = 5, reset_timeout: float = 60.0) -> None:
+        self.name = name
+        self.failure_threshold = failure_threshold
+        self.reset_timeout = reset_timeout
+        self._state = "closed"
+        self._failures = 0
+        self._opened_at = 0.0
+        self.opened_count = 0
+
+    @property
+    def state(self) -> str:
+        if self._state == "open" and time.monotonic() - self._opened_at >= self.reset_timeout:
+            self._state = "half_open"
+        return self._state
+
+    @property
+    def failures(self) -> int:
+        return self._failures
+
+    def allow(self) -> bool:
+        return self.state != "open"
+
+    def record_success(self) -> None:
+        self._failures = 0
+        self._state = "closed"
+
+    def record_failure(self) -> None:
+        self._failures += 1
+        if self._state == "half_open" or self._failures >= self.failure_threshold:
+            if self._state != "open":
+                self.opened_count += 1
+            self._state = "open"
+            self._opened_at = time.monotonic()
+
+
+def _breaker_for(llm: BaseLLM) -> CircuitBreaker:
+    # Stored on the backing instance so every wrapper sharing a model shares its breaker.
+    breaker = getattr(llm, "circuit_breaker", None)
+    if breaker is None:
+        breaker = CircuitBreaker(llm.id)
+        llm.circuit_breaker = breaker  # type: ignore[attr-defined]
+    return breaker
+
+
+class ResilientLLM(BaseLLM):
+    kind = "resilient"
+
+    def __init__(
+        self,
+        inner: BaseLLM,
+        *,
+        fallbacks: Sequence[BaseLLM] = (),
+        retry: RetryPolicy | None = None,
+        timeout: float | None = None,
+        metrics: Any | None = None,
+        on_event: EventCallback | None = None,
+    ) -> None:
+        super().__init__(
+            model=inner.model,
+            name=inner.name,
+            pricing=inner.pricing,
+            context_window=inner.context_window,
+            max_output_tokens=inner.max_output_tokens,
+            capabilities=inner.capabilities,
+            default_params=inner.default_params,
+        )
+        self.inner = inner
+        self.fallbacks = list(fallbacks)
+        self.retry = retry or RetryPolicy()
+        self.timeout = timeout
+        self.metrics = metrics
+        self.on_event = on_event
+        self.provider = getattr(inner, "provider", inner.kind)
+
+    # wrappers are transparent for code that wants the real provider
+    def __getattr__(self, item: str) -> Any:
+        # Guard against recursion while __init__ is still running.
+        if item.startswith("_") or item in ("inner", "fallbacks"):
+            raise AttributeError(item)
+        return getattr(self.inner, item)
+
+    @property
+    def chain(self) -> list[BaseLLM]:
+        return [self.inner, *self.fallbacks]
+
+    async def _notify(self, type: str, data: dict[str, Any]) -> None:
+        if self.on_event is None:
+            return
+        result = self.on_event(type, data)
+        if result is not None and hasattr(result, "__await__"):
+            await result
+
+    def _record(self, llm: BaseLLM, status: str, started: float, usage: Usage | None = None) -> None:
+        if self.metrics is None:
+            return
+        labels = {"model": llm.model, "provider": getattr(llm, "provider", llm.kind)}
+        self.metrics.incr("llm_requests_total", {**labels, "status": status})
+        if status == "ok":
+            self.metrics.observe("llm_latency_seconds", labels, time.perf_counter() - started)
+            if usage:
+                self.metrics.incr("llm_tokens_total", {**labels, "direction": "input"}, usage.input_tokens)
+                self.metrics.incr("llm_tokens_total", {**labels, "direction": "output"}, usage.output_tokens)
+                self.metrics.incr("llm_cost_usd_total", labels, usage.cost)
+
+    # ───────────────────────── non-streaming ─────────────────────────
+    async def chat(self, messages: list[Message], params: ChatParams | None = None) -> LLMResponse:
+        last_error: Exception | None = None
+        chain = self.chain
+        for position, llm in enumerate(chain):
+            breaker = _breaker_for(llm)
+            attempts = self.retry.max_attempts if position == 0 else 1
+            for attempt in range(1, attempts + 1):
+                if not breaker.allow():
+                    await self._notify(
+                        str(EventType.LOG),
+                        {"level": "warning", "message": f"circuit open for {llm.model}; skipping"},
+                    )
+                    break
+                started = time.perf_counter()
+                try:
+                    async with asyncio.timeout(self.timeout):
+                        response = await llm.chat(messages, params)
+                except Exception as exc:  # noqa: BLE001 - normalized below
+                    last_error = exc
+                    breaker.record_failure()
+                    self._record(llm, "error", started)
+                    retryable = is_retryable(exc)
+                    await self._notify(
+                        str(EventType.LOG),
+                        {
+                            "level": "warning",
+                            "message": f"LLM error ({exc.__class__.__name__}): {str(exc)[:300]}",
+                            "model": llm.model,
+                            "attempt": attempt,
+                            "retryable": retryable,
+                        },
+                    )
+                    if not retryable or attempt >= attempts:
+                        break
+                    delay = self.retry.delay_for(attempt)
+                    await self._notify(
+                        str(EventType.LOG),
+                        {
+                            "level": "warning",
+                            "message": f"retrying {llm.model} in {delay:.2f}s (attempt {attempt + 1}/{attempts})",
+                            "model": llm.model,
+                        },
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                breaker.record_success()
+                self._record(llm, "ok", started, response.usage)
+                return response
+            if position < len(chain) - 1:
+                nxt = chain[position + 1]
+                await self._notify(
+                    str(EventType.LOG),
+                    {
+                        "level": "warning",
+                        "message": f"falling back from {llm.model} to {nxt.model}",
+                        "model": llm.model,
+                    },
+                )
+        if last_error is not None:
+            raise last_error
+        raise LLMError(f"no model available (circuit open for {[m.model for m in chain]})", retryable=True)
+
+    # ───────────────────────── streaming ─────────────────────────
+    async def stream(self, messages: list[Message], params: ChatParams | None = None):  # type: ignore[override]
+        last_error: Exception | None = None
+        chain = self.chain
+        for position, llm in enumerate(chain):
+            breaker = _breaker_for(llm)
+            attempts = self.retry.max_attempts if position == 0 else 1
+            source = None
+            first: LLMChunk | None = None
+            for attempt in range(1, attempts + 1):
+                if not breaker.allow():
+                    break
+                agen = llm.stream(messages, params)
+                started = time.perf_counter()
+                try:
+                    # Only a failure *before* the first chunk may be retried.
+                    async with asyncio.timeout(self.timeout):
+                        first = await agen.__anext__()
+                except StopAsyncIteration:
+                    source = agen  # empty stream: nothing to replay
+                    break
+                except Exception as exc:  # noqa: BLE001 - normalized below
+                    last_error = exc
+                    breaker.record_failure()
+                    self._record(llm, "error", started)
+                    await agen.aclose()
+                    if not is_retryable(exc) or attempt >= attempts:
+                        break
+                    await asyncio.sleep(self.retry.delay_for(attempt))
+                    continue
+                source = agen
+                break
+            if source is None:
+                if position < len(chain) - 1:
+                    await self._notify(
+                        str(EventType.LOG),
+                        {
+                            "level": "warning",
+                            "message": f"falling back from {llm.model} to {chain[position + 1].model}",
+                            "model": llm.model,
+                        },
+                    )
+                continue
+
+            accumulator = StreamAccumulator()
+            started = time.perf_counter()
+            completed = False
+            failed = False
+            try:
+                if first is not None:
+                    accumulator.add(first)
+                    yield first
+                async for chunk in source:
+                    accumulator.add(chunk)
+                    yield chunk
+                completed = True
+            except Exception as exc:  # noqa: BLE001 - normalized below
+                failed = True
+                breaker.record_failure()
+                self._record(llm, "error", started)
+                error = exc if isinstance(exc, LLMError) else LLMError(str(exc), retryable=False)
+                error.details = {**(error.details or {}), "mid_stream": True, "model": llm.model}
+                raise error from exc
+            finally:
+                if not completed and not failed:
+                    breaker.record_failure()  # consumer abandoned the stream early
+                closer = getattr(source, "aclose", None)
+                if callable(closer):
+                    await closer()
+            breaker.record_success()
+            self._record(llm, "ok", started, accumulator.usage)
+            return
+        if last_error is not None:
+            raise last_error
+        raise LLMError(f"no model available (circuit open for {[m.model for m in chain]})", retryable=True)
+
+    async def aclose(self) -> None:
+        for llm in self.chain:
+            closer = getattr(llm, "aclose", None) or getattr(llm, "close", None)
+            if callable(closer):
+                result = closer()
+                if result is not None and hasattr(result, "__await__"):
+                    await result

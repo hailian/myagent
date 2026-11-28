@@ -1,0 +1,466 @@
+"""LLM layer: provider streaming, resilience (retry/breaker/fallback), routing."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+
+import httpx2
+import pytest
+
+from myagent.config import ModelSpec, RoutingSettings
+from myagent.core.llm.base import (
+    BaseLLM,
+    ChatParams,
+    LLMChunk,
+    StreamAccumulator,
+    ThinkTagSplitter,
+    ToolCallDelta,
+    messages_to_openai,
+    sanitize_for_provider,
+)
+from myagent.core.llm.embeddings import CachedEmbedder, HashingEmbedder, cosine
+from myagent.core.llm.fake import DemoLLM, ScriptedLLM, turn
+from myagent.core.llm.openai_compat import LLMUnsupportedParamError, OpenAICompatLLM, classify_provider_error
+from myagent.core.llm.pricing import Pricing, lookup_pricing
+from myagent.core.llm.resilient import CircuitBreaker, ResilientLLM, RetryPolicy, is_retryable
+from myagent.core.llm.router import ModelRouter, RouteHint
+from myagent.core.types import Message, Role, ToolCall, tool_message, user_message
+from myagent.errors import (
+    LLMContextLengthError,
+    LLMError,
+    LLMRateLimitError,
+    LLMTimeoutError,
+)
+from tests.mock_openai import MockOpenAIApp, completion, embedding_response, http_error
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        },
+    }
+]
+
+
+@pytest.fixture
+async def mock_llm():
+    app = MockOpenAIApp()
+    http = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://mock/v1")
+    llm = OpenAICompatLLM(
+        model="mock-model", api_key="test-key", base_url="http://mock/v1", http_client=http, pricing=lookup_pricing("gpt-4o-mini")
+    )
+    yield llm, app
+    await llm.aclose()
+    await http.aclose()
+
+
+async def _drain(agen: AsyncIterator[LLMChunk]) -> StreamAccumulator:
+    accumulator = StreamAccumulator()
+    async for chunk in agen:
+        accumulator.add(chunk)
+    return accumulator
+
+
+# ───────────────────────── OpenAI-compatible provider ─────────────────────────
+async def test_stream_text_usage_and_cost(mock_llm):
+    llm, app = mock_llm
+    app.enqueue(completion("你好，世界！Hello.", usage=(1000, 500)))
+    accumulator = await _drain(llm.stream([user_message("hi")], ChatParams(temperature=0.2)))
+    assert "".join(accumulator.content_parts) == "你好，世界！Hello."
+    assert accumulator.finish_reason == "stop"
+    assert accumulator.usage.input_tokens == 1000 and accumulator.usage.output_tokens == 500
+    assert llm.cost(accumulator.usage) == pytest.approx((1000 * 0.15 + 500 * 0.6) / 1e6)
+    sent = app.requests[0]
+    assert sent["stream"] is True and sent["temperature"] == 0.2 and sent["stream_options"] == {"include_usage": True}
+    assert sent["messages"] == [{"role": "user", "content": "hi"}]
+
+
+async def test_stream_tool_call_fragments_are_reassembled(mock_llm):
+    llm, app = mock_llm
+    app.enqueue(
+        completion(None, tool_calls=[("get_weather", {"city": "北京", "units": "c"}), ("calculator", {"expression": "2*(3+4)"})])
+    )
+    response = await llm.chat([user_message("weather?")], ChatParams(tools=TOOLS))
+    assert [call.name for call in response.tool_calls] == ["get_weather", "calculator"]
+    assert response.tool_calls[0].id == "call_0"
+    assert response.tool_calls[0].arguments == {"city": "北京", "units": "c"}
+    assert response.tool_calls[1].arguments == {"expression": "2*(3+4)"}
+    assert response.finish_reason == "tool_calls"
+    # and the request carried the tools we were given
+    assert app.requests[0]["tools"] == TOOLS and app.requests[0]["tool_choice"] == "auto"
+
+
+async def test_non_streaming_request_and_reasoning_channel(mock_llm):
+    llm, app = mock_llm
+    app.enqueue(completion("答案是 42", reasoning="先想一下……"))
+    response = await llm.chat([user_message("meaning of life?")])
+    assert app.requests[0]["stream"] is False
+    assert response.content == "答案是 42"
+    assert response.message.reasoning == "先想一下……"
+    assert response.usage.cost > 0
+
+
+async def test_inline_think_tags_are_split(mock_llm):
+    llm, app = mock_llm
+    app.enqueue(completion("<think>内部推理</think>最终答案"))
+    accumulator = await _drain(llm.stream([user_message("q")]))
+    assert "".join(accumulator.content_parts) == "最终答案"
+    assert "".join(accumulator.reasoning_parts) == "内部推理"
+
+
+async def test_stream_options_rejected_endpoint_still_works(mock_llm):
+    llm, app = mock_llm
+    app.enqueue(http_error(400, "Unrecognized request argument supplied: stream_options"))
+    app.enqueue(completion("ok", usage=(10, 5)))
+    accumulator = await _drain(llm.stream([user_message("q")]))
+    assert "".join(accumulator.content_parts) == "ok"
+    assert "stream_options" not in app.requests[1]
+    assert llm._stream_usage is False
+
+
+async def test_usage_estimated_when_endpoint_omits_it(mock_llm):
+    llm, app = mock_llm
+    response = completion("a reasonably long answer")
+    response.pop("usage")
+    app.enqueue(response)
+    result = await llm.chat([user_message("hello there")])
+    assert result.usage.input_tokens > 0 and result.usage.output_tokens > 0
+
+
+async def test_context_overflow_is_classified(mock_llm):
+    llm, app = mock_llm
+    app.enqueue(
+        http_error(
+            400,
+            "This model's maximum context length is 4096 tokens. However, you requested 5000 tokens.",
+            "invalid_request_error",
+        )
+    )
+    with pytest.raises(LLMContextLengthError):
+        await llm.chat([user_message("x" * 10)])
+
+
+async def test_auth_error_is_not_retryable(mock_llm):
+    llm, app = mock_llm
+    app.enqueue(http_error(401, "Incorrect API key provided", "invalid_api_key"))
+    with pytest.raises(LLMError) as info:
+        await llm.chat([user_message("x")])
+    assert info.value.retryable is False
+    assert info.value.details["status_code"] == 401
+
+
+# ───────────────────────── error classification ─────────────────────────
+def test_rate_limit_and_timeout_are_retryable():
+    assert is_retryable(LLMRateLimitError("slow down")) is True
+    assert is_retryable(LLMTimeoutError("late")) is True
+    assert is_retryable(LLMError("bad", retryable=False)) is False
+    assert is_retryable(LLMUnsupportedParamError("x")) is False
+
+
+def test_classify_wraps_unknown_exceptions():
+    class Weird(Exception):
+        pass
+
+    error = classify_provider_error(Weird("boom"), provider="p", model="m")
+    assert isinstance(error, LLMError) and error.retryable is False and error.model == "m"
+
+
+# ───────────────────────── accumulator / protocol helpers ─────────────────────────
+def test_accumulator_keeps_repeated_ids_and_name_fragments():
+    accumulator = StreamAccumulator()
+    # Some endpoints repeat the id/name on every fragment; others stream the name in pieces.
+    accumulator.add(LLMChunk(tool_calls=[ToolCallDelta(index=0, id="a", name="get_", arguments='{"ci')]))
+    accumulator.add(LLMChunk(tool_calls=[ToolCallDelta(index=0, id="a", name="weather", arguments='ty": "巴黎"}')]))
+    accumulator.add(LLMChunk(tool_calls=[ToolCallDelta(index=1, id="b", name="other", arguments="not json")]))
+    calls = accumulator.tool_calls()
+    assert [(c.id, c.name, c.arguments) for c in calls] == [
+        ("a", "get_weather", {"city": "巴黎"}),
+        ("b", "other", {}),
+    ]
+    assert calls[0].raw_arguments == '{"city": "巴黎"}'
+    assert calls[0].to_openai()["function"]["arguments"] == '{"city": "巴黎"}'
+    # Unparseable arguments are still preserved on the call object for auditing...
+    assert calls[1].raw_arguments == "not json" and calls[1].arguments == {}
+    # ...but echoed back as valid JSON, otherwise strict endpoints reject the history with a 400.
+    assert calls[1].to_openai()["function"]["arguments"] == "{}"
+
+
+def test_think_tag_splitter_streaming_boundaries():
+    splitter = ThinkTagSplitter()
+    out = [splitter.feed(piece) for piece in ["<thi", "nk>计划", "步骤一</th", "ink>答案", "继续"]]
+    content = "".join(c for c, _ in out)
+    reasoning = "".join(r for _, r in out)
+    assert (content, reasoning) == ("答案继续", "计划步骤一")
+    plain = ThinkTagSplitter()
+    assert plain.feed("<bold>no tags here") == ("<bold>no tags here", "")
+    assert plain.feed(" more") == (" more", "")
+
+
+def test_sanitize_drops_orphans_and_closes_unanswered():
+    request = ToolCall(name="a", arguments={})
+    unanswered = ToolCall(name="b", arguments={})
+    history = [
+        user_message("q1"),
+        Message(role=Role.ASSISTANT, content="", tool_calls=[request, unanswered]),
+        tool_message(request.id, "a-result"),
+        user_message("q2"),
+        tool_message(request.id, "late orphan"),  # request already closed by q2
+        user_message("q3"),
+    ]
+    cleaned = sanitize_for_provider(history)
+    assert [m.content for m in cleaned] == [
+        "q1",
+        "",
+        "a-result",
+        "(tool result unavailable: the run was interrupted before this call completed)",
+        "q2",
+        "q3",
+    ]
+    payload = messages_to_openai(cleaned)
+    assert [m.get("tool_call_id") for m in payload if m["role"] == "tool"] == [request.id, unanswered.id]
+
+
+def test_pricing_lookup_exact_and_prefix():
+    assert lookup_pricing("gpt-4o-mini-2024-07-18").output_per_1m == 0.60
+    assert lookup_pricing("deepseek-chat").input_per_1m == 0.14
+    assert lookup_pricing("unknown-model") is None
+    pricing = Pricing(input_per_1m=1, cached_input_per_1m=0.1, output_per_1m=2)
+    # 500k fresh input + 500k cached input + 250k output
+    assert pricing.cost(input_tokens=1_000_000, cached_tokens=500_000, output_tokens=250_000) == pytest.approx(1.05)
+
+
+# ───────────────────────── resilience ─────────────────────────
+def _fast_retry() -> RetryPolicy:
+    return RetryPolicy(max_attempts=3, base_delay=0.0)
+
+
+async def test_resilient_retries_retryable_errors_then_succeeds():
+    inner = ScriptedLLM(
+        [turn(error="rate limited"), turn(error="timeout"), turn(content="finally")], pricing=lookup_pricing("gpt-4o-mini")
+    )
+    llm = ResilientLLM(inner, retry=_fast_retry())
+    response = await llm.chat([user_message("q")])
+    assert response.content == "finally" and len(inner.calls) == 3
+    assert inner.circuit_breaker.state == "closed"
+
+
+class _HardFailure(BaseLLM):
+    kind = "hard"
+
+    def __init__(self) -> None:
+        super().__init__(model="hard")
+        self.calls = 0
+
+    async def stream(self, messages, params=None):  # type: ignore[override]
+        self.calls += 1
+        raise LLMError("bad request", retryable=False)
+        yield  # pragma: no cover - makes this an async generator
+
+
+async def test_resilient_does_not_retry_non_retryable_errors():
+    inner = _HardFailure()
+    llm = ResilientLLM(inner, retry=_fast_retry())
+    with pytest.raises(LLMError) as info:
+        await llm.chat([user_message("q")])
+    assert info.value.retryable is False and inner.calls == 1
+
+
+async def test_resilient_falls_back_to_secondary_model():
+    events: list[tuple[str, dict]] = []
+
+    async def on_event(type_: str, data: dict) -> None:
+        events.append((type_, data))
+
+    primary = ScriptedLLM([turn(error="boom")])
+    secondary = ScriptedLLM([turn("from backup")])
+    llm = ResilientLLM(primary, fallbacks=[secondary], retry=RetryPolicy(max_attempts=1), on_event=on_event)
+    response = await llm.chat([user_message("q")])
+    assert response.content == "from backup"
+    assert any("falling back" in data["message"] for _, data in events)
+
+
+async def test_circuit_breaker_opens_and_half_opens():
+    breaker = CircuitBreaker("m", failure_threshold=2, reset_timeout=0.05)
+    assert breaker.allow()
+    breaker.record_failure()
+    breaker.record_failure()
+    assert breaker.state == "open" and not breaker.allow()
+    import time
+
+    time.sleep(0.06)
+    assert breaker.state == "half_open" and breaker.allow()
+    breaker.record_success()
+    assert breaker.state == "closed"
+
+
+async def test_breaker_skips_open_model():
+    primary = ScriptedLLM([turn(error="down")] * 3)
+    primary.circuit_breaker = CircuitBreaker("p", failure_threshold=1)
+    primary.circuit_breaker.record_failure()
+    llm = ResilientLLM(primary, retry=_fast_retry())
+    with pytest.raises(LLMError):
+        await llm.chat([user_message("q")])
+    assert primary.calls == []  # never even tried
+
+
+class _MidStreamFailure(BaseLLM):
+    kind = "mid"
+
+    def __init__(self) -> None:
+        super().__init__(model="mid")
+        self.calls = 0
+
+    async def stream(self, messages, params=None):  # type: ignore[override]
+        self.calls += 1
+        yield LLMChunk(delta_content="partial")
+        raise LLMError("connection reset", retryable=True)
+
+
+async def test_mid_stream_failure_is_not_retried():
+    inner = _MidStreamFailure()
+    llm = ResilientLLM(inner, retry=_fast_retry())
+    received = []
+    with pytest.raises(LLMError) as info:
+        async for chunk in llm.stream([user_message("q")]):
+            received.append(chunk.delta_content)
+    assert received == ["partial"] and inner.calls == 1
+    assert info.value.details["mid_stream"] is True
+
+
+# ───────────────────────── routing ─────────────────────────
+def _specs() -> dict[str, ModelSpec]:
+    return {
+        "fast": ModelSpec(name="fast", model="gpt-4o-mini", tier="small", pricing=lookup_pricing("gpt-4o-mini")),
+        "smart": ModelSpec(
+            name="smart", model="gpt-4o", tier="large", pricing=lookup_pricing("gpt-4o"), capabilities={"tools", "vision"}
+        ),
+        "no-tools": ModelSpec(name="no-tools", model="glm-4-flash", tier="small", capabilities=set()),
+    }
+
+
+def _router(policy: str, **kw) -> ModelRouter:
+    tracking: list[str] = []
+
+    def factory(spec: ModelSpec, fallbacks, **_):
+        tracking.append(spec.name)
+        return ScriptedLLM([turn("ok")], model=spec.model)
+
+    router = ModelRouter(_specs(), RoutingSettings(policy=policy, **kw), llm_factory=factory)
+    router.tracking = tracking  # type: ignore[attr-defined]
+    return router
+
+
+def test_router_static_uses_default():
+    router = _router("static", default_model="fast")
+    assert router.select().spec_name == "fast"
+    assert router.select().llm.model == "gpt-4o-mini"
+    assert router.tracking == ["fast"]  # providers are built once and cached
+    router.select()
+    assert router.tracking == ["fast"]
+
+
+def test_router_respects_capability_requirements():
+    router = _router("cost")
+    decision = router.select(RouteHint(needs_tools=True))
+    assert decision.spec_name == "fast"
+    vision = router.select(RouteHint(needs_vision=True))
+    assert vision.spec_name == "smart"  # only smart advertises vision
+
+
+def test_router_cost_vs_quality_and_tier():
+    # cost: gpt-4o-mini (small, priced) beats gpt-4o (large); glm-4-flash has no known price
+    # so it is valued at the small-tier reference price and loses the tie on ordering.
+    assert _router("cost").select(RouteHint(input_tokens=1000)).spec_name == "fast"
+    assert _router("quality").select(RouteHint(needs_tools=True)).spec_name == "smart"
+    assert _router("static").select(tier="large").spec_name == "smart"
+    assert _router("static").select(model="gpt-4o-mini").reason == "explicitly requested"
+    assert _router("static").select(RouteHint(prefer_quality=True)).spec_name == "smart"
+    assert _router("static").select(RouteHint(prefer_cost=True)).spec_name == "fast"
+
+
+def test_router_complexity_policy():
+    router = _router("complexity", small_model="fast", medium_model="fast", large_model="smart")
+    # score: reasoning signal +2, large input +2, medium input +1, long history +1 → large ≥3, medium ≥1
+    assert router.select(RouteHint(input_tokens=500)).spec_name == "fast"
+    assert router.select(RouteHint(input_tokens=9_000)).spec_name == "fast"
+    assert router.select(RouteHint(text="请一步步推导这个证明")).spec_name == "fast"  # 2 → medium
+    assert router.select(RouteHint(input_tokens=30_000)).spec_name == "fast"  # 2 → medium
+    assert router.select(RouteHint(input_tokens=30_000, needs_reasoning=True)).spec_name == "smart"
+    assert router.select(RouteHint(needs_reasoning=True, history_turns=10)).spec_name == "smart"
+    assert "reasoning" in router.select(RouteHint(needs_reasoning=True)).reason
+
+
+def test_router_builds_fallback_chain():
+    specs = _specs()
+    specs["fast"].fallbacks = ["no-tools"]
+    built: list[list[str]] = []
+
+    def factory(spec, fallbacks, **_):
+        built.append([f.name for f in fallbacks])
+        return ScriptedLLM([turn("x")])
+
+    router = ModelRouter(specs, RoutingSettings(fallbacks={"fast": ["smart", "no-tools"]}), llm_factory=factory)
+    llm = router.llm("fast")
+    assert built == [["no-tools", "smart"]]  # spec-level first, then routing-level, de-duplicated
+    assert isinstance(llm, ScriptedLLM)
+    assert [s.name for s in router._fallback_specs(specs["fast"])] == ["no-tools", "smart"]
+
+
+def test_real_factory_builds_resilient_stack():
+    spec = ModelSpec(
+        name="a",
+        model="deepseek-chat",
+        api_key="k",
+        params={"temperature": 0.1, "max_tokens_field": "max_completion_tokens", "seed": 7},
+    )
+    spec_b = ModelSpec(name="b", model="gpt-4o-mini", api_key="k")
+    from myagent.core.llm.router import build_llm
+
+    llm = build_llm(spec, [spec_b])
+    assert isinstance(llm, ResilientLLM) and [m.model for m in llm.chain] == ["deepseek-chat", "gpt-4o-mini"]
+    merged = llm.inner.params(ChatParams(max_tokens=99))
+    assert merged.max_tokens == 99 and merged.extra_body == {"seed": 7} and merged.temperature == 0.1
+    assert llm.inner._max_tokens_field == "max_completion_tokens"
+    assert llm.retry.max_attempts == 3
+
+
+# ───────────────────────── offline demo model + embeddings ─────────────────────────
+async def test_demo_llm_issues_tool_call_then_summarizes():
+    llm = DemoLLM(pricing=lookup_pricing("gpt-4o-mini"))
+    names = [{"type": "function", "function": {"name": n, "parameters": {"type": "object"}}} for n in ("calculator", "get_order")]
+    first = await llm.chat([user_message("帮我算 12*8+5")], ChatParams(tools=names))
+    assert [c.name for c in first.tool_calls] == ["calculator"]
+    assert first.tool_calls[0].arguments == {"expression": "12*8+5"}
+    assert first.message.reasoning  # demo model explains its decision on the reasoning channel
+    second = await llm.chat(
+        [user_message("帮我算 12*8+5"), first.message, tool_message(first.tool_calls[0].id, "101", name="calculator")],
+        ChatParams(tools=names),
+    )
+    assert "101" in second.content and "已完成" in second.content
+    chat = await llm.chat([user_message("今天天气不错")], ChatParams(tools=names))
+    assert "离线演示模型" in chat.content and not chat.tool_calls
+
+
+async def test_hashing_embedder_is_deterministic_and_sensible():
+    embedder = CachedEmbedder(HashingEmbedder(128))
+    vectors = await embedder.embed(["如何申请退款", "退款申请的流程", "quarterly revenue report"])
+    assert vectors.shape == (3, 128)
+    again = await embedder.embed(["如何申请退款"])
+    assert (again[0] == vectors[0]).all() and embedder.hits >= 1
+    assert cosine(vectors[0], vectors[1]) > cosine(vectors[0], vectors[2])
+
+
+async def test_remote_embedder_via_mock_endpoint():
+    from myagent.core.llm.embeddings import OpenAICompatEmbedder
+
+    app = MockOpenAIApp(default=embedding_response)
+    http = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://mock/v1")
+    embedder = OpenAICompatEmbedder(model="mock-embed", api_key="k", http_client=http)
+    vectors = await embedder.embed(["sales revenue", "sales revenue"])
+    assert vectors.shape == (2, 16) and embedder.dim == 16
+    assert (vectors[0] == vectors[1]).all()
+    await embedder.aclose()
+    await http.aclose()

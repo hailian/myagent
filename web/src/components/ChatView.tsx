@@ -1,0 +1,302 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  api,
+  streamChat,
+  type AgentInfo,
+  type Citation,
+  type MessageInfo,
+  type SessionInfo,
+} from "../api";
+
+interface ChatMessage {
+  role: "user" | "assistant" | "tool";
+  content: string;
+  reasoning?: string;
+  agentTag?: string;
+  toolName?: string;
+  toolArgs?: string;
+  toolOk?: boolean;
+  citations?: Citation[];
+}
+
+export function ChatView({ agents }: { agents: AgentInfo[] }) {
+  const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [activeId, setActiveId] = useState("");
+  const [messages, setMessages] = useState<MessageInfo[]>([]);
+  const [live, setLive] = useState<ChatMessage[]>([]);
+  const [input, setInput] = useState("");
+  const [agent, setAgent] = useState("general");
+  const [busy, setBusy] = useState(false);
+  const [approval, setApproval] = useState<{ runId: string; toolCallId: string; tool: string; args: string } | null>(null);
+  const [error, setError] = useState("");
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  const refreshSessions = useCallback(async () => {
+    const { sessions } = await api.sessions();
+    setSessions(sessions);
+    return sessions;
+  }, []);
+
+  const openSession = useCallback(async (id: string) => {
+    setActiveId(id);
+    setLive([]);
+    setApproval(null);
+    const { session } = await api.session(id);
+    setMessages(session.messages || []);
+    setAgent(session.agent);
+  }, []);
+
+  useEffect(() => {
+    refreshSessions().then((items) => {
+      if (items.length) openSession(items[0].id);
+    }).catch(() => undefined);
+  }, [refreshSessions, openSession]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages, live]);
+
+  const send = async () => {
+    const content = input.trim();
+    if (!content || busy) return;
+    setError("");
+    setBusy(true);
+    setInput("");
+    const stream: ChatMessage[] = [];
+    setLive([{ role: "user", content }]);
+    let pending: { runId: string; toolCallId: string; tool: string; args: string } | null = null;
+    try {
+      await streamChat(
+        { content, session_id: activeId || undefined, agent },
+        {
+          onEvent: (event) => {
+            const { type, data, runId } = event;
+            if (type === "reasoning.delta" && data.text) {
+              const last = stream[stream.length - 1];
+              if (last && last.role === "assistant") last.reasoning = (last.reasoning || "") + data.text;
+              else stream.push({ role: "assistant", content: "", reasoning: String(data.text) });
+            } else if (type === "message.delta" && data.text) {
+              const last = stream[stream.length - 1];
+              if (last && last.role === "assistant" && !last.toolName) last.content += data.text;
+              else stream.push({ role: "assistant", content: String(data.text) });
+            } else if (type === "tool.call") {
+              stream.push({
+                role: "tool", content: "", toolName: String(data.tool),
+                toolArgs: JSON.stringify(data.arguments, null, 1),
+              });
+            } else if (type === "tool.result") {
+              const card = [...stream].reverse().find((m) => m.role === "tool" && m.toolName === data.tool && m.toolOk === undefined);
+              if (card) {
+                card.toolOk = Boolean(data.success);
+                card.content = String(data.output || "");
+              }
+            } else if (type === "approval.required") {
+              pending = {
+                runId: String(runId), toolCallId: String(data.tool_call_id),
+                tool: String(data.tool), args: JSON.stringify(data.arguments, null, 1),
+              };
+            } else if (type === "message.completed" && data.citations) {
+              const last = stream[stream.length - 1];
+              if (last && last.role === "assistant") last.citations = data.citations as Citation[];
+            } else if (type === "handoff") {
+              stream.push({ role: "assistant", content: `—— 转交专家 ${data.to} ——`, agentTag: "handoff" });
+            }
+            setLive([...stream]);
+            if (pending) setApproval(pending);
+          },
+        },
+      );
+      // Refresh persisted transcript (session may have been created server-side).
+      const items = await refreshSessions();
+      const created = items.find((s) => s.title.includes(content.slice(0, 12)) || items[0]);
+      if (!activeId && created) {
+        setActiveId(created.id);
+        const { session } = await api.session(created.id);
+        setMessages(session.messages || []);
+      } else if (activeId) {
+        const { session } = await api.session(activeId);
+        setMessages(session.messages || []);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLive([]);
+      setApproval(null);
+      setBusy(false);
+    }
+  };
+
+  const decide = async (decision: "approve" | "deny") => {
+    if (!approval) return;
+    await api.approve(approval.runId, decision, approval.toolCallId).catch((err) => setError(String(err)));
+    // Resumed events arrive on the original stream (still open); keep the UI live
+    // by refreshing the transcript shortly after the model finishes.
+    setTimeout(async () => {
+      const { session } = await api.session(approval.runId ? (await api.run(approval.runId)).run.session_id : activeId);
+      setMessages(session.messages || []);
+      setApproval(null);
+    }, 800);
+  };
+
+  const newSession = async () => {
+    const { session } = await api.createSession(agent, "新会话");
+    await refreshSessions();
+    openSession(session.id);
+  };
+
+  const removeSession = async (id: string) => {
+    await api.deleteSession(id);
+    const items = await refreshSessions();
+    if (activeId === id) {
+      if (items.length) openSession(items[0].id);
+      else {
+        setActiveId("");
+        setMessages([]);
+      }
+    }
+  };
+
+  const cancelRun = () => {
+    setApproval(null);
+    setBusy(false);
+  };
+
+  return (
+    <div className="chat-layout">
+      <aside className="session-list">
+        <button className="ghost" style={{ width: "100%", marginBottom: 8 }} onClick={newSession}>
+          + 新会话
+        </button>
+        {sessions.map((session) => (
+          <div
+            key={session.id}
+            className={`session-item ${session.id === activeId ? "active" : ""}`}
+            onClick={() => openSession(session.id)}
+          >
+            <div className="session-title">{session.title || "(无标题)"}</div>
+            <div className="session-meta">
+              {session.agent} · {session.message_count} 条 · {new Date(session.updated_at * 1000).toLocaleTimeString()}
+              <a
+                style={{ float: "right", color: "var(--red)", cursor: "pointer" }}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  removeSession(session.id);
+                }}
+              >
+                删
+              </a>
+            </div>
+          </div>
+        ))}
+      </aside>
+      <section className="chat-main">
+        <div className="chat-header">
+          <select value={agent} onChange={(event) => setAgent(event.target.value)}>
+            {agents.map((a) => (
+              <option key={a.name} value={a.name}>
+                {a.name} — {a.description || a.mode}
+              </option>
+            ))}
+          </select>
+          {busy && <span style={{ color: "var(--muted)" }}>运行中…</span>}
+        </div>
+        <div className="messages">
+          {messages.map((message) => (
+            <MessageBubble
+              key={message.id}
+              role={message.role}
+              content={message.content}
+              reasoning={message.reasoning || undefined}
+              agentTag={message.agent || undefined}
+            />
+          ))}
+          {live.map((message, index) => (
+            <MessageBubble
+              key={`live-${index}`}
+              role={message.role}
+              content={message.content}
+              reasoning={message.reasoning}
+              agentTag={message.agentTag}
+              toolName={message.toolName}
+              toolArgs={message.toolArgs}
+              toolOk={message.toolOk}
+              citations={message.citations}
+            />
+          ))}
+          {approval && (
+            <div className="approval">
+              ⚠ 需要人工审批：执行 <b>{approval.tool}</b>
+              <pre style={{ fontSize: 11 }}>{approval.args}</pre>
+              <button className="approve" onClick={() => decide("approve")}>批准</button>
+              <button className="deny" onClick={() => decide("deny")}>拒绝</button>
+              <button onClick={cancelRun}>断开</button>
+            </div>
+          )}
+          {error && <div className="banner banner-error" style={{ borderRadius: 8 }}>{error}</div>}
+          <div ref={bottomRef} />
+        </div>
+        <div className="composer">
+          <textarea
+            value={input}
+            placeholder="输入内容，Enter 发送（Shift+Enter 换行）"
+            onChange={(event) => setInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                send();
+              }
+            }}
+          />
+          <button onClick={send} disabled={busy || !input.trim()}>
+            发送
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function MessageBubble(props: {
+  role: string;
+  content: string;
+  reasoning?: string;
+  agentTag?: string;
+  toolName?: string;
+  toolArgs?: string;
+  toolOk?: boolean;
+  citations?: Citation[];
+}) {
+  if (props.role === "tool") {
+    return (
+      <div className={`tool-card ${props.toolOk === undefined ? "" : props.toolOk ? "ok" : "error"}`}>
+        <span className="tool-name">🔧 {props.toolName}</span>{" "}
+        <span className="tool-args">{props.toolArgs}</span>
+        {props.content && (
+          <pre style={{ margin: "6px 0 0", whiteSpace: "pre-wrap", maxHeight: 160, overflow: "auto", fontSize: 11 }}>
+            {props.content}
+          </pre>
+        )}
+      </div>
+    );
+  }
+  return (
+    <div className={`msg ${props.role}`}>
+      {props.agentTag && <div className="agent-tag">{props.agentTag}</div>}
+      {props.reasoning && <div className="reasoning">💭 {props.reasoning}</div>}
+      {props.content}
+      {props.citations && props.citations.length > 0 && (
+        <div className="citations">
+          来源：
+          {props.citations.map((c) => (
+            <span key={c.index}>
+              {" "}
+              <code>[{c.index}]</code>
+              {c.title}
+              {c.source ? ` (${c.source})` : ""};
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

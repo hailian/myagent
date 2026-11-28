@@ -1,0 +1,324 @@
+"""Application configuration (12-factor: environment variables + ``.env``).
+
+Nested settings map to env vars with the ``MYAGENT_`` prefix and ``__`` as the
+delimiter, e.g. ``MYAGENT_LLM__API_KEY`` or ``MYAGENT_ROUTING__POLICY=cost``.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from .core.llm.pricing import Pricing
+
+Tier = Literal["small", "medium", "large"]
+
+# Environment variables checked (in order) when no API key is configured
+# explicitly, so `OPENAI_API_KEY=... myagent serve` works in shells.
+_KEY_FALLBACKS = (
+    "MYAGENT_LLM__API_KEY",
+    "OPENAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "ZHIPUAI_API_KEY",
+    "GLM_API_KEY",
+    "DASHSCOPE_API_KEY",
+)
+_DEV_ADMIN_KEY = "change-me-admin-key"
+
+
+class ModelSpec(BaseModel):
+    """One callable chat model behind an OpenAI-compatible endpoint."""
+
+    name: str = "default"
+    model: str
+    provider: str = "openai"  # label for logs/metrics, e.g. deepseek, zhipu, openai
+    api_key: str | None = None
+    base_url: str | None = None
+    tier: Tier = "medium"
+    capabilities: set[str] = Field(default_factory=lambda: {"tools"})
+    context_window: int = 128_000
+    max_output_tokens: int = 4096
+    pricing: Pricing | None = None
+    params: dict[str, Any] = Field(default_factory=dict)  # temperature, top_p, extra_body...
+    timeout: float | None = None
+    max_retries: int | None = None
+    stream_usage: bool | None = None
+    fallbacks: list[str] = Field(default_factory=list)
+
+
+class LLMSettings(BaseModel):
+    api_key: str = ""
+    base_url: str = "https://open.bigmodel.cn/api/paas/v4"
+    model: str = "glm-4-flash"
+    tier: Tier = "medium"
+    temperature: float = 0.3
+    max_tokens: int = 4096
+    timeout: float = 120.0
+    max_retries: int = 2
+    stream_usage: bool = True
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _fallback_key(self) -> LLMSettings:
+        if not self.api_key:
+            for var in _KEY_FALLBACKS:
+                value = os.environ.get(var, "").strip()
+                if value:
+                    self.api_key = value
+                    break
+        return self
+
+
+class RoutingSettings(BaseModel):
+    policy: Literal["static", "complexity", "cost", "quality"] = "static"
+    default_model: str | None = None
+    small_model: str | None = None
+    medium_model: str | None = None
+    large_model: str | None = None
+    fallbacks: dict[str, list[str]] = Field(default_factory=dict)
+    # Complexity heuristics (policy="complexity").
+    medium_input_tokens: int = 6_000
+    large_input_tokens: int = 24_000
+    reasoning_keywords: list[str] = Field(
+        default_factory=lambda: [
+            "一步步",
+            "推导",
+            "证明",
+            "深入分析",
+            "对比.*方案",
+            "step by step",
+            "prove",
+            "derive",
+        ]
+    )
+
+
+class EmbeddingSettings(BaseModel):
+    provider: Literal["auto", "openai", "hash"] = "auto"
+    model: str = "text-embedding-3-small"
+    api_key: str | None = None
+    base_url: str | None = None
+    dim: int = 256  # only used by the hash provider
+    batch_size: int = 64
+    cache_size: int = 10_000
+
+
+class RerankSettings(BaseModel):
+    enabled: bool = False
+    provider: Literal["llm"] = "llm"
+    top_n: int = 5
+
+
+class MemorySettings(BaseModel):
+    enabled: bool = True
+    auto_extract: bool = True
+    recall_top_k: int = 5
+    recall_threshold: float = 0.55
+    merge_threshold: float = 0.9
+    extract_tier: Tier = "small"
+    extract_min_importance: float = 0.4
+    summarize: bool = True
+
+
+class ContextSettings(BaseModel):
+    max_input_tokens: int = 24_000
+    keep_last: int = 12
+    tool_result_max_tokens: int = 3_000
+    summary_trigger_ratio: float = 0.7
+
+
+class AgentSettings(BaseModel):
+    max_steps: int = 12
+    step_max_iterations: int = 5  # ReAct iterations allowed per plan step
+    parallel_tool_calls: bool = True
+    approval_policy: Literal["never", "dangerous", "write_and_dangerous"] = "dangerous"
+    max_cost_per_run: float = 2.0
+    max_seconds_per_run: float = 300.0
+    output_guardrails: bool = True
+
+
+class CacheSettings(BaseModel):
+    enabled: bool = True
+    ttl_seconds: int = 3600
+    max_entries: int = 1000
+    semantic_enabled: bool = False
+    semantic_threshold: float = 0.93
+
+
+class ToolsSettings(BaseModel):
+    enabled: list[str] | None = None  # None/[] = every built-in tool
+    disabled: list[str] = Field(default_factory=list)
+    sandbox_dir: Path | None = None  # defaults to <data_dir>/sandbox
+    http_allowed_hosts: list[str] = Field(default_factory=list)  # empty = block private nets only
+    http_timeout: float = 20.0
+    search_backend: Literal["auto", "none", "tavily", "static"] = "auto"
+    tavily_api_key: str | None = None
+    static_search_file: Path | None = None
+    python_timeout: float = 60.0
+    sql_databases: dict[str, str] = Field(default_factory=dict)  # name -> sqlite file
+
+
+class MCPServerConfig(BaseModel):
+    name: str
+    transport: Literal["stdio", "http"] = "stdio"
+    command: str | None = None
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] = Field(default_factory=dict)
+    cwd: str | None = None
+    url: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict)
+    enabled: bool = True
+    timeout: float = 60.0
+    required_permission: str | None = "mcp:use"
+
+    @model_validator(mode="after")
+    def _transport_fields(self) -> MCPServerConfig:
+        if self.transport == "stdio" and not self.command:
+            raise ValueError(f"MCP server '{self.name}': stdio transport requires 'command'")
+        if self.transport == "http" and not self.url:
+            raise ValueError(f"MCP server '{self.name}': http transport requires 'url'")
+        return self
+
+
+class ApiKeySpec(BaseModel):
+    key: str
+    subject: str = "user"
+    roles: list[str] = Field(default_factory=lambda: ["viewer"])
+    permissions: list[str] = Field(default_factory=list)  # extra grants beyond the role
+
+
+class AuthSettings(BaseModel):
+    enabled: bool = True
+    api_keys: dict[str, ApiKeySpec] = Field(
+        default_factory=lambda: {"admin": ApiKeySpec(key=_DEV_ADMIN_KEY, subject="admin", roles=["admin"])}
+    )
+    jwt_secret: str | None = None
+    jwt_algorithm: str = "HS256"
+    jwt_ttl_seconds: int = 86_400
+
+
+class AuditSettings(BaseModel):
+    enabled: bool = True
+    log_prompts: bool = False  # include full prompts/outputs in audit records
+    retention_days: int = 90
+
+
+class ObservabilitySettings(BaseModel):
+    traces_enabled: bool = True
+    metrics_enabled: bool = True
+    service_name: str = "myagent"
+    otlp_endpoint: str | None = None  # enables the OpenTelemetry bridge
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=(".env",),
+        env_file_encoding="utf-8",
+        env_prefix="MYAGENT_",
+        env_nested_delimiter="__",
+        extra="ignore",
+    )
+
+    app_name: str = "myagent"
+    environment: Literal["development", "test", "production"] = "development"
+    debug: bool = False
+    log_level: str = "INFO"
+    log_format: Literal["auto", "json", "text"] = "auto"
+    host: str = "0.0.0.0"
+    port: int = 8000
+    api_prefix: str = "/api/v1"
+    cors_origins: list[str] = Field(default_factory=lambda: ["*"])
+    database_url: str = "sqlite+aiosqlite:///./data/myagent.db"
+    data_dir: Path = Path("data")
+    examples_dir: Path | None = None
+    default_agent: str = "general"
+
+    llm: LLMSettings = Field(default_factory=LLMSettings)
+    models: dict[str, ModelSpec] = Field(default_factory=dict)
+    routing: RoutingSettings = Field(default_factory=RoutingSettings)
+    embeddings: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
+    rerank: RerankSettings = Field(default_factory=RerankSettings)
+    memory: MemorySettings = Field(default_factory=MemorySettings)
+    context: ContextSettings = Field(default_factory=ContextSettings)
+    agent: AgentSettings = Field(default_factory=AgentSettings)
+    cache: CacheSettings = Field(default_factory=CacheSettings)
+    tools: ToolsSettings = Field(default_factory=ToolsSettings)
+    mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
+    auth: AuthSettings = Field(default_factory=AuthSettings)
+    audit: AuditSettings = Field(default_factory=AuditSettings)
+    observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
+
+    @model_validator(mode="after")
+    def _validate(self) -> Settings:
+        for name, spec in self.models.items():
+            if spec.name == "default":
+                spec.name = name
+            spec.api_key = spec.api_key or self.llm.api_key or None
+            spec.base_url = spec.base_url or self.llm.base_url
+            if spec.pricing is None:
+                spec.pricing = _lookup_pricing(spec.model)
+        if self.environment == "production" and self.auth.enabled:
+            for name, spec in self.auth.api_keys.items():
+                if spec.key == _DEV_ADMIN_KEY:
+                    raise ValueError(
+                        f"refusing to start in production with the default API key '{name}'; set MYAGENT_AUTH__API_KEYS"
+                    )
+        return self
+
+    # ───────────────────────── derived values ─────────────────────────
+    @property
+    def offline(self) -> bool:
+        """No LLM key configured: the deterministic demo model is used instead."""
+        return not self.llm.api_key and not any(spec.api_key for spec in self.models.values())
+
+    @property
+    def sandbox_dir(self) -> Path:
+        return self.tools.sandbox_dir or (self.data_dir / "sandbox")
+
+    @property
+    def embedding_provider(self) -> str:
+        if self.embeddings.provider != "auto":
+            return self.embeddings.provider
+        # Only use a remote embedding API when it was configured explicitly;
+        # chat endpoints (DeepSeek, GLM...) generally do not serve /embeddings.
+        configured = bool(self.embeddings.model_fields_set & {"api_key", "base_url"})
+        return "openai" if configured and not self.offline else "hash"
+
+    def resolve_model_specs(self) -> dict[str, ModelSpec]:
+        """Model table used by the router: explicit ``models`` or the single ``llm`` config."""
+        if self.models:
+            return dict(self.models)
+        llm = self.llm
+        return {
+            "default": ModelSpec(
+                name="default",
+                model=llm.model,
+                api_key=llm.api_key or None,
+                base_url=llm.base_url,
+                tier=llm.tier,
+                max_output_tokens=llm.max_tokens,
+                pricing=_lookup_pricing(llm.model),
+                params={
+                    "temperature": llm.temperature,
+                    "max_tokens": llm.max_tokens,
+                    **({"extra_body": llm.extra_body} if llm.extra_body else {}),
+                },
+                timeout=llm.timeout,
+                max_retries=llm.max_retries,
+                stream_usage=llm.stream_usage,
+            )
+        }
+
+    def ensure_dirs(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.sandbox_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _lookup_pricing(model: str) -> Pricing | None:
+    from .core.llm.pricing import lookup_pricing
+
+    return lookup_pricing(model)

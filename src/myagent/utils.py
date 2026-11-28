@@ -1,0 +1,189 @@
+"""Small helpers used across the codebase: ids, token estimation, JSON repair."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+import time
+import uuid
+from collections.abc import Callable
+from typing import Any, TypeVar
+
+T = TypeVar("T")
+
+# Hiragana, Katakana, CJK radicals/unified ideographs, fullwidth forms.
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"', re.DOTALL)
+_CONTROL_RE = re.compile(r"[\x00-\x1f]")
+JSON_OPENERS = ("{", "[")
+
+
+def new_id(prefix: str = "") -> str:
+    core = uuid.uuid4().hex
+    return f"{prefix}_{core}" if prefix else core
+
+
+def now() -> float:
+    return time.time()
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate the token count of ``text`` without a tokenizer download.
+
+    CJK characters are roughly one token each; latin words average ~1.3 tokens
+    and the remaining punctuation/whitespace ~4 characters per token. The
+    estimate is deliberately conservative (it rounds up) because it gates how
+    much history we send to the model.
+    """
+    if not text:
+        return 0
+    cjk = len(_CJK_RE.findall(text))
+    words = _WORD_RE.findall(text)
+    letters = sum(len(word) for word in words)
+    rest = len(text) - cjk - letters
+    return max(1, cjk + math.ceil(len(words) * 1.3) + math.ceil(rest / 4))
+
+
+def truncate_text(text: str, max_chars: int, head_ratio: float = 0.6) -> str:
+    """Clip ``text`` to ``max_chars`` keeping both the head and the tail."""
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    head = max(1, int(max_chars * head_ratio))
+    tail = max(0, max_chars - head)
+    omitted = len(text) - head - tail
+    return f"{text[:head]}\n...[truncated {omitted} chars]...\n{text[len(text) - tail :] if tail else ''}"
+
+
+def truncate_by_tokens(text: str, max_tokens: int) -> str:
+    """Clip ``text`` so its estimated token count stays below ``max_tokens``."""
+    if estimate_tokens(text) <= max_tokens:
+        return text
+    # ~3.5 chars per token on average; a second pass tightens the estimate.
+    approx_chars = max(1, int(max_tokens * 3.5))
+    if estimate_tokens(text[:approx_chars]) > max_tokens:
+        while approx_chars > 1 and estimate_tokens(text[:approx_chars]) > max_tokens:
+            approx_chars = int(approx_chars * 0.9)
+    return truncate_text(text, approx_chars)
+
+
+def _scan_balanced(text: str, start: int) -> str | None:
+    opener = text[start]
+    closer = "}" if opener == "{" else "]"
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return text[start : i + 1]
+    return None  # unbalanced: the model output was probably cut off
+
+
+def _repair_json(candidate: str) -> str:
+    """Apply the fixes that cover most malformed LLM JSON: trailing commas,
+    unescaped control characters inside strings, Python/JS literals."""
+    fixed = _TRAILING_COMMA_RE.sub(r"\1", candidate)
+
+    def _escape_controls(match: re.Match[str]) -> str:
+        body = _CONTROL_RE.sub(lambda m: json.dumps(m.group())[1:-1], match.group()[1:-1])
+        return f'"{body}"'
+
+    fixed = _STRING_RE.sub(_escape_controls, fixed)
+    outside = _STRING_RE.split(fixed)
+    strings = _STRING_RE.findall(fixed)
+    revived: list[str] = []
+    for i, chunk in enumerate(outside):
+        chunk = re.sub(r"\bTrue\b", "true", chunk)
+        chunk = re.sub(r"\bFalse\b", "false", chunk)
+        chunk = re.sub(r"\bNone\b|\bNaN\b|Infinity", "null", chunk)
+        revived.append(chunk)
+        if i < len(strings):
+            revived.append(strings[i])
+    return "".join(revived)
+
+
+def extract_json(text: str) -> Any | None:
+    """Extract the first parseable JSON value from ``text``.
+
+    Handles raw JSON, fenced ```json blocks and JSON surrounded by prose, and
+    falls back to light repair before giving up.
+    """
+    if not text:
+        return None
+    stripped = text.strip()
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        pass
+    pos = 0
+    while True:
+        starts = [stripped.find(op, pos) for op in JSON_OPENERS]
+        starts = [s for s in starts if s >= 0]
+        if not starts:
+            return None
+        start = min(starts)
+        candidate = _scan_balanced(stripped, start)
+        if candidate is None:
+            pos = start + 1
+            continue
+        for attempt in (candidate, _repair_json(candidate)):
+            try:
+                return json.loads(attempt)
+            except json.JSONDecodeError:
+                continue
+        pos = start + 1
+
+
+def parse_tool_arguments(raw: str | dict | None) -> dict[str, Any] | None:
+    """Best-effort parse of tool-call arguments into a dict (``None`` on failure)."""
+    if raw is None or raw == "":
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        value = extract_json(raw) if isinstance(raw, str) else None
+    return value if isinstance(value, dict) else None
+
+
+def json_dumps(obj: Any, *, indent: int | None = None) -> str:
+    return json.dumps(obj, ensure_ascii=False, indent=indent, default=str)
+
+
+def safe_json_loads(raw: str | None) -> dict[str, Any]:
+    """Parse a JSON object, returning ``{}`` instead of raising."""
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+async def run_sync(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """Run a blocking function off the event loop while preserving contextvars."""
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))

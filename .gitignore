@@ -1,0 +1,33 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# Runtime state (sqlite db, vector cache, sandbox workspace)
+data/
+sandbox/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Secrets
+.env
+.env.local
+
+# Web console build tooling
+web/node_modules/
+
+.DS_Store
+.idea/
+.vscode/
+
+web/*.tsbuildinfo

@@ -1,0 +1,306 @@
+"""OpenAI-compatible chat provider.
+
+One implementation covers OpenAI, Azure OpenAI, DeepSeek, Zhipu GLM, Alibaba
+DashScope (compatible mode), Moonshot, vLLM, Ollama, LiteLLM proxies, ... —
+anything exposing ``POST /chat/completions``. Provider quirks handled here:
+
+* tool calls streamed as fragments (``index``/``id``/``name`` + ``arguments``);
+* reasoning models: ``reasoning_content`` (DeepSeek/GLM) or inline ``<think>``
+  tags (vLLM/Ollama-served distills) are surfaced on a separate channel;
+* ``stream_options={"include_usage": true}`` is disabled automatically when an
+  endpoint rejects it, so token accounting still works without it;
+* context-window overflow is classified distinctly so callers can compress.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import AsyncIterator
+from typing import Any
+
+from ...errors import (
+    LLMContextLengthError,
+    LLMError,
+    LLMParseError,
+    LLMRateLimitError,
+    LLMTimeoutError,
+    LLMUnsupportedParamError,
+)
+from ...utils import estimate_tokens, new_id, parse_tool_arguments
+from ..types import Message, Role, ToolCall, Usage
+from .base import (
+    BaseLLM,
+    ChatParams,
+    LLMChunk,
+    LLMResponse,
+    ThinkTagSplitter,
+    ToolCallDelta,
+    messages_to_openai,
+)
+from .pricing import Pricing
+
+_CONTEXT_OVERFLOW_MARKERS = (
+    "context length",
+    "context window",
+    "context_length_exceeded",
+    "maximum context",
+    "prompt is too long",
+    "too many tokens",
+    "reduce the length",
+    "max_tokens",  # vLLM: "longest prompt ... is larger than the maximum model length"
+)
+
+
+def _reasoning_of(obj: Any) -> str:
+    extra = getattr(obj, "model_extra", None) or {}
+    value = (
+        extra.get("reasoning_content")
+        or extra.get("reasoning")
+        or getattr(obj, "reasoning_content", None)
+        or getattr(obj, "reasoning", None)
+    )
+    return value if isinstance(value, str) else ""
+
+
+def _error_body(exc: Exception) -> dict[str, Any]:
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        inner = body.get("error", body)
+        if isinstance(inner, dict):
+            return {k: v for k, v in inner.items() if k in ("message", "type", "code", "param")}
+    return {}
+
+
+def _looks_like_context_overflow(message: str) -> bool:
+    lowered = message.lower()
+    return any(marker in lowered for marker in _CONTEXT_OVERFLOW_MARKERS)
+
+
+def _tool_delta(call: Any) -> ToolCallDelta:
+    fn = getattr(call, "function", None)
+    return ToolCallDelta(
+        index=int(getattr(call, "index", 0) or 0),
+        id=getattr(call, "id", None),
+        name=getattr(fn, "name", None) if fn else None,
+        arguments=(getattr(fn, "arguments", None) or "") if fn else "",
+    )
+
+
+def classify_provider_error(exc: Exception, *, provider: str, model: str) -> LLMError:
+    """Normalize SDK/transport exceptions into the project's LLM error family."""
+    import openai
+
+    if isinstance(exc, LLMError):
+        return exc
+    if isinstance(exc, openai.APITimeoutError | asyncio.TimeoutError | TimeoutError):
+        return LLMTimeoutError(str(exc) or "request timed out", provider=provider, model=model)
+    if isinstance(exc, openai.RateLimitError):
+        return LLMRateLimitError(str(exc), provider=provider, model=model)
+    if isinstance(exc, openai.APIConnectionError | openai.InternalServerError):
+        return LLMError(str(exc), provider=provider, model=model, retryable=True)
+    if isinstance(exc, openai.APIStatusError):
+        status = int(getattr(exc, "status_code", 0) or 0)
+        body = _error_body(exc)
+        message = str(body.get("message") or exc)
+        if status == 400 and "stream_options" in message.lower():
+            return LLMUnsupportedParamError(message, provider=provider, model=model, details={"param": "stream_options"})
+        if status == 400 and _looks_like_context_overflow(message):
+            return LLMContextLengthError(message, provider=provider, model=model, details=body)
+        return LLMError(
+            message,
+            provider=provider,
+            model=model,
+            retryable=status in (408, 409, 425),
+            details={"status_code": status, **body},
+        )
+    return LLMError(str(exc) or exc.__class__.__name__, provider=provider, model=model)
+
+
+class OpenAICompatLLM(BaseLLM):
+    kind = "openai"
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        api_key: str,
+        base_url: str | None = None,
+        organization: str | None = None,
+        provider: str = "openai",
+        name: str | None = None,
+        timeout: float = 120.0,
+        max_retries: int = 0,  # retries belong to ResilientLLM, which also owns fallbacks
+        default_params: ChatParams | None = None,
+        pricing: Pricing | None = None,
+        context_window: int = 128_000,
+        max_output_tokens: int = 4096,
+        capabilities: set[str] | None = None,
+        stream_usage: bool = True,
+        parse_think_tags: bool = True,
+        max_tokens_field: str = "max_tokens",  # "max_completion_tokens" for OpenAI reasoning models
+        http_client: Any | None = None,
+    ) -> None:
+        super().__init__(
+            model=model,
+            name=name,
+            pricing=pricing,
+            context_window=context_window,
+            max_output_tokens=max_output_tokens,
+            capabilities=capabilities,
+            default_params=default_params,
+        )
+        from openai import AsyncOpenAI
+
+        self.provider = provider
+        self._stream_usage = stream_usage
+        self._parse_think_tags = parse_think_tags
+        self._max_tokens_field = max_tokens_field
+        self._owns_client = http_client is None
+        self._client = AsyncOpenAI(
+            api_key=api_key or "EMPTY",  # local runtimes (Ollama/vLLM) accept any value
+            base_url=base_url,
+            organization=organization,
+            timeout=timeout,
+            max_retries=max_retries,
+            http_client=http_client,
+        )
+
+    # ───────────────────────── request building ─────────────────────────
+    def _request_kwargs(self, messages: list[Message], params: ChatParams | None, *, stream: bool) -> dict[str, Any]:
+        merged = self.params(params)
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages_to_openai(messages),
+            "stream": stream,
+        }
+        for key in ("temperature", "top_p", "stop", "tool_choice"):
+            if (value := getattr(merged, key)) is not None:
+                kwargs[key] = value
+        if max_tokens := merged.max_tokens or self.max_output_tokens:
+            kwargs[self._max_tokens_field] = max_tokens
+        if merged.tools:
+            kwargs["tools"] = merged.tools
+            kwargs.setdefault("tool_choice", "auto")
+        if merged.response_format:
+            kwargs["response_format"] = merged.response_format
+        kwargs.update(merged.extra_body)
+        if stream and self._stream_usage:
+            kwargs["stream_options"] = {"include_usage": True}
+        return kwargs
+
+    # ───────────────────────── streaming ─────────────────────────
+    async def stream(self, messages: list[Message], params: ChatParams | None = None) -> AsyncIterator[LLMChunk]:
+        kwargs = self._request_kwargs(messages, params, stream=True)
+        try:
+            source = await self._client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            error = classify_provider_error(exc, provider=self.provider, model=self.model)
+            if not isinstance(error, LLMUnsupportedParamError) or not self._stream_usage:
+                raise error from exc
+            # Endpoint does not implement stream_options: drop it and continue
+            # (usage is then estimated from the text by the caller).
+            self._stream_usage = False
+            kwargs.pop("stream_options", None)
+            try:
+                source = await self._client.chat.completions.create(**kwargs)
+            except Exception as retry_exc:
+                raise classify_provider_error(retry_exc, provider=self.provider, model=self.model) from retry_exc
+
+        splitter = ThinkTagSplitter() if self._parse_think_tags else None
+        try:
+            async for chunk in source:
+                if not chunk.choices:
+                    # Trailing chunk that only carries usage.
+                    if chunk.usage:
+                        yield LLMChunk(usage=Usage.from_openai(chunk.usage), model=chunk.model)
+                    continue
+                choice = chunk.choices[0]
+                delta = choice.delta
+                content = delta.content or ""
+                reasoning = _reasoning_of(delta)
+                if splitter and content:
+                    content, from_tags = splitter.feed(content)
+                    reasoning += from_tags
+                tool_deltas = [_tool_delta(call) for call in (delta.tool_calls or [])]
+                yield LLMChunk(
+                    delta_content=content,
+                    delta_reasoning=reasoning,
+                    tool_calls=tool_deltas,
+                    finish_reason=choice.finish_reason,
+                    usage=Usage.from_openai(chunk.usage) if chunk.usage else None,
+                    model=chunk.model,
+                )
+            if splitter:
+                content, reasoning = splitter.flush()
+                if content or reasoning:
+                    yield LLMChunk(delta_content=content, delta_reasoning=reasoning)
+        except Exception as exc:
+            raise classify_provider_error(exc, provider=self.provider, model=self.model) from exc
+
+    # ───────────────────────── non-streaming ─────────────────────────
+    async def chat(self, messages: list[Message], params: ChatParams | None = None) -> LLMResponse:
+        kwargs = self._request_kwargs(messages, params, stream=False)
+        started = time.perf_counter()
+        try:
+            completion = await self._client.chat.completions.create(**kwargs)
+        except Exception as exc:
+            raise classify_provider_error(exc, provider=self.provider, model=self.model) from exc
+        if not completion.choices:
+            raise LLMParseError("the model returned an empty completion", provider=self.provider, model=self.model)
+        choice = completion.choices[0]
+        payload = choice.message
+        content = payload.content or ""
+        reasoning = _reasoning_of(payload)
+        if self._parse_think_tags and content:
+            splitter = ThinkTagSplitter()
+            head, from_tags = splitter.feed(content)
+            tail, tail_reasoning = splitter.flush()
+            content, reasoning = head + tail, reasoning + from_tags + tail_reasoning
+
+        tool_calls: list[ToolCall] = []
+        for call in getattr(payload, "tool_calls", None) or []:
+            if call.function is None:
+                continue
+            raw = getattr(call.function, "arguments", None) or "{}"
+            tool_calls.append(
+                ToolCall(
+                    id=getattr(call, "id", None) or new_id("call"),
+                    name=call.function.name,
+                    arguments=parse_tool_arguments(raw) or {},
+                    raw_arguments=raw,
+                )
+            )
+        if completion.usage:
+            usage = Usage.from_openai(completion.usage)
+        else:
+            usage = Usage(
+                input_tokens=estimate_tokens(" ".join(m.content for m in messages)),
+                output_tokens=estimate_tokens(content) + sum(estimate_tokens(c.raw_arguments or "") for c in tool_calls),
+            )
+        usage.cost = self.cost(usage)
+        latency_ms = (time.perf_counter() - started) * 1000
+        return LLMResponse(
+            message=Message(
+                role=Role.ASSISTANT,
+                content=content,
+                tool_calls=tool_calls,
+                reasoning=reasoning or None,
+                metadata={
+                    "model": completion.model,
+                    "provider": self.provider,
+                    "finish_reason": choice.finish_reason,
+                    "latency_ms": latency_ms,
+                },
+            ),
+            usage=usage,
+            finish_reason=choice.finish_reason,
+            model=completion.model,
+            provider=self.provider,
+            latency_ms=latency_ms,
+            ttft_ms=latency_ms,
+        )
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.close()

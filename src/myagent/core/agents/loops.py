@@ -1,0 +1,645 @@
+"""Agent execution loops.
+
+Three strategies share one plumbing layer (:class:`LoopServices`):
+
+* **ReAct** — interleave reasoning and tool calls until the model answers;
+* **Plan-and-Execute** — produce a JSON plan once, execute steps (each step is a
+  bounded ReAct mini-loop), re-plan once on failure, then synthesize;
+* **Supervisor** — classify the request, hand off to expert sub-agents, and
+  integrate their reports (the handoff pattern for multi-agent work).
+
+All loops stream `message.delta` events as tokens arrive, emit tool/plan/handoff
+events, respect budgets (steps/cost/wall-clock/cancellation) and surface
+`ApprovalRequired` for human-in-the-loop pauses.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from ...errors import ApprovalRequired, LLMBudgetExceededError, LLMParseError, RunCancelled
+from ...utils import extract_json, truncate_text
+from ..events import EventEmitter, EventType
+from ..llm.base import BaseLLM, ChatParams
+from ..llm.router import RouteHint
+from ..types import Message, Role, ToolCall, Usage, tool_message, user_message
+from .spec import PLAN_PROMPT, REPLAN_PROMPT, AgentSpec
+
+if TYPE_CHECKING:
+    from ..context_engineering import ContextBuilder
+    from ..llm.router import ModelRouter
+
+EventEmitterFactory = Callable[[str], EventEmitter]
+CancelCheck = Callable[[], bool]
+
+
+@dataclass
+class LoopServices:
+    router: ModelRouter
+    registry: Any  # ToolRegistry
+    context_builder: ContextBuilder
+    memory: Any | None = None  # MemoryService
+    knowledge: Any | None = None  # KnowledgeService
+    settings: Any | None = None  # myagent Settings (budgets)
+    container: Any | None = None  # AppServices handed to ToolContext.services
+    metrics: Any | None = None
+    guardrail: Any | None = None
+
+
+@dataclass
+class LoopBudget:
+    """Mutable per-run accounting shared by nested loops."""
+
+    max_steps: int = 12
+    max_cost: float = 2.0
+    deadline: float | None = None
+    usage: Usage = field(default_factory=Usage)
+    steps: int = 0
+    tool_calls: int = 0
+    tool_errors: int = 0
+
+    def add(self, usage: Usage) -> None:
+        self.usage = self.usage + usage
+
+    def next_step(self) -> int:
+        self.steps += 1
+        if self.steps > self.max_steps:
+            raise LLMBudgetExceededError(f"run exceeded the {self.max_steps}-step budget")
+        return self.steps
+
+    def check(self) -> None:
+        if self.usage.cost > self.max_cost:
+            raise LLMBudgetExceededError(f"run exceeded the ${self.max_cost:.2f} cost budget")
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise LLMBudgetExceededError("run exceeded its wall-clock budget")
+
+
+@dataclass
+class ConversationState:
+    """Messages and rolling summary for one conversation (owned by the runner)."""
+
+    messages: list[Message] = field(default_factory=list)
+    rolling_summary: str | None = None
+
+    def add(self, message: Message) -> None:
+        self.messages.append(message)
+
+
+@dataclass
+class LoopResult:
+    final: Message
+    usage: Usage
+    budget: LoopBudget
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    routed_model: str | None = None
+    handoffs: list[dict[str, Any]] = field(default_factory=list)
+    plan: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _tier_of(spec: AgentSpec) -> str | None:
+    if spec.model in ("small", "medium", "large"):
+        return spec.model
+    return None
+
+
+class BaseLoop:
+    """Shared model-call / tool-execution machinery for all strategies."""
+
+    def __init__(self, services: LoopServices, spec: AgentSpec, events: EventEmitter) -> None:
+        self.services = services
+        self.spec = spec
+        self.events = events
+
+    # ───────────────────────── model access ─────────────────────────
+    def _route(self, state: ConversationState, budget: LoopBudget) -> tuple[BaseLLM, str]:
+        router = self.services.router
+        hint = RouteHint(
+            input_tokens=sum(len(m.content) for m in state.messages) // 2,
+            history_turns=sum(1 for m in state.messages if m.role is Role.USER),
+            needs_tools=True,
+            prefer_quality=False,
+        )
+        if self.spec.model and self.spec.model not in ("small", "medium", "large"):
+            decision = router.select(hint, model=self.spec.model)
+        else:
+            decision = router.select(hint, tier=_tier_of(self.spec))
+        return decision.llm, decision.model
+
+    async def call_model(
+        self,
+        *,
+        messages: list[Message],
+        tool_schemas: list[dict[str, Any]],
+        budget: LoopBudget,
+        params: ChatParams | None = None,
+        stream_events: bool = True,
+        agent_name: str | None = None,
+    ) -> Message:
+        """One model turn with streaming deltas; appends usage to the budget."""
+        llm, model = self._route(ConversationState(messages=messages), budget)
+        merged = llm.params(params)
+        if tool_schemas and llm.supports_tools:
+            merged = merged.merge(ChatParams(tools=tool_schemas, tool_choice="auto"))
+        await self.events.emit(EventType.AGENT_STARTED, {"model": model}, agent=agent_name or self.spec.name)
+        accumulator_usage = Usage()
+        from ..llm.base import StreamAccumulator
+
+        accumulator = StreamAccumulator()
+        async for chunk in llm.stream(messages, merged):
+            budget.add(chunk.usage or Usage())
+            accumulator_usage = accumulator_usage + (chunk.usage or Usage())
+            if stream_events and chunk.delta_content:
+                await self.events.emit(EventType.MESSAGE_DELTA, {"text": chunk.delta_content}, agent=agent_name or self.spec.name)
+            if stream_events and chunk.delta_reasoning:
+                await self.events.emit(
+                    EventType.REASONING_DELTA, {"text": chunk.delta_reasoning}, agent=agent_name or self.spec.name
+                )
+            accumulator.add(chunk)
+        message = accumulator.message(agent=agent_name or self.spec.name)
+        message.metadata["usage"] = accumulator_usage
+        if accumulator_usage.is_empty():
+            # stream without usage → estimate so budgets still bind
+            estimated = Usage(input_tokens=sum(len(m.content) for m in messages) // 3, output_tokens=len(message.content) // 3)
+            message.metadata["usage"] = estimated
+            budget.add(estimated)
+        await self.events.emit(
+            EventType.AGENT_COMPLETED,
+            {"model": model, "tool_calls": [c.name for c in message.tool_calls], "chars": len(message.content)},
+            agent=agent_name or self.spec.name,
+        )
+        return message
+
+    # ───────────────────────── tool execution ─────────────────────────
+    async def run_tools(
+        self,
+        calls: list[ToolCall],
+        ctx: Any,  # ToolContext
+        budget: LoopBudget,
+        *,
+        state: ConversationState,
+        agent_name: str | None = None,
+    ) -> None:
+        """Execute tool calls (parallel when allowed), appending results to history.
+
+        Raises :class:`ApprovalRequired` after the request message is already in
+        history, so a resume can simply execute the pending call.
+        """
+        if not calls:
+            return
+        for call in calls:
+            await self.events.emit(
+                EventType.TOOL_CALL,
+                {"tool": call.name, "arguments": call.arguments, "tool_call_id": call.id},
+                agent=agent_name or self.spec.name,
+            )
+        if self.spec.parallel_tool_calls and len(calls) > 1:
+            results = await asyncio.gather(*(self._invoke_one(call, ctx, budget, agent_name=agent_name) for call in calls))
+        else:
+            results = [await self._invoke_one(call, ctx, budget, agent_name=agent_name) for call in calls]
+        for call, (result, latency_ms) in zip(calls, results, strict=True):
+            state.add(tool_message(call.id, result.output, name=call.name, latency_ms=latency_ms))
+            await self.events.emit(
+                EventType.TOOL_RESULT,
+                {
+                    "tool": call.name,
+                    "tool_call_id": call.id,
+                    "success": result.success,
+                    "output": truncate_text(result.output, 2000),
+                    "artifacts": [a.model_dump() for a in result.artifacts],
+                    "latency_ms": round(latency_ms, 1),
+                },
+                agent=agent_name or self.spec.name,
+            )
+
+    async def _invoke_one(self, call: ToolCall, ctx: Any, budget: LoopBudget, *, agent_name: str | None):
+        started = time.monotonic()
+        budget.tool_calls += 1
+        result = await self.services.registry.invoke(call, ctx=ctx)
+        if not result.success:
+            budget.tool_errors += 1
+        return result, (time.monotonic() - started) * 1000
+
+    # ───────────────────────── recall ─────────────────────────
+    async def memory_block(self, subject: str, query: str) -> str:
+        if not (self.spec.use_memory and self.services.memory):
+            return ""
+        try:
+            return await self.services.memory.recall_block(subject, query)
+        except Exception:  # noqa: BLE001 - memory is an enhancement, never a blocker
+            return ""
+
+    async def knowledge_block(self, query: str, ctx: Any) -> tuple[str, list[dict[str, Any]]]:
+        if not (self.spec.use_knowledge and self.services.knowledge):
+            return "", []
+        try:
+            hits = await self.services.knowledge.search(query, principal=ctx.principal, top_k=self.spec.knowledge_top_k)
+        except Exception:  # noqa: BLE001
+            return "", []
+        if not hits:
+            return "", []
+        lines = ["以下是与当前问题相关的知识库资料（回答时引用来源编号 [n]）："]
+        citations = []
+        for index, hit in enumerate(hits, 1):
+            body = getattr(hit, "text", None) or getattr(hit, "content", "")
+            lines.append(f"[{index}] {hit.title}" + (f"（第 {hit.page} 页）" if hit.page else "") + f"\n{body}")
+            citations.append(
+                {
+                    "index": index,
+                    "document_id": hit.document_id,
+                    "title": hit.title,
+                    "source": hit.source,
+                    "page": hit.page,
+                    "chunk_id": hit.chunk_id,
+                    "score": round(hit.score, 4),
+                    "snippet": body[:200],
+                }
+            )
+        await self.events.emit(EventType.RETRIEVAL, {"query": query, "hits": len(hits), "citations": citations})
+        return "\n\n".join(lines), citations
+
+
+class ReActLoop(BaseLoop):
+    """Reason → act → observe, repeated until the model produces a final answer."""
+
+    async def run(
+        self,
+        state: ConversationState,
+        ctx: Any,
+        budget: LoopBudget,
+        *,
+        subject: str = "anonymous",
+    ) -> LoopResult:
+        tool_schemas = self.services.registry.to_openai(ctx.principal, self.spec.tools)
+        citations: list[dict[str, Any]] = []
+        routed: str | None = None
+        last_user = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
+        while True:
+            budget.check()
+            step_no = budget.next_step()
+            await self.events.emit(EventType.STEP_STARTED, {"step": step_no, "mode": "react"})
+            memory = await self.memory_block(subject, last_user)
+            knowledge, found = await self.knowledge_block(last_user, ctx)
+            citations.extend(found)
+            messages, context_budget, new_summary = await self.services.context_builder.build(
+                system=self._system_messages(subject),
+                history=state.messages,
+                tool_schemas=tool_schemas,
+                memory_block=memory,
+                knowledge_block=knowledge,
+                rolling_summary=state.rolling_summary,
+            )
+            if new_summary is not None:
+                state.rolling_summary = new_summary
+            message = await self.call_model(messages=messages, tool_schemas=tool_schemas, budget=budget)
+            routed = message.metadata.get("model", routed)
+            state.add(message)
+            if not message.tool_calls:
+                await self.events.emit(
+                    EventType.MESSAGE_COMPLETED,
+                    {
+                        "content": message.content,
+                        "reasoning": message.reasoning,
+                        "citations": citations,
+                        "steps": budget.steps,
+                        "usage": message.metadata.get("usage").model_dump() if message.metadata.get("usage") else None,
+                    },
+                )
+                return LoopResult(final=message, usage=budget.usage, budget=budget, citations=citations, routed_model=routed)
+            await self.run_tools(message.tool_calls, ctx, budget, state=state)
+
+    def _system_messages(self, subject: str) -> list[Message]:
+        parts = [self.spec.system_prompt or PERSONA_FALLBACK]
+        parts.append(TOOL_RULES)
+        if self.spec.output_style:
+            parts.append(self.spec.output_style)
+        return [Message(role=Role.SYSTEM, content="\n\n".join(p for p in parts if p), metadata={"subject": subject})]
+
+
+PERSONA_FALLBACK = "你是一个乐于助人的智能助手。"
+TOOL_RULES = (
+    "你可以调用上面列出的工具（若有）。调用时给出完整参数；工具返回错误时阅读错误信息并修正参数重试；"
+    "同一个工具同样的参数不要重复调用超过一次。得到足够信息后直接给出最终回答，不要为了用工具而用工具。"
+)
+
+
+class PlanExecuteLoop(BaseLoop):
+    """Plan once with a structured JSON output, execute steps, re-plan once, synthesize."""
+
+    def __init__(self, services: LoopServices, spec: AgentSpec, events: EventEmitter, *, max_steps: int = 6) -> None:
+        super().__init__(services, spec, events)
+        self.max_plan_steps = max_steps
+
+    async def run(self, state: ConversationState, ctx: Any, budget: LoopBudget, *, subject: str = "anonymous") -> LoopResult:
+        goal = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
+        citations: list[dict[str, Any]] = []
+        progress: list[dict[str, Any]] = []
+        handoffs: list[dict[str, Any]] = []
+        plan = await self._make_plan(goal, budget)
+        await self.events.emit(EventType.PLAN_CREATED, {"goal": truncate_text(goal, 200), "steps": plan})
+        replanned = False
+        index = 0
+        while index < len(plan):
+            budget.check()
+            step = plan[index]
+            await self.events.emit(EventType.STEP_STARTED, {"step": step["id"], "title": step["title"], "mode": "plan_execute"})
+            step_messages = [
+                *state.messages[-4:],
+                user_message(
+                    f"当前步骤 [{step['id']}] {step['title']}\n{step.get('detail', '')}\n\n已完成步骤的结果：\n"
+                    + "\n".join(p["result"] for p in progress)
+                    or "（无）"
+                ),
+            ]
+            try:
+                step_result = await self._execute_step(step_messages, ctx, budget, state)
+                status = "done"
+            except ApprovalRequired:
+                raise
+            except (LLMBudgetExceededError, RunCancelled):
+                raise
+            except Exception as exc:  # noqa: BLE001 - step failure triggers re-plan
+                step_result = f"步骤失败：{exc.__class__.__name__}: {exc}"
+                status = "failed"
+            progress.append({"id": step["id"], "title": step["title"], "result": step_result, "status": status})
+            await self.events.emit(
+                EventType.PLAN_UPDATED,
+                {
+                    "completed": len(progress),
+                    "total": len(plan),
+                    "last": {"id": step["id"], "status": status, "result": truncate_text(step_result, 400)},
+                },
+            )
+            if status == "failed" and not replanned:
+                replanned = True
+                remaining = plan[index + 1 :]
+                plan = plan[: index + 1] + await self._replan(goal, progress, remaining, budget)
+            index += 1
+
+        final = await self._synthesize(state, ctx, budget, progress, citations, subject)
+        return LoopResult(final=final, usage=budget.usage, budget=budget, citations=citations, plan=progress, handoffs=handoffs)
+
+    async def _make_plan(self, goal: str, budget: LoopBudget) -> list[dict[str, Any]]:
+        prompt = [
+            Message(role=Role.SYSTEM, content=self.spec.system_prompt or PERSONA_FALLBACK),
+            Message(role=Role.SYSTEM, content=PLAN_PROMPT.format(max_steps=self.max_plan_steps)),
+            Message(role=Role.USER, content=goal),
+        ]
+        for _attempt in (1, 2):
+            message = await self.call_model(messages=prompt, tool_schemas=[], budget=budget, stream_events=False)
+            plan = self._parse_plan(message.content)
+            if plan:
+                return plan
+            prompt.append(
+                Message(
+                    role=Role.USER,
+                    content='上面的输出不是合法的计划 JSON。'
+                    '请只输出 JSON，结构：{"steps":[{"id":1,"title":"…","detail":"…"}],"final_answer":"…"}',
+                )
+            )
+        raise LLMParseError("planner did not return a valid JSON plan")
+
+    @staticmethod
+    def _parse_plan(content: str) -> list[dict[str, Any]]:
+        data = extract_json(content)
+        if not isinstance(data, dict):
+            return []
+        steps = data.get("steps")
+        if not isinstance(steps, list) or not steps:
+            return []
+        parsed = []
+        for index, step in enumerate(steps[:12], 1):
+            if isinstance(step, str):
+                step = {"id": index, "title": step}
+            if not isinstance(step, dict) or not str(step.get("title", "")).strip():
+                return []
+            parsed.append(
+                {
+                    "id": int(step.get("id", index) or index),
+                    "title": str(step["title"]).strip()[:200],
+                    "detail": str(step.get("detail", "")).strip()[:1000],
+                }
+            )
+        return parsed
+
+    async def _execute_step(self, step_messages: list[Message], ctx: Any, budget: LoopBudget, state: ConversationState) -> str:
+        """A bounded ReAct mini-loop for one plan step."""
+        tool_schemas = self.services.registry.to_openai(ctx.principal, self.spec.tools)
+        messages = [Message(role=Role.SYSTEM, content=self.spec.system_prompt or PERSONA_FALLBACK), *step_messages]
+        for _iteration in range(3):
+            budget.check()
+            message = await self.call_model(messages=messages, tool_schemas=tool_schemas, budget=budget)
+            if not message.tool_calls:
+                return message.content or "(步骤无输出)"
+            messages.append(message)
+            for call in message.tool_calls:
+                await self.events.emit(
+                    EventType.TOOL_CALL, {"tool": call.name, "arguments": call.arguments, "tool_call_id": call.id}
+                )
+                result = await self.services.registry.invoke(call, ctx=ctx)
+                budget.tool_calls += 1
+                messages.append(tool_message(call.id, result.output, name=call.name))
+                await self.events.emit(
+                    EventType.TOOL_RESULT,
+                    {
+                        "tool": call.name,
+                        "tool_call_id": call.id,
+                        "success": result.success,
+                        "output": truncate_text(result.output, 1200),
+                    },
+                )
+                if not result.success:
+                    budget.tool_errors += 1
+        return messages[-1].content if isinstance(messages[-1], Message) and messages[-1].content else "(达到步骤内迭代上限)"
+
+    async def _replan(
+        self, goal: str, progress: list[dict[str, Any]], remaining: list[dict[str, Any]], budget: LoopBudget
+    ) -> list[dict[str, Any]]:
+        prompt = [
+            Message(
+                role=Role.SYSTEM,
+                content=REPLAN_PROMPT.format(
+                    progress="\n".join(f"[{p['id']}] {p['title']}: {truncate_text(p['result'], 300)}" for p in progress)
+                ),
+            ),
+            Message(role=Role.USER, content="剩余步骤 JSON：" + json.dumps(remaining, ensure_ascii=False)),
+        ]
+        try:
+            message = await self.call_model(messages=prompt, tool_schemas=[], budget=budget, stream_events=False)
+            plan = self._parse_plan(message.content)
+            return plan or remaining
+        except Exception:  # noqa: BLE001 - degrade to the original remaining steps
+            return remaining
+
+    async def _synthesize(
+        self,
+        state: ConversationState,
+        ctx: Any,
+        budget: LoopBudget,
+        progress: list[dict[str, Any]],
+        citations: list[dict[str, Any]],
+        subject: str,
+    ) -> Message:
+        digest = "\n".join(f"[{p['id']}] {p['title']}（{p['status']}）: {truncate_text(p['result'], 800)}" for p in progress)
+        messages, _cb, _s = await self.services.context_builder.build(
+            system=self._system(),
+            history=state.messages,
+            tool_schemas=[],
+            knowledge_block=f"步骤执行结果（供引用）：\n{digest}",
+        )
+        messages.append(
+            user_message("所有步骤已完成。请基于以上步骤结果给出最终回答：结论先行，包含关键数字/事实，说明口径与限制。")
+        )
+        message = await self.call_model(messages=messages, tool_schemas=[], budget=budget)
+        state.add(message)
+        await self.events.emit(
+            EventType.MESSAGE_COMPLETED, {"content": message.content, "citations": citations, "plan": progress}
+        )
+        return message
+
+    def _system(self) -> list[Message]:
+        parts = [self.spec.system_prompt or PERSONA_FALLBACK, self.spec.output_style]
+        return [Message(role=Role.SYSTEM, content="\n\n".join(p for p in parts if p))]
+
+
+class SupervisorLoop(BaseLoop):
+    """Classify → hand off to expert sub-agents → integrate their reports."""
+
+    def __init__(self, services: LoopServices, spec: AgentSpec, events: EventEmitter, subagents: dict[str, AgentSpec]) -> None:
+        super().__init__(services, spec, events)
+        if not subagents:
+            raise ValueError("supervisor mode needs at least one sub-agent")
+        self.subagents = subagents
+        self.max_handoffs = 3
+
+    async def run(self, state: ConversationState, ctx: Any, budget: LoopBudget, *, subject: str = "anonymous") -> LoopResult:
+        goal = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
+        reports: list[dict[str, Any]] = []
+        handoffs: list[dict[str, Any]] = []
+        citations: list[dict[str, Any]] = []
+        for round_no in range(self.max_handoffs):
+            budget.check()
+            decision = await self._decide(goal, reports, budget)
+            if decision.get("final"):
+                break
+            name = str(decision.get("agent", ""))
+            sub_spec = self.subagents.get(name)
+            if sub_spec is None:
+                break
+            instruction = str(decision.get("instruction") or goal)
+            await self.events.emit(
+                EventType.HANDOFF, {"to": name, "instruction": truncate_text(instruction, 300), "round": round_no + 1}
+            )
+            handoffs.append({"to": name, "round": round_no + 1})
+            sub_state = ConversationState(messages=list(state.messages))
+            sub_loop = ReActLoop(self.services, sub_spec, self.events)
+            sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
+            citations.extend(c for c in sub_result.citations if c not in citations)
+            reports.append({"agent": name, "report": sub_result.final.content, "citations": sub_result.citations})
+            state.rolling_summary = sub_state.rolling_summary or state.rolling_summary
+        final = await self._integrate(state, budget, reports, citations, subject)
+        return LoopResult(final=final, usage=budget.usage, budget=budget, citations=citations, handoffs=handoffs)
+
+    async def _decide(self, goal: str, reports: list[dict[str, Any]], budget: LoopBudget) -> dict[str, Any]:
+        roster = "\n".join(
+            f"- {s.name}: {s.description or (s.system_prompt.splitlines() or ['(专家子代理)'])[0][:60]}"
+            for s in self.subagents.values()
+        )
+        system = (
+            f"{self.spec.system_prompt or PERSONA_FALLBACK}\n\n可用子代理：\n{roster}\n\n"
+            '请输出 JSON：{"agent": "子代理名", "instruction": "给它的具体任务"}；'
+            '如果收集到的报告已足够回答用户，输出 {"final": true}。只输出 JSON。'
+        )
+        conversation = "\n\n".join(f"[{r['agent']} 的报告]\n{truncate_text(r['report'], 600)}" for r in reports) or "（尚无报告）"
+        messages = [
+            Message(role=Role.SYSTEM, content=system),
+            user_message(f"用户请求：{goal}\n\n已收到的报告：\n{conversation}"),
+        ]
+        for _attempt in (1, 2):
+            message = await self.call_model(messages=messages, tool_schemas=[], budget=budget, stream_events=False)
+            data = extract_json(message.content)
+            if isinstance(data, dict):
+                if data.get("final"):
+                    return {"final": True}
+                if str(data.get("agent", "")) in self.subagents:
+                    return data
+            messages.append(
+                Message(
+                    role=Role.USER, content='输出必须是 JSON，如 {"agent":"kb_qa","instruction":"查询退货政策"} 或 {"final":true}'
+                )
+            )
+        return {"final": True}  # degrade: integrate whatever we have
+
+    async def _integrate(
+        self,
+        state: ConversationState,
+        budget: LoopBudget,
+        reports: list[dict[str, Any]],
+        citations: list[dict[str, Any]],
+        subject: str,
+    ) -> Message:
+        if not reports:
+            # Nothing delegated: answer directly with a react turn.
+            fallback = ReActLoop(self.services, self.spec, self.events)
+            return (await fallback.run(state, _StubContext(), budget, subject=subject)).final
+        digest = "\n\n".join(f"【{r['agent']}】{r['report']}" for r in reports)
+        messages, _cb, _s = await self.services.context_builder.build(
+            system=[
+                Message(
+                    role=Role.SYSTEM,
+                    content=(
+                        f"{self.spec.system_prompt or PERSONA_FALLBACK}\n\n"
+                        "整合规则：以用户视角直接回答，不要提及'子代理'或'报告'等内部过程。"
+                    ),
+                )
+            ],
+            history=state.messages,
+            tool_schemas=[],
+            knowledge_block=f"专家结果（供整合）：\n{digest}",
+        )
+        messages.append(user_message("请基于以上专家结果给出最终回答。"))
+        message = await self.call_model(messages=messages, tool_schemas=[], budget=budget)
+        state.add(message)
+        await self.events.emit(
+            EventType.MESSAGE_COMPLETED,
+            {"content": message.content, "citations": citations, "handoffs": [r["agent"] for r in reports]},
+        )
+        return message
+
+
+class _StubContext:
+    """Placeholder tool context when the supervisor answers without delegation."""
+
+    principal = None
+    approved: set[str] = set()
+    scratchpad: dict = {}
+
+    def __getattr__(self, item: str) -> Any:
+        return None
+
+
+def build_loop(
+    services: LoopServices, spec: AgentSpec, events: EventEmitter, subagents: dict[str, AgentSpec] | None = None
+) -> BaseLoop:
+    if spec.mode == "plan_execute":
+        return PlanExecuteLoop(services, spec, events)
+    if spec.mode == "supervisor":
+        return SupervisorLoop(services, spec, events, subagents or {})
+    return ReActLoop(services, spec, events)
+
+
+__all__ = [
+    "BaseLoop",
+    "ConversationState",
+    "LoopBudget",
+    "LoopResult",
+    "LoopServices",
+    "PlanExecuteLoop",
+    "ReActLoop",
+    "SupervisorLoop",
+    "build_loop",
+]

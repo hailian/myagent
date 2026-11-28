@@ -1,0 +1,66 @@
+"""Evaluation runner: dataset + runner → scored report.
+
+Each case runs in a fresh session against the real runner (same code path as
+production, including tools/approval/guardrails), then deterministic scorers
+(and optionally the LLM judge) grade it. Results persist through the store so
+trends show in the console.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from typing import Any
+
+from ..core.runtime.runner import AgentRunner
+from ..security.permissions import Principal
+from .dataset import EvalDataset
+from .metrics import CaseResult, LLMJudge, aggregate, score_case
+
+
+class EvalRunner:
+    def __init__(self, runner: AgentRunner, *, judge: LLMJudge | None = None, principal: Principal | None = None) -> None:
+        self.runner = runner
+        self.judge = judge
+        self.principal = principal
+
+    async def run(
+        self,
+        dataset: EvalDataset,
+        *,
+        agent: str | None = None,
+        tags: list[str] | None = None,
+        use_judge: bool = False,
+    ) -> dict[str, Any]:
+        started = time.time()
+        eval_id = f"eval_{uuid.uuid4().hex[:10]}"
+        results: list[CaseResult] = []
+        for case in dataset.filter(tags=tags, agent=agent):
+            agent_name = agent or case.agent
+            session = await self.runner.create_session(f"eval:{eval_id}", agent_name, title=f"eval {case.id}")
+            run = await self.runner.start_run(session.id, case.query, principal=self.principal, agent=agent_name, wait=True)
+            result = score_case(case, run)
+            if use_judge and self.judge is not None:
+                result.scores["llm_judge"] = await self.judge.judge(case.query, result.output)
+                if result.scores["llm_judge"].get("score") is not None:
+                    result.passed = result.passed and result.scores["llm_judge"]["score"] >= 0.6
+            results.append(result)
+            await self.runner.delete_session(session.id)  # keep eval data out of session lists
+        report = aggregate(results, dataset=dataset.name, agent=agent or "mixed", started=started)
+        report["eval_id"] = eval_id
+        report["tags"] = tags or []
+        report["use_judge"] = use_judge
+        store = self.runner.store
+        if hasattr(store, "save_eval_results"):
+            await store.save_eval_results(eval_id, dataset.name, agent or "mixed", report["results"])
+        if hasattr(store, "audit"):
+            await store.audit(
+                actor="eval",
+                action="eval.run",
+                outcome="ok",
+                detail={"eval_id": eval_id, "dataset": dataset.name, "pass_rate": report["pass_rate"]},
+            )
+        return report
+
+
+__all__ = ["EvalRunner"]

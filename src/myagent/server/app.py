@@ -1,0 +1,131 @@
+"""FastAPI application factory: lifespan, error handling, routes, static UI."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from ..config import Settings
+from ..errors import AppError
+from ..observability.tracing import OTelBridge
+from .routers import all_routers
+from .state import build_state, shutdown, startup
+
+logger = logging.getLogger(__name__)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings()
+    from ..logging import setup_logging
+
+    setup_logging(settings.log_level, settings.log_format)
+    state = build_state(settings)
+    if state.services.metrics is not None and settings.observability.otlp_endpoint:
+        state.services.extra["otel"] = OTelBridge(settings.observability.otlp_endpoint, settings.observability.service_name)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        await startup(state)
+        logger.info(
+            "%s started (env=%s, offline=%s, agents=%s, tools=%d)",
+            settings.app_name,
+            settings.environment,
+            settings.offline,
+            ",".join(state.services.agents.names()),
+            len(state.services.registry.names()),
+        )
+        yield
+        await shutdown(state)
+
+    app = FastAPI(
+        title=settings.app_name,
+        version="0.1.0",
+        description="LLM Agent platform: planning, tools, memory, RAG, MCP, multi-agent, evals.",
+        lifespan=lifespan,
+    )
+    app.state.platform = state
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # ───────────────────────── error handling ─────────────────────────
+    @app.exception_handler(AppError)
+    async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"error": exc.to_dict()})
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "code": "invalid_input",
+                    "message": "request validation failed",
+                    "details": exc.errors(),
+                    "retryable": False,
+                }
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": {"code": "internal_error", "message": "internal server error", "details": None, "retryable": False}
+            },
+        )
+
+    # ───────────────────────── routes ─────────────────────────
+    @app.get("/health", tags=["ops"])
+    async def health():
+        return {
+            "status": "ok",
+            "app": settings.app_name,
+            "environment": settings.environment,
+            "offline": settings.offline,
+            "agents": state.services.agents.names(),
+            "tools": state.services.registry.names(),
+            "mcp_servers": [c.name for c in settings.mcp_servers],
+        }
+
+    @app.get("/metrics", tags=["ops"])
+    async def metrics():
+        if state.services.metrics is None:
+            return JSONResponse(status_code=404, content={"error": {"code": "not_found", "message": "metrics disabled"}})
+        from fastapi.responses import Response
+
+        return Response(content=state.services.metrics.render(), media_type="text/plain; version=0.0.4")
+
+    for router in all_routers:
+        app.include_router(router, prefix=settings.api_prefix)
+
+    # ───────────────────────── web console ─────────────────────────
+    dist = Path(__file__).resolve().parents[3] / "web" / "dist"
+    if (dist / "index.html").exists():
+        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        async def index():
+            return FileResponse(dist / "index.html")
+
+        @app.get("/app/{path:path}", include_in_schema=False)
+        async def spa(path: str):  # noqa: ARG001 - SPA fallback
+            return FileResponse(dist / "index.html")
+
+    return app
+
+
+__all__ = ["create_app"]

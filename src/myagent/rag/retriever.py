@@ -1,0 +1,262 @@
+"""Hybrid retrieval: BM25 (lexical) + embeddings (semantic) fused with RRF.
+
+Why hybrid: vector search alone misses exact identifiers (订单号、型号、错误码);
+BM25 alone misses paraphrases. Reciprocal Rank Fusion combines both ranked
+lists robustly without tuning score scales. An optional LLM cross-ranker
+reorders the fused candidates when accuracy matters more than latency.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+
+from ..utils import truncate_text
+
+try:  # jieba is optional but much better for Chinese
+    import jieba
+
+    jieba.setLogLevel(60)  # silence its logger
+
+    def _tokenize(text: str) -> list[str]:
+        return [t.strip() for t in jieba.cut_for_search(text) if t.strip()]
+
+except ImportError:  # pragma: no cover
+    _CJK = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_]+")
+
+    def _tokenize(text: str) -> list[str]:  # type: ignore[misc]
+        lowered = text.lower()
+        return [m.group().lower() for m in _CJK.finditer(lowered)]
+
+
+@dataclass
+class RetrievedChunk:
+    """What retrieval hands to the agent (citation fields included)."""
+
+    chunk_id: str
+    document_id: str
+    kb: str
+    title: str
+    source: str
+    text: str
+    score: float = 0.0
+    page: int | None = None
+    heading: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "chunk_id": self.chunk_id,
+            "document_id": self.document_id,
+            "kb": self.kb,
+            "title": self.title,
+            "source": self.source,
+            "page": self.page,
+            "heading": self.heading,
+            "score": round(self.score, 4),
+            "snippet": truncate_text(self.text, 200),
+        }
+
+
+class BM25Index:
+    """In-memory Okapi BM25 over tokenized chunks (rebuilt lazily)."""
+
+    def __init__(self, *, k1: float = 1.5, b: float = 0.75) -> None:
+        self.k1, self.b = k1, b
+        self._docs: dict[str, list[str]] = {}
+        self._tf: dict[str, dict[str, int]] = {}
+        self._df: dict[str, int] = {}
+        self._doc_len: dict[str, int] = {}
+        self._avg_len = 1.0
+
+    def add(self, chunk_id: str, text: str) -> None:
+        tokens = _tokenize(text)
+        self._docs[chunk_id] = tokens
+        tf: dict[str, int] = {}
+        for token in tokens:
+            tf[token] = tf.get(token, 0) + 1
+        self._tf[chunk_id] = tf
+        self._doc_len[chunk_id] = len(tokens)
+        for token in tf:
+            self._df[token] = self._df.get(token, 0) + 1
+        self._avg_len = sum(self._doc_len.values()) / max(1, len(self._doc_len))
+
+    def ids(self) -> list[str]:
+        return list(self._docs)
+
+    def remove(self, chunk_id: str) -> None:
+        for token in self._tf.pop(chunk_id, {}):
+            if self._df.get(token, 0) <= 1:
+                self._df.pop(token, None)
+            else:
+                self._df[token] -= 1
+        self._docs.pop(chunk_id, None)
+        self._doc_len.pop(chunk_id, None)
+        if self._doc_len:
+            self._avg_len = sum(self._doc_len.values()) / len(self._doc_len)
+
+    def search(self, query: str, top_k: int = 10) -> list[tuple[str, float]]:
+        if not self._docs:
+            return []
+        tokens = _tokenize(query)
+        scores: dict[str, float] = {}
+        n_docs = len(self._docs)
+        for chunk_id, tf in self._tf.items():
+            score = 0.0
+            length_norm = 1 - self.b + self.b * self._doc_len[chunk_id] / max(1.0, self._avg_len)
+            for token in tokens:
+                freq = tf.get(token)
+                if not freq:
+                    continue
+                idf = math.log(1 + (n_docs - self._df[token] + 0.5) / (self._df[token] + 0.5))
+                score += idf * (freq * (self.k1 + 1)) / (freq + self.k1 * length_norm)
+            if score > 0:
+                scores[chunk_id] = score
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        return ranked[:top_k]
+
+    def __len__(self) -> int:
+        return len(self._docs)
+
+
+def rrf_fuse(
+    *rankings: list[tuple[str, float]],
+    k: int = 60,
+    weights: list[float] | None = None,
+) -> list[tuple[str, float]]:
+    """Reciprocal Rank Fusion over ranked (id, score) lists."""
+    weights = weights or [1.0] * len(rankings)
+    fused: dict[str, float] = {}
+    for weight, ranking in zip(weights, rankings, strict=False):
+        for rank, (chunk_id, _score) in enumerate(ranking):
+            fused[chunk_id] = fused.get(chunk_id, 0.0) + weight / (k + rank + 1)
+    return sorted(fused.items(), key=lambda item: item[1], reverse=True)
+
+
+class HybridRetriever:
+    """BM25 + vector search over a chunk provider, fused with RRF."""
+
+    def __init__(
+        self,
+        *,
+        bm25: BM25Index | None = None,
+        metrics: Any | None = None,
+        vector_weight: float = 1.0,
+        lexical_weight: float = 1.0,
+    ) -> None:
+        self.bm25 = bm25 or BM25Index()
+        self.metrics = metrics
+        self.vector_weight = vector_weight
+        self.lexical_weight = lexical_weight
+
+    def search(
+        self,
+        query: str,
+        chunks: list[Any],  # StoredChunk-like: id/text/embedding
+        embedder: Any,
+        *,
+        top_k: int = 8,
+        candidate_k: int = 30,
+    ) -> list[RetrievedChunk]:
+        """Return fused candidates as :class:`RetrievedChunk` (documents resolved by caller)."""
+        if not chunks:
+            return []
+        # lexical leg
+        lexical = self.bm25.search(query, top_k=candidate_k)
+        # semantic leg
+        vector: list[tuple[str, float]] = []
+        embedded = [chunk for chunk in chunks if chunk.embedding is not None]
+        if embedded:
+            query_vec = embedder  # already a vector when caller pre-embedded
+            matrix = np.stack([chunk.embedding for chunk in embedded])
+            sims = cosine_similarity_rows(query_vec, matrix)
+            order = np.argsort(-sims)[:candidate_k]
+            vector = [(embedded[int(i)].id, float(sims[int(i)])) for i in order]
+        fused = rrf_fuse(
+            lexical,
+            vector,
+            weights=[self.lexical_weight, self.vector_weight if vector else 0.0],
+        )
+        by_id = {chunk.id: chunk for chunk in chunks}
+        results: list[RetrievedChunk] = []
+        for _rank, (chunk_id, score) in enumerate(fused[:top_k]):
+            chunk = by_id.get(chunk_id)
+            if chunk is None:
+                continue
+            results.append(
+                RetrievedChunk(
+                    chunk_id=chunk.id,
+                    document_id=chunk.document_id,
+                    kb=chunk.kb,
+                    title="",
+                    source="",
+                    text=chunk.text,
+                    score=score,
+                    page=chunk.page,
+                    heading=chunk.heading,
+                )
+            )
+        if self.metrics is not None:
+            self.metrics.incr("retrieval_queries_total", {"backend": "hybrid"})
+        return results
+
+
+def cosine_similarity_rows(query: np.ndarray, matrix: np.ndarray) -> np.ndarray:
+    if matrix.size == 0:
+        return np.zeros(0)
+    q = np.linalg.norm(query)
+    norms = np.linalg.norm(matrix, axis=1)
+    denom = q * norms
+    denom[denom == 0] = 1e-9
+    return (matrix @ query) / denom
+
+
+RERANK_PROMPT = """你是一个检索相关性排序器。给定查询与候选片段，按与查询的相关性从高到低排序。
+只输出 JSON：{"order": [候选编号...]}，编号必须覆盖所有候选且不重复。无法判断的放在后面。"""
+
+
+class LLMReranker:
+    """Cross-encoder-style reranking with a chat model (score-free, order-only)."""
+
+    def __init__(self, llm: Callable[..., Any], *, max_candidates: int = 10) -> None:
+        self.llm = llm
+        self.max_candidates = max_candidates
+
+    async def rerank(self, query: str, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        from ..core.types import Message, Role
+        from ..utils import extract_json
+
+        candidates = chunks[: self.max_candidates]
+        if len(candidates) < 2:
+            return chunks
+        listing = "\n\n".join(f"[{i}] {truncate_text(chunk.text, 400)}" for i, chunk in enumerate(candidates, 1))
+        messages = [
+            Message(role=Role.SYSTEM, content=RERANK_PROMPT),
+            Message(role=Role.USER, content=f"查询：{query}\n\n候选片段：\n{listing}"),
+        ]
+        try:
+            response = await self.llm.chat(messages)
+            data = extract_json(response.content)
+            order = data.get("order") if isinstance(data, dict) else None
+            if not isinstance(order, list):
+                return chunks
+            indexes = [
+                int(i) - 1 for i in order if isinstance(i, (int, str)) and str(i).isdigit() and 1 <= int(i) <= len(candidates)
+            ]
+            if sorted(indexes) != list(range(len(candidates))):
+                return chunks  # incomplete ordering: keep the fused ranking
+            reranked = [candidates[i] for i in indexes]
+            reranked += chunks[len(candidates) :]
+            for position, chunk in enumerate(reranked):
+                chunk.score = round(1.0 / (position + 1), 4)
+            return reranked
+        except Exception:  # noqa: BLE001 - reranking is best-effort
+            return chunks
+
+
+__all__ = ["BM25Index", "HybridRetriever", "LLMReranker", "RetrievedChunk", "rrf_fuse"]

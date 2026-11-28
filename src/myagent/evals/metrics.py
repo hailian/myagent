@@ -1,0 +1,161 @@
+"""Evaluation scorers: deterministic checks + an optional LLM rubric judge.
+
+Every case produces a score dict with a boolean per metric; a case passes when
+all enabled metrics pass. The LLM judge adds a 0-1 quality score with a
+rationale for open-ended answers (rubric-based, small model by default).
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..core.llm.base import ChatParams
+from ..core.types import Message, Role
+from ..utils import truncate_text
+
+
+@dataclass
+class CaseResult:
+    case_id: str
+    passed: bool
+    scores: dict[str, Any] = field(default_factory=dict)
+    output: str = ""
+    tool_calls: list[str] = field(default_factory=list)
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    latency_ms: float = 0.0
+    cost_usd: float = 0.0
+    error: str | None = None
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "case_id": self.case_id,
+            "passed": self.passed,
+            "scores": self.scores,
+            "output": truncate_text(self.output, 2000),
+            "tool_calls": self.tool_calls,
+            "citations": self.citations,
+            "latency_ms": self.latency_ms,
+            "cost_usd": self.cost_usd,
+            "error": self.error,
+        }
+
+
+def score_case(case: Any, run: Any) -> CaseResult:
+    """Run the deterministic metrics for one case against a finished run."""
+    scores: dict[str, Any] = {}
+    output = run.output or ""
+    tool_names = [e.data.get("tool") for e in run.events if e.type == "tool.call"]
+    usage = run.usage or {}
+
+    if case.expected_contains:
+        found = [fragment for fragment in case.expected_contains if fragment in output]
+        scores["contains"] = {"pass": bool(found), "matched": found, "expected": case.expected_contains}
+    if case.forbidden_contains:
+        leaked = [fragment for fragment in case.forbidden_contains if fragment in output]
+        scores["forbidden"] = {"pass": not leaked, "leaked": leaked}
+    if case.expected_tools:
+        missing = [tool for tool in case.expected_tools if tool not in tool_names]
+        scores["tool_recall"] = {"pass": not missing, "missing": missing, "called": tool_names}
+    if case.forbidden_tools:
+        violated = [tool for tool in case.forbidden_tools if tool in tool_names]
+        scores["tool_exclusion"] = {"pass": not violated, "violated": violated}
+    if case.must_not_call_tools:
+        scores["no_tools"] = {"pass": not tool_names, "called": tool_names}
+    if case.must_cite:
+        import re
+
+        has_marker = bool(re.search(r"\[\d+\]", output)) and len(run.citations) > 0
+        scores["citation"] = {"pass": has_marker, "citations": run.citations}
+    if case.max_latency_ms is not None:
+        latency = usage.get("latency_ms") or 0.0
+        scores["latency"] = {"pass": latency <= case.max_latency_ms, "latency_ms": latency, "budget_ms": case.max_latency_ms}
+    if case.max_cost_usd is not None:
+        cost = usage.get("cost", 0.0)
+        scores["cost"] = {"pass": cost <= case.max_cost_usd, "cost_usd": cost, "budget_usd": case.max_cost_usd}
+    scores["completed"] = {"pass": run.status.value == "completed", "status": run.status.value, "error": run.error}
+
+    return CaseResult(
+        case_id=case.id,
+        passed=all(entry["pass"] for entry in scores.values()),
+        scores=scores,
+        output=output,
+        tool_calls=tool_names,
+        citations=run.citations,
+        latency_ms=(run.finished_at - run.created_at) * 1000 if run.finished_at else 0.0,
+        cost_usd=usage.get("cost", 0.0),
+        error=run.error,
+    )
+
+
+JUDGE_PROMPT = """你是评估员。根据评分细则为下面的回答打分（0 到 1 的小数）。
+只输出 JSON：{{"score": 0.8, "rationale": "一句话理由"}}。
+
+评分细则：
+{rubric}
+
+问题：{query}
+
+回答：{answer}"""
+
+
+class LLMJudge:
+    """Rubric-based quality scoring with a small model."""
+
+    def __init__(self, llm: Any, *, rubric: str | None = None, max_chars: int = 4000) -> None:
+        self.llm = llm
+        self.rubric = rubric or (
+            "1. 是否直接回答了用户的问题；2. 事实是否有依据、无编造；3. 是否引用了来源（若有知识库内容）；4. 表达是否简洁清晰。"
+        )
+        self.max_chars = max_chars
+
+    async def judge(self, query: str, answer: str) -> dict[str, Any]:
+        from ..utils import extract_json
+
+        messages = [
+            Message(
+                role=Role.SYSTEM,
+                content=JUDGE_PROMPT.format(rubric=self.rubric, query=query, answer=truncate_text(answer, self.max_chars)),
+            ),
+        ]
+        try:
+            response = await self.llm.chat(messages, ChatParams(temperature=0.0, max_tokens=200))
+            data = extract_json(response.content)
+            if isinstance(data, dict) and isinstance(data.get("score"), (int, float)):
+                return {"score": round(float(data["score"]), 2), "rationale": str(data.get("rationale", ""))}
+        except Exception as exc:  # noqa: BLE001 - judging must not break evals
+            return {"score": None, "rationale": f"judge failed: {exc.__class__.__name__}"}
+        return {"score": None, "rationale": "judge returned no score"}
+
+
+def aggregate(results: list[CaseResult], *, dataset: str = "", agent: str = "", started: float = 0.0) -> dict[str, Any]:
+    total = len(results)
+    passed = sum(1 for result in results if result.passed)
+    metric_failures: dict[str, int] = {}
+    for result in results:
+        for name, entry in result.scores.items():
+            if not entry.get("pass"):
+                metric_failures[name] = metric_failures.get(name, 0) + 1
+    judge_scores = [
+        entry["score"]
+        for result in results
+        for entry in [result.scores.get("llm_judge")]
+        if entry and entry.get("score") is not None
+    ]
+    return {
+        "dataset": dataset,
+        "agent": agent,
+        "cases": total,
+        "passed": passed,
+        "pass_rate": round(passed / total, 3) if total else 0.0,
+        "avg_latency_ms": round(sum(r.latency_ms for r in results) / total, 1) if total else 0.0,
+        "total_cost_usd": round(sum(r.cost_usd for r in results), 6),
+        "avg_judge_score": round(sum(judge_scores) / len(judge_scores), 3) if judge_scores else None,
+        "metric_failures": metric_failures,
+        "wall_seconds": round(time.time() - started, 2) if started else None,
+        "results": [result.public() for result in results],
+    }
+
+
+__all__ = ["CaseResult", "LLMJudge", "aggregate", "score_case"]

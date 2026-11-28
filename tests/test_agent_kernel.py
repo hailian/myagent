@@ -1,0 +1,427 @@
+"""Agent kernel: ReAct / Plan-and-Execute / Supervisor loops and the runner."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from myagent.config import Settings
+from myagent.core.agents.loops import (
+    LoopServices,
+)
+from myagent.core.agents.spec import AgentRegistry, AgentSpec, build_registry
+from myagent.core.context_engineering import ContextBuilder
+from myagent.core.events import EventType
+from myagent.core.llm.embeddings import HashingEmbedder
+from myagent.core.llm.fake import ScriptedLLM, turn
+from myagent.core.memory import MemoryService, MemoryStore
+from myagent.core.runtime.runner import AgentRunner, RunStatus
+from myagent.core.tools.base import RiskLevel, ToolRegistry, tool
+
+
+# ───────────────────────── fixtures ─────────────────────────
+@tool(description="查询订单状态", risk_level=RiskLevel.READ, name="get_order")
+def get_order(order_id: str) -> str:
+    orders = {"ORD20240001": "已发货，顺丰 SF123，预计明天到达"}
+    return orders.get(order_id.upper(), f"订单 {order_id} 不存在")
+
+
+@tool(description="退款", risk_level=RiskLevel.DANGEROUS, name="process_refund")
+def process_refund(order_id: str, amount: float) -> str:
+    return f"订单 {order_id} 已退款 {amount} 元"
+
+
+@tool(description="总是失败的工具", risk_level=RiskLevel.READ, name="boom_tool")
+def boom_tool() -> str:
+    raise RuntimeError("下游系统不可用")
+
+
+def make_kernel(
+    script: list,
+    settings: Settings,
+    *,
+    specs: list[AgentSpec] | None = None,
+    memory: MemoryService | None = None,
+    knowledge: Any | None = None,
+    extra_tools: tuple = (),
+    max_cost: float = 5.0,
+) -> tuple[AgentRunner, ScriptedLLM]:
+    llm = ScriptedLLM(script, pricing=None)
+    settings.agent.max_cost_per_run = max_cost
+
+    def factory(spec, fallbacks, **kwargs):
+        return llm
+
+    router = _RouterStub(llm)
+    registry = ToolRegistry(approval_policy="dangerous")
+    registry.register_all([get_order, process_refund, boom_tool])
+    if extra_tools:
+        registry.register_all(extra_tools)
+    services = LoopServices(
+        router=router,  # type: ignore[arg-type]
+        registry=registry,
+        context_builder=ContextBuilder(max_input_tokens=8_000, keep_last=12),
+        memory=memory,
+        knowledge=knowledge,
+        settings=settings,
+        container=_ContainerStub(settings),
+    )
+    agent_registry = AgentRegistry()
+    for spec in specs or []:
+        agent_registry.register(spec)
+    runner = AgentRunner(services, agent_registry, approval_policy="dangerous", max_seconds_per_run=30)
+    return runner, llm
+
+
+class _RouterStub:
+    """Minimal ModelRouter stand-in returning a fixed LLM (spec table unused)."""
+
+    def __init__(self, llm: ScriptedLLM) -> None:
+        self.llm_instance = llm
+
+    def select(self, hint=None, *, tier=None, model=None):  # noqa: ANN001, ANN202
+        return SimpleNamespace(
+            llm=self.llm_instance,
+            model=self.llm_instance.model,
+            spec_name="default",
+            tier="medium",
+            reason="stub",
+            estimated_cost=0.0,
+        )
+
+    def llm(self, name: str | None = None) -> ScriptedLLM:
+        return self.llm_instance
+
+
+class _ContainerStub:
+    def __init__(self, settings: Settings, knowledge: Any | None = None) -> None:
+        self.settings = settings
+        self._knowledge = knowledge
+
+    def workspace_for(self, session_id: str) -> Path:
+        path = self.settings.sandbox_dir / session_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def knowledge(self):  # noqa: ANN202
+        return self._knowledge
+
+    @property
+    def memory(self):  # noqa: ANN202
+        return None
+
+
+REACT_SPEC = AgentSpec(name="cs", mode="react", system_prompt="你是客服", use_memory=False, use_knowledge=False, max_steps=5)
+
+
+async def test_react_loop_calls_tool_then_answers(settings):
+    runner, llm = make_kernel(
+        [turn(tool_calls=[("get_order", {"order_id": "ORD20240001"})]), turn(content="您的订单已发货，预计明天送达。")],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "查一下订单 ORD20240001", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert run.output == "您的订单已发货，预计明天送达。"
+    assert run.usage["steps"] == 2 and run.usage["tool_calls"] == 1 and run.usage["tool_errors"] == 0
+    types = [e.type for e in run.events]
+    assert EventType.STEP_STARTED.value in types
+    assert EventType.TOOL_CALL.value in types and EventType.TOOL_RESULT.value in types
+    assert EventType.MESSAGE_COMPLETED.value in types and EventType.RUN_COMPLETED.value in types
+    # history keeps the full protocol: user → assistant(request) → tool → assistant(final)
+    session_after = await runner.get_session(session.id)
+    roles = [m.role.value for m in session_after.messages]
+    assert roles == ["user", "assistant", "tool", "assistant"]
+    tool_msg = session_after.messages[2]
+    tool_call_ids = [e.data.get("tool_call_id") for e in run.events if e.type == EventType.TOOL_CALL.value]
+    assert tool_msg.tool_call_id in tool_call_ids and "已发货" in tool_msg.content
+
+
+async def test_react_tool_failure_is_visible_to_model(settings):
+    runner, llm = make_kernel(
+        [turn(tool_calls=[("boom_tool", {})]), turn(content="抱歉，内部系统暂时不可用。")],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "触发一个故障", wait=True)
+    assert run.status is RunStatus.COMPLETED
+    assert run.usage["tool_errors"] == 1
+    tool_output = [m for m in (await runner.get_session(session.id)).messages if m.role.value == "tool"][0]
+    assert "RuntimeError" in tool_output.content
+
+
+async def test_parallel_tool_calls(settings):
+    runner, llm = make_kernel(
+        [
+            turn(tool_calls=[("get_order", {"order_id": "A00001"}), ("get_order", {"order_id": "B00002"})]),
+            turn(content="两单都在配送中。"),
+        ],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    session = await runner.create_session("bob", "cs")
+    run = await runner.start_run(session.id, "查两个订单", wait=True)
+    assert run.status is RunStatus.COMPLETED and run.usage["tool_calls"] == 2
+
+
+async def test_budget_exceeded_fails_run(settings):
+    runner, llm = make_kernel(
+        [
+            turn(tool_calls=[("get_order", {"order_id": "X"})]),
+            turn(tool_calls=[("get_order", {"order_id": "X"})]),
+            turn(content="done"),
+        ],
+        settings,
+        specs=[AgentSpec(name="cs", mode="react", max_steps=1)],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "查订单", wait=True)
+    assert run.status is RunStatus.FAILED and "step budget" in (run.error or "")
+
+
+async def test_approval_pause_then_deny(settings):
+    runner, llm = make_kernel(
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 99})]),
+            turn(content="已按您的要求取消退款操作。如需退款请再次确认。"),
+        ],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "给订单 ORD20240001 退款 99 元", wait=False)
+    for _ in range(100):
+        run = await runner.get_run(run.id)
+        if run.status in (RunStatus.WAITING_APPROVAL, RunStatus.COMPLETED, RunStatus.FAILED):
+            break
+        await asyncio.sleep(0.02)
+    assert run.status is RunStatus.WAITING_APPROVAL
+    assert run.pending_call.name == "process_refund" and run.pending_call.arguments["amount"] == 99
+    types = [e.type for e in run.events]
+    assert EventType.APPROVAL_REQUIRED.value in types
+    run = await runner.decide_approval(run.id, "deny")
+    for _ in range(100):
+        run = await runner.get_run(run.id)
+        if run.status in (RunStatus.COMPLETED, RunStatus.FAILED):
+            break
+        await asyncio.sleep(0.02)
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert "取消退款" in run.output
+    # history contains the denial tool message
+    messages = (await runner.get_session(session.id)).messages
+    denial = [m for m in messages if m.role.value == "tool"]
+    assert any("拒绝" in m.content for m in denial)
+
+
+async def test_approval_approve_executes_pending_call(settings):
+    runner, llm = make_kernel(
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 99})]),
+            turn(content="退款已完成，99 元将在 1-3 个工作日内到账。"),
+        ],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款", wait=False)
+    for _ in range(100):
+        run = await runner.get_run(run.id)
+        if run.status is RunStatus.WAITING_APPROVAL:
+            break
+        await asyncio.sleep(0.02)
+    run = await runner.decide_approval(run.id, "approve")
+    for _ in range(100):
+        run = await runner.get_run(run.id)
+        if run.status in (RunStatus.COMPLETED, RunStatus.FAILED):
+            break
+        await asyncio.sleep(0.02)
+    assert run.status is RunStatus.COMPLETED, run.error
+    messages = (await runner.get_session(session.id)).messages
+    tool_outputs = [m.content for m in messages if m.role.value == "tool"]
+    assert any("已退款 99.0 元" in c for c in tool_outputs)
+
+
+async def test_cancel_mid_run(settings):
+    runner, llm = make_kernel(
+        [turn(content="慢慢思考……", delay=1.5), turn(content="最终答案")],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "做个长任务", wait=False)
+    await asyncio.sleep(0.15)
+    assert runner.request_cancel(run.id) is True
+    for _ in range(100):
+        run = await runner.get_run(run.id)
+        if run.status in (RunStatus.CANCELLED, RunStatus.COMPLETED):
+            break
+        await asyncio.sleep(0.02)
+    assert run.status is RunStatus.CANCELLED
+    assert any(e.type == EventType.RUN_CANCELLED.value for e in run.events)
+
+
+async def test_memory_recall_injected_and_extraction_stored(settings, tmp_path: Path):
+    memory = MemoryService(
+        MemoryStore(tmp_path / "m.db"),
+        HashingEmbedder(128),
+        extract_tier_llm=ScriptedLLM([turn("preference | 0.9 | 用户要求中文回复")]),
+        recall_threshold=0.1,
+        merge_threshold=0.7,
+    )
+    await memory.remember("alice", "用户偏好中文回复", importance=0.9)
+    runner, llm = make_kernel(
+        [turn(content="好的，我会一直用中文回复您。")],
+        settings,
+        specs=[AgentSpec(name="cs", mode="react", use_memory=True, max_steps=3)],
+        memory=memory,
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "请以后继续用中文回复我", wait=True)
+    assert run.status is RunStatus.COMPLETED
+    sent = llm.calls[0]
+    system_blob = " ".join(m["content"] for m in sent if m["role"] == "system")
+    assert "用户偏好中文回复" in system_blob  # recall injected into context
+    assert EventType.MEMORY_SAVED.value in [e.type for e in run.events]
+    items = await memory.list_for("alice")
+    assert any("中文回复" in item.text for item in items)  # auto-extraction stored a fact
+
+
+class _KnowledgeStub:
+    async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+        return [
+            SimpleNamespace(
+                document_id="d1",
+                title="退货政策",
+                source="policy.pdf",
+                page=2,
+                chunk_id="c1",
+                score=0.92,
+                content="自签收之日起 7 天内可无理由退货。",
+            )
+        ]
+
+
+async def test_knowledge_block_and_citations(settings):
+    runner, llm = make_kernel(
+        [turn(content="根据政策 [1]，签收后 7 天内可以无理由退货。")],
+        settings,
+        specs=[AgentSpec(name="kb", mode="react", use_knowledge=True, max_steps=3)],
+        knowledge=_KnowledgeStub(),
+    )
+    session = await runner.create_session("alice", "kb")
+    run = await runner.start_run(session.id, "退货政策是什么", wait=True)
+    assert run.status is RunStatus.COMPLETED
+    assert run.citations and run.citations[0]["document_id"] == "d1"
+    assert EventType.RETRIEVAL.value in [e.type for e in run.events]
+    sent = llm.calls[0]
+    assert "退货政策" in " ".join(m["content"] for m in sent if m["role"] == "system")
+
+
+# ───────────────────────── plan-and-execute ─────────────────────────
+PLAN_JSON = json.dumps(
+    {
+        "steps": [
+            {"id": 1, "title": "查询销售额数据", "detail": "用 sql_query 查询订单表"},
+            {"id": 2, "title": "计算增长率", "detail": "对比上月"},
+        ],
+        "final_answer": "销售额汇总",
+    },
+    ensure_ascii=False,
+)
+
+
+async def test_plan_execute_runs_steps_and_synthesizes(settings):
+    runner, llm = make_kernel(
+        [
+            turn(content=PLAN_JSON),  # planner
+            turn(tool_calls=[("get_order", {"order_id": "ORD20240001"})]),  # step 1 tool
+            turn(content="步骤1结果：订单已发货。"),  # step 1 answer
+            turn(content="步骤2结果：环比增长 12%。"),  # step 2 answer
+            turn(content="最终结论：订单已发货，销售额环比增长 12%。"),  # synthesis
+        ],
+        settings,
+        specs=[AgentSpec(name="analyst", mode="plan_execute", max_steps=8)],
+    )
+    session = await runner.create_session("alice", "analyst")
+    run = await runner.start_run(session.id, "分析本月销售", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert "环比增长 12%" in run.output
+    assert len(run.plan) == 2 and run.plan[0]["status"] == "done"
+    assert any(e.type == EventType.PLAN_CREATED.value for e in run.events)
+    assert any(e.type == EventType.PLAN_UPDATED.value for e in run.events)
+
+
+async def test_plan_execute_replans_after_step_failure(settings):
+    runner, llm = make_kernel(
+        [
+            turn(content=PLAN_JSON),  # planner
+            turn(error="模型暂时不可用"),  # step 1 model call fails → replan
+            turn(content=json.dumps({"steps": [{"id": 1, "title": "直接使用已有数据"}]}, ensure_ascii=False)),  # replan
+            turn(content="使用缓存数据完成。"),  # step 1 answer (new plan)
+            turn(content="最终：已用缓存数据估算完成。"),
+        ],
+        settings,
+        specs=[AgentSpec(name="analyst", mode="plan_execute", max_steps=8)],
+    )
+    session = await runner.create_session("alice", "analyst")
+    run = await runner.start_run(session.id, "分析", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert any(p["status"] == "failed" for p in run.plan)
+    assert "缓存数据" in run.output
+
+
+async def test_plan_parse_rejects_garbage(settings):
+    from myagent.core.agents.loops import PlanExecuteLoop
+
+    assert PlanExecuteLoop._parse_plan("不是 JSON") == []
+    assert PlanExecuteLoop._parse_plan(json.dumps({"steps": []})) == []
+    assert PlanExecuteLoop._parse_plan(json.dumps({"steps": ["只查数"]})) == [{"id": 1, "title": "只查数", "detail": ""}]
+
+
+# ───────────────────────── supervisor ─────────────────────────
+async def test_supervisor_hands_off_and_integrates(settings):
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", use_knowledge=False, max_steps=3)
+    supervisor = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa"], max_steps=8)
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"agent": "kb_qa", "instruction": "查询退货政策"}, ensure_ascii=False)),  # decide #1
+            turn(content="政策规定 7 天无理由退货。"),  # kb_qa answers
+            turn(content=json.dumps({"final": True}, ensure_ascii=False)),  # decide #2: enough reports
+            turn(content="我们的退货政策是签收后 7 天内可无理由退货，请及时申请。"),  # integrate
+        ],
+        settings,
+        specs=[supervisor, kb],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "退货政策是什么", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert run.handoffs and run.handoffs[0]["to"] == "kb_qa"
+    assert EventType.HANDOFF.value in [e.type for e in run.events]
+    assert "7 天" in run.output
+
+
+async def test_supervisor_degrades_when_subagent_missing(settings):
+    supervisor = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa"], max_steps=5)
+    runner, llm = make_kernel(
+        [turn(content=json.dumps({"final": True})), turn(content="直接回答：政策是 7 天。")],
+        settings,
+        specs=[supervisor, AgentSpec(name="kb_qa", mode="react", max_steps=2)],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "问个问题", wait=True)
+    assert run.status is RunStatus.COMPLETED and "7 天" in run.output
+    assert run.handoffs == []  # no delegation needed
+
+
+def test_registry_defaults_cover_personas():
+    registry = build_registry()
+    for name in ("general", "customer_service", "kb_qa", "data_analyst", "office", "supervisor"):
+        assert name in registry.names()
+    assert registry.get("data_analyst").mode == "plan_execute"
+    assert "kb_qa" in registry.get("supervisor").subagents

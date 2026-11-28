@@ -1,0 +1,633 @@
+"""AgentRunner: session/run lifecycle around the execution loops.
+
+Responsibilities (the "backend engineering" seam of the kernel):
+
+* sessions — append-only message history per conversation, persisted through a
+  pluggable :class:`SessionStore` (in-memory for tests, DB for the server);
+* runs — one execution of an agent turn with a unique id, ordered events,
+  budget accounting and a terminal status;
+* approval pause/resume — when a dangerous tool call needs a human, the run
+  parks (``waiting_approval``) with the pending call persisted; an approve/deny
+  decision resumes the very same loop without replaying the model turn;
+* cancellation — cooperative checks between steps;
+* memory — long-term recall before the loop, auto-extraction after it.
+
+The API layer and the CLI both sit on top of this runner.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any
+
+from ...context import bind
+from ...core.guardrails import REFUSAL_MESSAGE
+from ...errors import ApprovalRequired, RunCancelled
+from ...security.permissions import Principal
+from ...utils import new_id
+from ..agents.loops import (
+    ConversationState,
+    LoopBudget,
+    LoopResult,
+    LoopServices,
+    build_loop,
+)
+from ..agents.spec import AgentRegistry, AgentSpec
+from ..events import AgentEvent, EventEmitter, EventType
+from ..types import Message, Role, ToolCall, tool_message, user_message
+
+
+class RunStatus(StrEnum):
+    RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+@dataclass
+class RunRecord:
+    id: str
+    session_id: str
+    agent: str
+    status: RunStatus = RunStatus.RUNNING
+    input: str = ""
+    output: str = ""
+    error: str | None = None
+    pending_call: ToolCall | None = None
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    handoffs: list[dict[str, Any]] = field(default_factory=list)
+    plan: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, Any] = field(default_factory=dict)
+    routed_model: str | None = None
+    created_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    events: list[AgentEvent] = field(default_factory=list)
+
+    def public(self, *, include_events: bool = False) -> dict[str, Any]:
+        data = {
+            "id": self.id,
+            "session_id": self.session_id,
+            "agent": self.agent,
+            "status": self.status.value,
+            "input": self.input,
+            "output": self.output,
+            "error": self.error,
+            "pending_call": self.pending_call.model_dump() if self.pending_call else None,
+            "citations": self.citations,
+            "handoffs": self.handoffs,
+            "plan": self.plan,
+            "usage": self.usage,
+            "routed_model": self.routed_model,
+            "created_at": self.created_at,
+            "finished_at": self.finished_at,
+        }
+        if include_events:
+            data["events"] = [e.model_dump(mode="json") for e in self.events]
+        return data
+
+
+@dataclass
+class SessionRecord:
+    id: str
+    subject: str
+    agent: str = "general"
+    title: str = ""
+    rolling_summary: str | None = None
+    messages: list[Message] = field(default_factory=list)
+    scratchpad: dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    archived: bool = False
+
+    def public(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "subject": self.subject,
+            "agent": self.agent,
+            "title": self.title or (self.messages[0].content[:40] if self.messages else ""),
+            "rolling_summary": self.rolling_summary,
+            "message_count": len(self.messages),
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "archived": self.archived,
+        }
+
+
+class SessionStore:
+    """In-memory implementation of the session/run persistence interface.
+
+    The API server swaps in the database-backed store with the same surface
+    (see ``myagent/db/repository.py``); the runner only talks to this protocol.
+    """
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, SessionRecord] = {}
+        self._runs: dict[str, RunRecord] = {}
+
+    async def create_session(self, subject: str, agent: str, title: str = "", session_id: str | None = None) -> SessionRecord:
+        record = SessionRecord(id=session_id or new_id("sess"), subject=subject, agent=agent, title=title)
+        self._sessions[record.id] = record
+        return record
+
+    async def get_session(self, session_id: str) -> SessionRecord | None:
+        return self._sessions.get(session_id)
+
+    async def list_sessions(self, subject: str | None = None, include_archived: bool = False) -> list[SessionRecord]:
+        items = [
+            s
+            for s in self._sessions.values()
+            if (include_archived or not s.archived) and (subject is None or s.subject == subject)
+        ]
+        return sorted(items, key=lambda s: s.updated_at, reverse=True)
+
+    async def save_session(self, session: SessionRecord) -> None:
+        session.updated_at = time.time()
+        self._sessions[session.id] = session
+
+    async def delete_session(self, session_id: str) -> bool:
+        return self._sessions.pop(session_id, None) is not None
+
+    async def create_run(self, run: RunRecord) -> RunRecord:
+        self._runs[run.id] = run
+        return run
+
+    async def update_run(self, run: RunRecord) -> None:
+        self._runs[run.id] = run
+
+    async def get_run(self, run_id: str) -> RunRecord | None:
+        return self._runs.get(run_id)
+
+    async def list_runs(self, session_id: str | None = None, limit: int = 50) -> list[RunRecord]:
+        items = [r for r in self._runs.values() if session_id is None or r.session_id == session_id]
+        return sorted(items, key=lambda r: r.created_at, reverse=True)[:limit]
+
+
+class AgentRunner:
+    def __init__(
+        self,
+        services: LoopServices,
+        registry: AgentRegistry,
+        *,
+        store: SessionStore | None = None,
+        memory: Any | None = None,
+        approval_policy: str = "dangerous",
+        max_seconds_per_run: float = 300.0,
+    ) -> None:
+        self.services = services
+        self.agents = registry
+        self.store = store or SessionStore()
+        self.memory = memory or services.memory
+        self.approval_policy = approval_policy
+        self.max_seconds_per_run = max_seconds_per_run
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._cancel_requested: set[str] = set()
+        self._subscribers: dict[str, list[asyncio.Queue]] = {}
+        # services.registry carries the approval policy so tool gating matches.
+        self.services.registry.approval_policy = approval_policy
+
+    # ───────────────────────── SSE fan-out ─────────────────────────
+    def subscribe(self, run_id: str) -> asyncio.Queue:
+        """Live event stream for one run (drops the oldest entry when full)."""
+        queue: asyncio.Queue = asyncio.Queue(maxsize=2000)
+        self._subscribers.setdefault(run_id, []).append(queue)
+        return queue
+
+    def unsubscribe(self, run_id: str, queue: asyncio.Queue) -> None:
+        queues = self._subscribers.get(run_id, [])
+        if queue in queues:
+            queues.remove(queue)
+        if run_id in self._subscribers and not self._subscribers[run_id]:
+            del self._subscribers[run_id]
+
+    def _attach_fanout(self, emitter: Any, run_id: str) -> None:
+        def sink(event: Any) -> None:
+            for queue in self._subscribers.get(run_id, []):
+                if queue.full():
+                    with contextlib.suppress(Exception):
+                        queue.get_nowait()  # drop oldest for slow consumers
+                queue.put_nowait(event)
+
+        emitter.subscribe(sink)
+
+    # ───────────────────────── sessions ─────────────────────────
+    async def create_session(self, subject: str, agent: str = "general", title: str = "") -> SessionRecord:
+        self.agents.get(agent)  # validate
+        return await self.store.create_session(subject, agent, title)
+
+    async def list_sessions(self, subject: str | None = None, include_archived: bool = False) -> list[SessionRecord]:
+        return await self.store.list_sessions(subject, include_archived)
+
+    async def get_session(self, session_id: str) -> SessionRecord | None:
+        return await self.store.get_session(session_id)
+
+    async def rename_session(self, session_id: str, title: str) -> SessionRecord | None:
+        session = await self.store.get_session(session_id)
+        if session is None:
+            return None
+        session.title = title
+        await self.store.save_session(session)
+        return session
+
+    async def archive_session(self, session_id: str, archived: bool = True) -> SessionRecord | None:
+        session = await self.store.get_session(session_id)
+        if session is None:
+            return None
+        session.archived = archived
+        await self.store.save_session(session)
+        return session
+
+    async def delete_session(self, session_id: str) -> bool:
+        return await self.store.delete_session(session_id)
+
+    async def session_messages(self, session_id: str, limit: int | None = None) -> list[Message]:
+        session = await self.store.get_session(session_id)
+        if session is None:
+            return []
+        messages = session.messages
+        return messages[-limit:] if limit else messages
+
+    # ───────────────────────── runs ─────────────────────────
+    async def start_run(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        principal: Principal | None = None,
+        agent: str | None = None,
+        wait: bool = False,
+        run_id: str | None = None,
+    ) -> RunRecord:
+        """Create a run for one user turn. ``wait=True`` runs it inline (CLI/evals).
+
+        ``run_id`` lets SSE endpoints subscribe *before* the run starts so no
+        event is missed.
+        """
+        session = await self.store.get_session(session_id)
+        if session is None:
+            raise KeyError(f"unknown session '{session_id}'")
+        agent_name = agent or session.agent
+        spec = self.agents.get(agent_name)
+        run = RunRecord(id=run_id or new_id("run"), session_id=session_id, agent=agent_name, input=content)
+        await self.store.create_run(run)
+        session.messages.append(user_message(content))
+        await self.store.save_session(session)
+        subagents = {name: self.agents.get(name) for name in spec.subagents}
+        if spec.mode == "supervisor" and not subagents:
+            subagents = {}
+        loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
+        self._attach_fanout(loop.events, run.id)
+        effective = principal or Principal.from_roles(session.subject, ["editor"])
+        task = asyncio.create_task(
+            self._execute(run, session, loop, spec, effective, content),
+            name=f"run:{run.id}",
+        )
+        self._tasks[run.id] = task
+        if wait:
+            await self._await_task(run.id, task)
+        return await self.store.get_run(run.id) or run
+
+    async def _await_task(self, run_id: str, task: asyncio.Task) -> None:
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._tasks.pop(run_id, None)
+
+    async def _execute(
+        self, run: RunRecord, session: SessionRecord, loop: Any, spec: AgentSpec, principal: Principal, content: str
+    ) -> None:
+        state = ConversationState(messages=list(session.messages), rolling_summary=session.rolling_summary)
+        budget = LoopBudget(
+            max_steps=spec.max_steps,
+            max_cost=self.services.settings.agent.max_cost_per_run if self.services.settings else 2.0,
+            deadline=time.monotonic() + self.max_seconds_per_run,
+        )
+        ctx = self._tool_context(run, session, principal, state)
+        subject = session.subject
+        guardrail = self.services.guardrail
+        cache = getattr(self.services.container, "cache", None) if self.services.container is not None else None
+        try:
+            # Platform policy runs before the model: input guardrails and cache.
+            if guardrail is not None:
+                verdict = guardrail.check_input(content)
+                if not verdict.allowed:
+                    refusal = Message(
+                        role=Role.ASSISTANT, content=REFUSAL_MESSAGE, agent=spec.name, metadata={"guardrail": verdict.rule}
+                    )
+                    state.add(refusal)
+                    session.messages = state.messages
+                    await self.store.save_session(session)
+                    run.status = RunStatus.COMPLETED
+                    run.output = refusal.content
+                    run.usage = {**budget.usage.model_dump(), "steps": budget.steps, "tool_calls": 0, "tool_errors": 0}
+                    run.finished_at = time.time()
+                    await loop.events.emit(EventType.GUARDRAIL_BLOCKED, {"rule": verdict.rule, "message": verdict.message})
+                    await loop.events.emit(
+                        EventType.MESSAGE_COMPLETED, {"content": refusal.content, "citations": [], "blocked": True}
+                    )
+                    await loop.events.emit(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
+                    run.events = list(loop.events.events)
+                    await self.store.update_run(run)
+                    return
+            cached = await self._cache_lookup(cache, spec.name, content) if cache is not None else None
+            if cached is not None:
+                answer = Message(
+                    role=Role.ASSISTANT,
+                    content=cached.answer,
+                    agent=spec.name,
+                    metadata={"cache": cached.metadata.get("layer", "exact"), **cached.metadata},
+                )
+                state.add(answer)
+                session.messages = state.messages
+                await self.store.save_session(session)
+                run.status = RunStatus.COMPLETED
+                run.output = answer.content
+                run.usage = {
+                    **budget.usage.model_dump(),
+                    "steps": budget.steps,
+                    "tool_calls": 0,
+                    "tool_errors": 0,
+                    "cache_hit": True,
+                }
+                run.finished_at = time.time()
+                await loop.events.emit(EventType.CACHE_HIT, {"layer": cached.metadata.get("layer", "exact")})
+                await loop.events.emit(EventType.MESSAGE_COMPLETED, {"content": answer.content, "citations": [], "cached": True})
+                await loop.events.emit(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage, "cached": True})
+                run.events = list(loop.events.events)
+                await self.store.update_run(run)
+                return
+            with bind(run_id=run.id, session_id=session.id, user_id=subject, agent=spec.name):
+                # Recall for memory happens inside the loop; extraction after it.
+                result: LoopResult = await loop.run(state, ctx, budget, subject=subject)
+        except ApprovalRequired as exc:
+            run.status = RunStatus.WAITING_APPROVAL
+            run.pending_call = exc.tool_call
+            # Persist *before* fanning out: the client may POST its decision the
+            # moment the event arrives, and the endpoint must already see the parked status.
+            await self.store.update_run(run)
+            await loop.events.emit(
+                EventType.APPROVAL_REQUIRED,
+                {
+                    "tool": exc.tool_call.name,
+                    "arguments": exc.tool_call.arguments,
+                    "tool_call_id": exc.tool_call.id,
+                    "reason": exc.reason,
+                },
+            )
+            run.events = list(loop.events.events)
+            await self.store.update_run(run)
+            return
+        except RunCancelled:
+            run.status = RunStatus.CANCELLED
+            run.output = "(run cancelled)"
+            run.finished_at = time.time()
+            await loop.events.emit(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
+            run.events = list(loop.events.events)
+            await self.store.update_run(run)
+            return
+        except asyncio.CancelledError:
+            run.status = RunStatus.CANCELLED
+            run.output = "(run cancelled)"
+            run.finished_at = time.time()
+            await loop.events.emit(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
+            run.events = list(loop.events.events)
+            await self.store.update_run(run)
+            return
+        except Exception as exc:  # noqa: BLE001 - any loop failure fails the run visibly
+            run.status = RunStatus.FAILED
+            run.error = f"{exc.__class__.__name__}: {exc}"
+            run.finished_at = time.time()
+            await loop.events.emit(EventType.RUN_FAILED, {"error": run.error})
+            run.events = list(loop.events.events)
+            await self.store.update_run(run)
+            return
+        final_content = result.final.content
+        if guardrail is not None and final_content:
+            output_verdict = guardrail.check_output(final_content)
+            if not output_verdict.allowed:
+                final_content = REFUSAL_MESSAGE
+                result.final.metadata["guardrail"] = output_verdict.rule
+            elif output_verdict.sanitized is not None:
+                final_content = output_verdict.sanitized
+                result.final.metadata["guardrail"] = output_verdict.rule
+            result.final.content = final_content
+        run.status = RunStatus.COMPLETED
+        run.output = final_content
+        run.citations = result.citations
+        run.handoffs = result.handoffs
+        run.plan = result.plan
+        run.routed_model = result.routed_model
+        run.usage = {
+            **budget.usage.model_dump(),
+            "steps": budget.steps,
+            "tool_calls": budget.tool_calls,
+            "tool_errors": budget.tool_errors,
+        }
+        run.finished_at = time.time()
+        # Persist the conversation (request already in history; add the answer).
+        session.messages = state.messages
+        session.rolling_summary = state.rolling_summary
+        await self.store.save_session(session)
+        await self.store.update_run(run)  # terminal status visible before any event
+        await loop.events.emit(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
+        # Auto-extract durable facts from this exchange (never blocks the answer).
+        if self.memory is not None:
+            with contextlib.suppress(Exception):
+                await self.memory.extract_and_store(subject, content, result.final.content)
+                await loop.events.emit(EventType.MEMORY_SAVED, {"extracted": True})
+        if cache is not None and result.final.content:
+            with contextlib.suppress(Exception):
+                await cache.put(spec.name, content, result.final.content, metadata={"agent": spec.name, "layer": "exact"})
+        run.events = list(loop.events.events)
+        await self.store.update_run(run)
+
+    async def _cache_lookup(self, cache: Any, agent: str, content: str) -> Any:
+        try:
+            return await cache.get(agent, content)
+        except Exception:  # noqa: BLE001 - a broken cache must not break runs
+            return None
+
+    def _tool_context(self, run: RunRecord, session: SessionRecord, principal: Principal, state: ConversationState) -> Any:
+        from ...core.tools.base import ToolContext
+
+        ctx = ToolContext(
+            run_id=run.id,
+            session_id=session.id,
+            user_id=session.subject,
+            agent=session.agent,
+            principal=principal,
+            scratchpad=session.scratchpad,
+            services=self.services.container,  # AppServices: settings/knowledge/memory/workspace
+        )
+        return ctx
+
+    # ───────────────────────── approval ─────────────────────────
+    async def decide_approval(self, run_id: str, decision: str, *, tool_call_id: str | None = None) -> RunRecord:
+        """Approve or deny a parked run; the loop resumes with the same history."""
+        run = await self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"unknown run '{run_id}'")
+        if run.status is not RunStatus.WAITING_APPROVAL or run.pending_call is None:
+            raise ValueError(f"run '{run_id}' is not waiting for approval")
+        session = await self.store.get_session(run.session_id)
+        if session is None:
+            raise KeyError("session vanished")
+        pending = run.pending_call
+        if tool_call_id and tool_call_id != pending.id:
+            raise ValueError("tool_call_id does not match the pending call")
+        spec = self.agents.get(run.agent)
+        subagents = {name: self.agents.get(name) for name in spec.subagents}
+        loop = build_loop(self.services, spec, EventEmitter(run.id, keep=len(run.events) + 200), subagents)
+        self._attach_fanout(loop.events, run.id)
+        # Replay past events so SSE subscribers reconnecting via the run endpoint see them.
+        for event in run.events:
+            loop.events.seq = max(loop.events.seq, event.seq)
+            loop.events.events.append(event)
+        run.status = RunStatus.RUNNING
+        run.pending_call = None
+        state = ConversationState(messages=list(session.messages), rolling_summary=session.rolling_summary)
+        budget = LoopBudget(
+            max_steps=spec.max_steps,
+            max_cost=self.services.settings.agent.max_cost_per_run if self.services.settings else 2.0,
+            deadline=time.monotonic() + self.max_seconds_per_run,
+        )
+        principal = Principal.from_roles(session.subject, ["editor"])
+
+        if decision == "approve":
+            # Execute the pending call now (approved), then continue the loop.
+            ctx = self._tool_context(run, session, principal, state)
+            ctx.approved.add(pending.id)
+            if not any(m.is_tool_call_request and pending.id in {c.id for c in m.tool_calls} for m in state.messages):
+                state.add(Message(role=Role.ASSISTANT, content="", tool_calls=[pending]))
+            await loop.run_tools([pending], ctx, budget, state=state)
+        else:
+            state.add(Message(role=Role.ASSISTANT, content="", tool_calls=[pending]))
+            state.add(
+                tool_message(
+                    pending.id,
+                    "用户拒绝了该操作（denied by user）。请在不执行该操作的情况下继续，或向用户说明替代方案。",
+                    name=pending.name,
+                )
+            )
+            await loop.events.emit(EventType.APPROVAL_REQUIRED, {"tool_call_id": pending.id, "decision": "denied"})
+        run.events = list(loop.events.events)
+        await self.store.update_run(run)
+        task = asyncio.create_task(
+            self._execute_resumed(run, session, loop, spec, principal, state, budget),
+            name=f"run:{run.id}:resume",
+        )
+        self._tasks[run.id] = task
+        return await self.store.get_run(run.id) or run
+
+    async def _execute_resumed(
+        self,
+        run: RunRecord,
+        session: SessionRecord,
+        loop: Any,
+        spec: AgentSpec,
+        principal: Principal,
+        state: ConversationState,
+        budget: LoopBudget,
+    ) -> None:
+        subject = session.subject
+        ctx = self._tool_context(run, session, principal, state)
+        ctx.approved.update({c.id for m in state.messages if m.is_tool_call_request for c in m.tool_calls})
+        try:
+            with bind(run_id=run.id, session_id=session.id, user_id=subject, agent=spec.name):
+                result = await loop.run(state, ctx, budget, subject=subject)
+        except ApprovalRequired as exc:  # another call needs approval
+            run.status = RunStatus.WAITING_APPROVAL
+            run.pending_call = exc.tool_call
+            # Persist *before* fanning out: the client may POST its decision the
+            # moment the event arrives, and the endpoint must already see the parked status.
+            await self.store.update_run(run)
+            await loop.events.emit(
+                EventType.APPROVAL_REQUIRED,
+                {
+                    "tool": exc.tool_call.name,
+                    "arguments": exc.tool_call.arguments,
+                    "tool_call_id": exc.tool_call.id,
+                    "reason": exc.reason,
+                },
+            )
+            run.events = list(loop.events.events)
+            await self.store.update_run(run)
+            return
+        except RunCancelled:
+            run.status = RunStatus.CANCELLED
+            run.finished_at = time.time()
+            await loop.events.emit(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
+            run.events = list(loop.events.events)
+            await self.store.update_run(run)
+            return
+        except asyncio.CancelledError:
+            run.status = RunStatus.CANCELLED
+            run.finished_at = time.time()
+            await loop.events.emit(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
+            run.events = list(loop.events.events)
+            await self.store.update_run(run)
+            return
+        except Exception as exc:  # noqa: BLE001
+            run.status = RunStatus.FAILED
+            run.error = f"{exc.__class__.__name__}: {exc}"
+            run.finished_at = time.time()
+            await loop.events.emit(EventType.RUN_FAILED, {"error": run.error})
+            run.events = list(loop.events.events)
+            await self.store.update_run(run)
+            return
+        run.status = RunStatus.COMPLETED
+        run.output = result.final.content
+        run.citations = result.citations
+        run.handoffs = result.handoffs
+        run.plan = result.plan
+        run.usage = {
+            **budget.usage.model_dump(),
+            "steps": budget.steps,
+            "tool_calls": budget.tool_calls,
+            "tool_errors": budget.tool_errors,
+        }
+        run.finished_at = time.time()
+        run.events = list(loop.events.events)
+        session.messages = state.messages
+        session.rolling_summary = state.rolling_summary
+        await self.store.save_session(session)
+        await self.store.update_run(run)
+        await loop.events.emit(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
+
+    # ───────────────────────── cancellation ─────────────────────────
+    def request_cancel(self, run_id: str) -> bool:
+        self._cancel_requested.add(run_id)
+        task = self._tasks.get(run_id)
+        if task is not None and not task.done():
+            task.cancel()
+            return True
+        return False
+
+    async def get_run(self, run_id: str) -> RunRecord | None:
+        return await self.store.get_run(run_id)
+
+    async def list_runs(self, session_id: str | None = None, limit: int = 50) -> list[RunRecord]:
+        return await self.store.list_runs(session_id, limit)
+
+    async def wait_for_run(self, run_id: str, timeout: float | None = None) -> RunRecord | None:
+        task = self._tasks.get(run_id)
+        if task is not None:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await (asyncio.wait_for(asyncio.shield(task), timeout) if timeout else task)
+        return await self.store.get_run(run_id)
+
+    async def aclose(self) -> None:
+        for task in list(self._tasks.values()):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+        self._tasks.clear()
+
+
+__all__ = ["AgentRunner", "RunRecord", "RunStatus", "SessionRecord", "SessionStore"]

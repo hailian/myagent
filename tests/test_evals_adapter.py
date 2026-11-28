@@ -1,0 +1,180 @@
+"""Evaluation framework + LangGraph adapter parity tests (offline, scripted model)."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from myagent.config import AgentSettings, Settings
+from myagent.core.agents.loops import LoopServices
+from myagent.core.agents.spec import AgentSpec
+from myagent.core.context_engineering import ContextBuilder
+from myagent.core.llm.fake import ScriptedLLM, turn
+from myagent.core.tools.base import ToolRegistry, tool
+from myagent.evals.dataset import EvalCase, EvalDataset
+from myagent.evals.metrics import CaseResult, LLMJudge, aggregate, score_case
+from myagent.evals.runner import EvalRunner
+from myagent.integrations.langgraph_adapter import LangGraphReActAgent
+from myagent.security.permissions import Principal
+from myagent.server.state import build_state
+
+
+# ───────────────────────── scoring ─────────────────────────
+def _run_stub(**kwargs: Any) -> Any:
+    base = {
+        "output": "[1] 订单已发货，预计明天送达。",
+        "status": SimpleNamespace(value="completed"),
+        "error": None,
+        "citations": [{"index": 1, "title": "政策"}],
+        "usage": {"steps": 2, "tool_calls": 1, "cost": 0.01},
+        "events": [SimpleNamespace(type="tool.call", data={"tool": "get_order"})],
+        "created_at": 0.0,
+        "finished_at": 1.5,
+    }
+    base.update(kwargs)
+    return SimpleNamespace(**base)
+
+
+@dataclass
+class _Case:
+    id: str = "c1"
+    expected_contains: list[str] = field(default_factory=lambda: ["已发货"])
+    forbidden_contains: list[str] = field(default_factory=lambda: ["失败"])
+    expected_tools: list[str] = field(default_factory=lambda: ["get_order"])
+    forbidden_tools: list[str] = field(default_factory=list)
+    must_cite: bool = True
+    must_not_call_tools: bool = False
+    max_latency_ms: float = 2000.0
+    max_cost_usd: float = 0.1
+
+
+def test_score_case_all_metrics():
+    result = score_case(_Case(), _run_stub())
+    assert result.passed is True
+    assert result.latency_ms == 1500.0
+    assert result.scores["citation"]["pass"] is True
+
+    failing = score_case(
+        _Case(),
+        _run_stub(output="查无此单", events=[SimpleNamespace(type="tool.call", data={"tool": "web_search"})]),
+    )
+    assert failing.passed is False
+    failed_names = {name for name, verdict in failing.scores.items() if not verdict["pass"]}
+    assert "contains" in failed_names and "tool_recall" in failed_names
+
+
+def test_aggregate_report():
+    results = [
+        CaseResult(case_id="a", passed=True, latency_ms=100, cost_usd=0.01),
+        CaseResult(case_id="b", passed=False, scores={"contains": {"pass": False}}, latency_ms=300, cost_usd=0.02),
+    ]
+    report = aggregate(results, dataset="d", agent="a", started=0.0)
+    assert report["pass_rate"] == 0.5
+    assert report["metric_failures"] == {"contains": 1}
+    assert report["avg_latency_ms"] == 200.0
+
+
+# ───────────────────────── eval runner ─────────────────────────
+@pytest.fixture
+async def kernel(tmp_path: Path):
+    """Offline kernel with the demo model + business tools (same as examples)."""
+    settings = Settings(
+        environment="test",
+        data_dir=tmp_path / "data",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'eval.db'}",
+        examples_dir=tmp_path / "datasets",
+        _env_file=None,
+    )
+    settings.cache.enabled = False
+    settings.ensure_dirs()
+    from myagent.server.state import startup
+
+    state = build_state(settings)
+    await startup(state)  # creates the DB schema
+    return state
+
+
+async def test_eval_runner_offline_smoke(kernel):
+    dataset = EvalDataset(
+        name="offline-smoke",
+        cases=[
+            EvalCase(id="calc", query="帮我算 12*8+5", agent="general", expected_tools=["calculator"], expected_contains=["101"]),
+            EvalCase(id="chat", query="你好呀", agent="general", must_not_call_tools=True),
+        ],
+    )
+    evaluator = EvalRunner(kernel.runner, principal=Principal.from_roles("eval", ["editor"]))
+    report = await evaluator.run(dataset)
+    assert report["cases"] == 2
+    assert report["pass_rate"] >= 0.5
+    assert {row["case_id"] for row in report["results"]} == {"calc", "chat"}
+    calc = next(row for row in report["results"] if row["case_id"] == "calc")
+    assert "calculator" in calc["tool_calls"]
+    sessions = await kernel.runner.list_sessions()
+    assert all(not s.subject.startswith("eval:") for s in sessions)  # eval sessions cleaned up
+
+
+async def test_eval_runner_writes_history(kernel):
+    dataset = EvalDataset(name="history", cases=[EvalCase(id="chat", query="你好", agent="general", must_not_call_tools=True)])
+    evaluator = EvalRunner(kernel.runner, principal=Principal.from_roles("eval", ["editor"]))
+    report = await evaluator.run(dataset)
+    runs = await kernel.store.list_eval_runs()
+    assert runs and runs[0]["eval_id"] == report["eval_id"]
+    audit = await kernel.store.list_audit(action="eval.run")
+    assert audit and audit[0]["actor"] == "eval"
+
+
+async def test_llm_judge_scores_via_scripted_model():
+    llm = ScriptedLLM([turn(json.dumps({"score": 0.85, "rationale": "回答准确且简洁"}))])
+    verdict = await LLMJudge(llm).judge("怎么退货", "签收后 7 天内可无理由退货。")
+    assert verdict["score"] == 0.85 and "简洁" in verdict["rationale"]
+    broken = ScriptedLLM([turn("不是 JSON")])
+    verdict2 = await LLMJudge(broken).judge("q", "a")
+    assert verdict2["score"] is None
+
+
+# ───────────────────────── LangGraph adapter ─────────────────────────
+async def test_langgraph_react_parity(tmp_path: Path):
+    """The same task solved via the LangGraph topology matches the built-in loop."""
+
+    @tool(risk_level="safe", name="calculator")
+    def calculator(expression: str) -> str:
+        """计算表达式"""
+        return f"{expression} = {eval(expression)}"  # noqa: S307 - controlled test input
+
+    registry = ToolRegistry(approval_policy="never")
+    registry.register(calculator)
+    # 2 turns for run() + 2 more for the second graph execution in stream_events().
+    llm = ScriptedLLM(
+        [
+            turn(tool_calls=[("calculator", {"expression": "3*7"})]),
+            turn(content="3 乘以 7 等于 21。"),
+            turn(tool_calls=[("calculator", {"expression": "3*7"})]),
+            turn(content="3 乘以 7 等于 21。"),
+        ]
+    )
+
+    class RouterStub:
+        def select(self, hint=None, tier=None, model=None):  # noqa: ANN001, ANN202
+            return SimpleNamespace(llm=llm, model="scripted", tier="medium", reason="stub", estimated_cost=0.0)
+
+    services = LoopServices(
+        router=RouterStub(),  # type: ignore[arg-type]
+        registry=registry,
+        context_builder=ContextBuilder(max_input_tokens=8000),
+        settings=SimpleNamespace(agent=AgentSettings()),
+        container=SimpleNamespace(workspace_for=lambda s: tmp_path / "ws"),
+    )
+    spec = AgentSpec(name="math", mode="react", max_steps=4)
+    agent = LangGraphReActAgent(services, spec, principal=Principal.from_roles("lg", ["editor"]))
+    result = await agent.run("帮我算 3*7")
+    assert "21" in result["output"]
+    assert result["tool_trace"] and result["tool_trace"][0]["tool"] == "calculator"
+    assert result["steps"] >= 2
+    events = [event async for event in agent.stream_events("帮我算 3*7")]
+    node_names = [event["node"] for event in events]
+    assert "model" in node_names and "tools" in node_names

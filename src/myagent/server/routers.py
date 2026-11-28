@@ -1,0 +1,509 @@
+"""API routes: chat (SSE), sessions, runs, approvals, tools, knowledge, evals, admin."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from ..errors import AppError, PermissionDeniedError
+from ..security.permissions import can_access_session, require
+from ..utils import new_id
+from .deps import PrincipalDep, StateDep
+
+
+# ───────────────────────── request/response models ─────────────────────────
+class ChatRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=24_000)
+    session_id: str | None = None
+    agent: str | None = None
+    create_session: bool = True
+
+
+class ApprovalRequest(BaseModel):
+    decision: str = Field(pattern="^(approve|deny)$")
+    tool_call_id: str | None = None
+
+
+class SessionCreate(BaseModel):
+    agent: str = "general"
+    title: str = ""
+
+
+class SessionPatch(BaseModel):
+    title: str | None = None
+    archived: bool | None = None
+
+
+class ToolInvokeRequest(BaseModel):
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class KBIngestText(BaseModel):
+    text: str = Field(min_length=1, max_length=2_000_000)
+    title: str = ""
+    kb: str = "default"
+    chunk_size: int = 500
+    chunk_overlap: int = 80
+
+
+class KBSearch(BaseModel):
+    query: str
+    kb: str | None = None
+    top_k: int = 5
+    rerank: bool | None = None
+
+
+class EvalRunRequest(BaseModel):
+    dataset: str
+    agent: str | None = None
+    tags: list[str] | None = None
+    use_judge: bool = False
+
+
+class FeedbackRequest(BaseModel):
+    rating: Literal[-1, 0, 1]
+    comment: str = ""
+
+
+class MemorySaveRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+    kind: str = "fact"
+    importance: float = 0.6
+
+
+def _run_public(run, *, include_events: bool = False) -> dict[str, Any]:
+    return run.public(include_events=include_events)
+
+
+# ───────────────────────── sessions & chat ─────────────────────────
+sessions_router = APIRouter(tags=["sessions"])
+chat_router = APIRouter(tags=["chat"])
+runs_router = APIRouter(tags=["runs"])
+
+
+@sessions_router.post("/sessions")
+async def create_session(body: SessionCreate, state: StateDep, principal: PrincipalDep):
+    session = await state.runner.create_session(principal.subject, body.agent, body.title)
+    await state.store.audit(actor=principal.subject, action="session.create", resource=session.id)
+    return {"session": session.public()}
+
+
+@sessions_router.get("/sessions")
+async def list_sessions(state: StateDep, principal: PrincipalDep, include_archived: bool = False):
+    items = await state.runner.list_sessions(principal.subject, include_archived)
+    return {"sessions": [s.public() for s in items]}
+
+
+@sessions_router.get("/sessions/{session_id}")
+async def get_session(session_id: str, state: StateDep, principal: PrincipalDep, include_messages: bool = True):
+    session = await state.runner.get_session(session_id)
+    if session is None:
+        raise HTTPException(404, detail="session not found")
+    if not can_access_session(principal, session.subject):
+        raise PermissionDeniedError("you do not have access to this session")
+    data = session.public()
+    if include_messages:
+        data["messages"] = [m.to_public_dict() for m in session.messages]
+    return {"session": data}
+
+
+@sessions_router.patch("/sessions/{session_id}")
+async def patch_session(session_id: str, body: SessionPatch, state: StateDep, principal: PrincipalDep):
+    session = await state.runner.get_session(session_id)
+    if session is None:
+        raise HTTPException(404, detail="session not found")
+    if not can_access_session(principal, session.subject):
+        raise PermissionDeniedError("you do not have access to this session")
+    updated = None
+    if body.title is not None:
+        updated = await state.runner.rename_session(session_id, body.title)
+    if body.archived is not None:
+        updated = await state.runner.archive_session(session_id, body.archived)
+    return {"session": updated.public()}
+
+
+@sessions_router.delete("/sessions/{session_id}")
+async def delete_session(session_id: str, state: StateDep, principal: PrincipalDep):
+    session = await state.runner.get_session(session_id)
+    if session is None:
+        raise HTTPException(404, detail="session not found")
+    if not can_access_session(principal, session.subject):
+        raise PermissionDeniedError("you do not have access to this session")
+    await state.runner.delete_session(session_id)
+    await state.store.audit(actor=principal.subject, action="session.delete", resource=session_id, outcome="ok")
+    return {"deleted": True}
+
+
+def _sse_frame(event) -> str:  # AgentEvent
+    return event.sse_frame()
+
+
+@chat_router.post("/chat")
+async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep, request: Request):
+    """Stream one agent turn as Server-Sent Events.
+
+    The stream stays open across a human-approval pause: approve via
+    ``POST /runs/{id}/approval`` and the remaining events arrive on the same
+    connection. Reconnect with ``Last-Event-ID: run_id:seq`` to replay.
+    """
+    if body.session_id:
+        session = await state.runner.get_session(body.session_id)
+        if session is None:
+            raise HTTPException(404, detail="session not found")
+        if not can_access_session(principal, session.subject):
+            raise PermissionDeniedError("you do not have access to this session")
+        agent = body.agent or session.agent
+    else:
+        session = await state.runner.create_session(principal.subject, body.agent or state.settings.default_agent)
+        agent = body.agent or session.agent
+    # The endpoint owns id generation so it can subscribe *before* the run starts.
+    run_id = new_id("run")
+    queue = state.runner.subscribe(run_id)
+    last_seq = 0
+    header = request.headers.get("last-event-id")
+    replay_from = 0
+    if header and header.startswith(f"{run_id}:"):
+        replay_from = int(header.split(":", 1)[1])
+
+    async def event_stream():
+        nonlocal last_seq
+        try:
+            # Subscribe already done; now start the run (events flow into `queue`).
+            asyncio.create_task(state.runner.start_run(session.id, body.content, principal=principal, agent=agent, run_id=run_id))
+            if replay_from:
+                run = await state.runner.get_run(run_id)
+                if run:
+                    for event in run.events:
+                        if event.seq <= replay_from:
+                            yield _sse_frame(event)
+            idle = 0.0
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=5.0)
+                except TimeoutError:
+                    idle += 5.0
+                    if idle > 600:  # hard cap: 10 minutes per stream
+                        break
+                    yield ": keepalive\n\n"
+                    continue
+                idle = 0.0
+                last_seq = max(last_seq, event.seq)
+                yield _sse_frame(event)
+                if event.type in ("run.completed", "run.failed", "run.cancelled"):
+                    # Persistence barrier: the runner persists the event list right
+                    # after the terminal fan-out; wait briefly so a client that
+                    # reconnects with Last-Event-ID immediately after this stream
+                    # closes already sees the full history.
+                    for _ in range(100):
+                        stored = await state.runner.get_run(run_id)
+                        if stored is not None and stored.events and stored.events[-1].seq >= event.seq:
+                            break
+                        await asyncio.sleep(0.03)
+                    break
+        finally:
+            state.runner.unsubscribe(run_id, queue)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
+
+
+@runs_router.get("/runs")
+async def list_runs(state: StateDep, principal: PrincipalDep, session_id: str | None = None, limit: int = 50):
+    if session_id:
+        session = await state.runner.get_session(session_id)
+        if session and not can_access_session(principal, session.subject):
+            raise PermissionDeniedError("you do not have access to this session")
+    runs = await state.runner.list_runs(session_id, min(limit, 200))
+    return {"runs": [_run_public(r) for r in runs]}
+
+
+@runs_router.get("/runs/{run_id}")
+async def get_run(run_id: str, state: StateDep, principal: PrincipalDep, include_events: bool = True):
+    run = await state.runner.get_run(run_id)
+    if run is None:
+        raise HTTPException(404, detail="run not found")
+    session = await state.runner.get_session(run.session_id)
+    if session and not can_access_session(principal, session.subject):
+        raise PermissionDeniedError("you do not have access to this run")
+    return {"run": _run_public(run, include_events=include_events)}
+
+
+@runs_router.get("/runs/{run_id}/events")
+async def run_events(run_id: str, state: StateDep, principal: PrincipalDep, after_seq: int = 0):
+    """Persisted event replay (SSE Last-Event-ID recovery)."""
+    run = await state.runner.get_run(run_id)
+    if run is None:
+        raise HTTPException(404, detail="run not found")
+    session = await state.runner.get_session(run.session_id)
+    if session and not can_access_session(principal, session.subject):
+        raise PermissionDeniedError("you do not have access to this run")
+    events = [e for e in run.events if e.seq > after_seq]
+    return {
+        "events": [
+            {"id": f"{run_id}:{e.seq}", "seq": e.seq, "type": e.type, "agent": e.agent, "data": e.data, "timestamp": e.timestamp}
+            for e in events
+        ],
+        "status": run.status.value,
+    }
+
+
+@runs_router.post("/runs/{run_id}/cancel")
+async def cancel_run(run_id: str, state: StateDep, principal: PrincipalDep):
+    run = await state.runner.get_run(run_id)
+    if run is None:
+        raise HTTPException(404, detail="run not found")
+    session = await state.runner.get_session(run.session_id)
+    if session and not can_access_session(principal, session.subject):
+        raise PermissionDeniedError("you do not have access to this run")
+    cancelled = state.runner.request_cancel(run_id)
+    await state.store.audit(actor=principal.subject, action="run.cancel", resource=run_id)
+    return {"requested": cancelled}
+
+
+@runs_router.post("/runs/{run_id}/approval")
+async def decide_approval(run_id: str, body: ApprovalRequest, state: StateDep, principal: PrincipalDep):
+    run = await state.runner.get_run(run_id)
+    if run is None:
+        raise HTTPException(404, detail="run not found")
+    session = await state.runner.get_session(run.session_id)
+    if session and not can_access_session(principal, session.subject):
+        raise PermissionDeniedError("you do not have access to this run")
+    require(principal, "approval:decide")
+    run = await state.runner.decide_approval(run_id, body.decision, tool_call_id=body.tool_call_id)
+    await state.store.audit(
+        actor=principal.subject,
+        action="run.approval",
+        resource=run_id,
+        session_id=run.session_id,
+        outcome="ok" if body.decision == "approve" else "denied",
+        detail={"decision": body.decision, "tool": run.pending_call.name if run.pending_call else None},
+    )
+    return {"run": _run_public(run)}
+
+
+@runs_router.post("/runs/{run_id}/feedback")
+async def add_feedback(run_id: str, body: FeedbackRequest, state: StateDep, principal: PrincipalDep):
+    run = await state.runner.get_run(run_id)
+    if run is None:
+        raise HTTPException(404, detail="run not found")
+    await state.store.add_feedback(run_id, body.rating, body.comment, principal.subject, run.session_id)
+    await state.store.audit(actor=principal.subject, action="run.feedback", resource=run_id, detail={"rating": body.rating})
+    return {"recorded": True}
+
+
+# ───────────────────────── tools / agents / models ─────────────────────────
+platform_router = APIRouter(tags=["platform"])
+
+
+@platform_router.get("/tools")
+async def list_tools(state: StateDep, principal: PrincipalDep):
+    return {"tools": state.services.registry.describe(principal)}
+
+
+@platform_router.post("/tools/{name}/invoke")
+async def invoke_tool(name: str, body: ToolInvokeRequest, state: StateDep, principal: PrincipalDep):
+    """Manual tool invocation (API callers): strict mode raises typed errors."""
+    from ..core.tools.base import ToolContext
+
+    ctx = ToolContext(principal=principal, user_id=principal.subject, services=state.services)
+    result = await state.services.registry.invoke(name, body.arguments, ctx, strict=True)
+    await state.store.audit(
+        actor=principal.subject,
+        action="tool.invoke",
+        resource=name,
+        outcome="ok" if result.success else "error",
+        detail={"arguments": body.arguments},
+    )
+    return {"result": result.model_dump(mode="json")}
+
+
+@platform_router.get("/agents")
+async def list_agents(state: StateDep):
+    return {
+        "agents": [
+            {
+                "name": spec.name,
+                "description": spec.description,
+                "mode": spec.mode,
+                "subagents": spec.subagents,
+                "use_knowledge": spec.use_knowledge,
+                "use_memory": spec.use_memory,
+                "max_steps": spec.max_steps,
+            }
+            for spec in state.services.agents.all()
+        ]
+    }
+
+
+@platform_router.get("/models")
+async def list_models(state: StateDep, principal: PrincipalDep):
+    return {"models": state.services.router.describe()}
+
+
+@platform_router.get("/memory")
+async def list_memory(state: StateDep, principal: PrincipalDep):
+    if state.services.memory is None:
+        return {"items": []}
+    items = await state.services.memory.list_for(principal.subject)
+    return {"items": [item.to_dict() for item in items]}
+
+
+@platform_router.delete("/memory/{item_id}")
+async def delete_memory(item_id: str, state: StateDep, principal: PrincipalDep):
+    if state.services.memory is None:
+        raise HTTPException(404, detail="memory service disabled")
+    deleted = await state.services.memory.forget(principal.subject, item_id)
+    if not deleted:
+        raise HTTPException(404, detail="memory not found")
+    return {"deleted": True}
+
+
+# ───────────────────────── knowledge base ─────────────────────────
+kb_router = APIRouter(prefix="/kb", tags=["knowledge"])
+
+
+@kb_router.post("/ingest/text")
+async def ingest_text(body: KBIngestText, state: StateDep, principal: PrincipalDep):
+    require(principal, "kb:write")
+    document = await state.services.knowledge.ingest_text(
+        body.text,
+        title=body.title,
+        kb=body.kb,
+        chunk_size=body.chunk_size,
+        chunk_overlap=body.chunk_overlap,
+        principal=principal,
+    )
+    await state.store.audit(
+        actor=principal.subject, action="kb.ingest", resource=document.id, detail={"kb": body.kb, "title": document.title}
+    )
+    return {"document": document.public()}
+
+
+@kb_router.post("/ingest/file")
+async def ingest_file(
+    state: StateDep,
+    principal: PrincipalDep,
+    file: Annotated[UploadFile, File(...)],
+    kb: str = Form("default"),
+    title: str = Form(""),
+):
+    require(principal, "kb:write")
+    data = await file.read()
+    if len(data) > 20_000_000:
+        raise AppError("file too large (20MB limit)", status_code=413)
+    document = await state.services.knowledge.ingest_bytes(
+        data, file.filename or "upload.txt", kb=kb, title=title, principal=principal
+    )
+    await state.store.audit(
+        actor=principal.subject, action="kb.ingest", resource=document.id, detail={"kb": kb, "filename": file.filename}
+    )
+    return {"document": document.public()}
+
+
+@kb_router.get("/documents")
+async def kb_documents(state: StateDep, principal: PrincipalDep, kb: str | None = None):
+    docs = await state.services.knowledge.list_documents(kb)
+    return {"documents": [d.public() for d in docs]}
+
+
+@kb_router.delete("/documents/{document_id}")
+async def kb_delete(document_id: str, state: StateDep, principal: PrincipalDep):
+    require(principal, "kb:write")
+    deleted = await state.services.knowledge.delete_document(document_id, principal=principal)
+    if not deleted:
+        raise HTTPException(404, detail="document not found")
+    await state.store.audit(actor=principal.subject, action="kb.delete", resource=document_id)
+    return {"deleted": True}
+
+
+@kb_router.post("/search")
+async def kb_search(body: KBSearch, state: StateDep, principal: PrincipalDep):
+    hits = await state.services.knowledge.search(
+        body.query,
+        principal=principal,
+        top_k=body.top_k,
+        kb=body.kb,
+        rerank=body.rerank,
+    )
+    return {"results": [hit.to_dict() | {"text": hit.text} for hit in hits]}
+
+
+# ───────────────────────── evals / admin ─────────────────────────
+admin_router = APIRouter(tags=["admin"])
+
+
+@admin_router.post("/evals/run")
+async def evals_run(body: EvalRunRequest, state: StateDep, principal: PrincipalDep):
+    require(principal, "eval:run")
+    dataset_path = Path(state.settings.examples_dir or "datasets") / f"{body.dataset}.json"
+    if not dataset_path.exists():
+        raise HTTPException(404, detail=f"dataset '{body.dataset}' not found under {dataset_path.parent}")
+    from ..evals.dataset import EvalDataset
+    from ..evals.metrics import LLMJudge
+    from ..evals.runner import EvalRunner
+
+    dataset = EvalDataset.load(dataset_path)
+    judge = LLMJudge(state.services.router.llm()) if body.use_judge else None
+    evaluator = EvalRunner(state.runner, judge=judge, principal=principal)
+    report = await evaluator.run(dataset, agent=body.agent, tags=body.tags, use_judge=body.use_judge)
+    return {"report": report}
+
+
+@admin_router.get("/evals")
+async def evals_list(state: StateDep, principal: PrincipalDep):
+    if state.store is None:
+        return {"runs": []}
+    return {"runs": await state.store.list_eval_runs()}
+
+
+@admin_router.get("/audit")
+async def audit_list(
+    state: StateDep, principal: PrincipalDep, limit: int = 100, action: str | None = None, outcome: str | None = None
+):
+    require(principal, "audit:read")
+    return {"records": await state.store.list_audit(limit=min(limit, 500), action=action, outcome=outcome)}
+
+
+@admin_router.get("/mcp")
+async def mcp_status(state: StateDep, principal: PrincipalDep):
+    require(principal, "mcp:use")
+    manager = state.services.mcp
+    return {"servers": manager.describe() if manager else []}
+
+
+@admin_router.post("/mcp/{name}/reload")
+async def mcp_reload(name: str, state: StateDep, principal: PrincipalDep):
+    require(principal, "mcp:use")
+    manager = state.services.mcp
+    if manager is None or name not in manager.connections:
+        raise HTTPException(404, detail="mcp server not found")
+    tools = await manager.reload(name)
+    return {"server": name, "tools": [t.name for t in tools]}
+
+
+@admin_router.get("/cache")
+async def cache_stats(state: StateDep, principal: PrincipalDep):
+    require(principal, "audit:read")
+    cache = state.services.cache
+    return {"cache": cache.stats() if cache else None}
+
+
+@admin_router.post("/cache/invalidate")
+async def cache_invalidate(state: StateDep, principal: PrincipalDep, agent: str | None = None):
+    require(principal, "audit:read")
+    if state.services.cache is None:
+        return {"invalidated": 0}
+    return {"invalidated": state.services.cache.invalidate(agent)}
+
+
+all_routers = [chat_router, sessions_router, runs_router, platform_router, kb_router, admin_router]
+
+__all__ = ["all_routers", "sessions_router", "chat_router", "runs_router", "platform_router", "kb_router", "admin_router"]

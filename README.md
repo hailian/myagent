@@ -1,0 +1,135 @@
+# myagent — 生产级 LLM Agent 平台
+
+一个覆盖 **任务规划、工具调用、记忆管理、上下文工程、多轮对话、多智能体协作、RAG、MCP、可观测与评测** 的完整 Agent 平台，从工程角度回答"LLM 的不确定性下如何做到可控、可评测、可降级"。
+
+**零配置即可运行**：不填任何 API Key 时使用内置离线演示模型，完整走通工具调用、审批、多智能体与评测链路；配置智谱 GLM / DeepSeek / OpenAI 兼容端点后切换为真实模型。
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev,rag,data]"
+cp .env.example .env          # 填入 GLM/DeepSeek key（可留空体验离线模式）
+
+myagent serve                 # API + Web 控制台 http://127.0.0.1:8000
+myagent chat --agent customer_service   # 终端 REPL
+myagent demo                  # 离线一键演示（5 个场景）
+make test                     # 全量测试（离线，无需网络）
+```
+
+---
+
+## 功能地图（与岗位 JD 逐条对应）
+
+### 岗位职责 1 — Agent 系统设计与迭代
+
+| 能力 | 实现 |
+|---|---|
+| 任务规划 | Plan-and-Execute：JSON 结构化计划 → 步骤执行 → 失败重规划（`core/agents/loops.py::PlanExecuteLoop`） |
+| 工具调用 | Function Calling 全链路：schema 生成、流式参数分片重组、失败回传模型自纠错（`core/tools/`） |
+| 记忆管理 | 用户级长期记忆：小模型自动抽取 → 嵌入去重合并 → 相关性×重要性×时新性召回（`core/memory.py`） |
+| 上下文工程 | Token 预算分配、工具结果裁剪、历史滑窗（工具对不拆散）、LLM 滚动摘要压缩（`core/context_engineering.py`） |
+| 多轮对话 | 会话持久化（SQLite/PostgreSQL）、SSE 流式、断线按 seq 重放（`core/runtime/runner.py`、`server/routers.py`） |
+| 多智能体 | Supervisor 编排 + Handoff：分类转交专家子代理 → 汇总整合（`SupervisorLoop`）；另有 LangGraph 对照实现（`integrations/langgraph_adapter.py`） |
+
+### 岗位职责 2 — 业务场景落地
+
+五个开箱即用的场景（`examples/`，离线可跑）：**智能客服**（订单/退款审批/工单）、**知识库问答**（严格引用溯源）、**数据分析**（只读 SQL + Python 沙箱，计划式执行）、**自动化办公**（邮件/日程，写操作先确认）、**业务助手**（Supervisor 多智能体协作）。
+
+### 岗位职责 3 — 外部系统集成
+
+- **API**：SSRF 防护的 HTTP 工具（私网/元数据地址拦截、逐跳重定向校验）
+- **数据库**：只读 SQL 工具——单语句 SELECT 白名单 + SQLite authorizer 双保险
+- **搜索**：Tavily / 静态语料后端可插拔
+- **RAG 知识库**：文档解析（MD/PDF/DOCX/HTML）→ 结构感知分块 → 混合检索（BM25+向量 RRF 融合）→ LLM 重排 → 引用溯源（`rag/`）
+- **MCP**：客户端桥接 stdio/Streamable HTTP 远端服务器（含重连与注解→风险级映射），服务端把平台工具反向暴露为 MCP server（`core/tools/mcp_client.py`、`mcp_server.py`）
+- **企业内部系统**：订单/工单等业务工具（`tools/business.py`）演示内部系统集成模式
+
+### 岗位职责 4 — 后端工程化
+
+- **接口设计**：REST + SSE（`POST /api/v1/chat`），审批暂停恢复在同一条流上完成
+- **异步任务**：每会话并发运行、协作式取消、预算（步数/成本/墙钟）硬约束
+- **流式输出**：token 级 delta 事件 → SSE，含推理通道（`reasoning_content`/`<think>` 解析）
+- **会话管理**：属主隔离（viewer 不能读他人会话）、归档、消息级存储
+- **权限控制**：API Key + JWT 认证；RBAC（admin/editor/viewer + 通配符权限）；工具风险分级授权
+- **日志审计**：结构化 JSON 日志（trace/run/session 关联）+ 审计表（敏感参数自动脱敏）
+- **异常处理**：全错误体系统一 `{"error": {code, message, details, retryable}}`；工具失败转模型可见结果
+
+### 岗位职责 5 — 评测与可观测
+
+- **评测**：YAML/JSON 评测集（内容断言/工具召回/引用义务/延迟成本预算）+ LLM 评审员；运行器走与生产同一条 Runner 路径；报告持久化 + 控制台可视化（`evals/`、`datasets/`）
+- **指标**：Prometheus 文本端点 `/metrics`（LLM 延迟/Token/成本、工具成功率、检索延迟、缓存命中）
+- **追踪**：运行级 span 树（LLM/工具/检索分项耗时）持久化在 run 记录，控制台时间线可视化；OTLP 桥接可导出 OpenTelemetry
+
+### 岗位职责 6 — 效果/稳定性/成本优化
+
+- **Prompt/Context 优化**：系统提示按 agent 分离；摘要作为稳定前缀提升 prompt cache 命中
+- **缓存**：精确 + 语义两级应答缓存（阈值可配），命中事件流可见
+- **重试**：错误分类感知（429/超时/连接错误退避重试，流式仅首块前可重试防重复输出）
+- **降级**：模型 fallback 链 + 熔断器（closed/open/half-open）；流中断标记 `mid_stream` 上抛由调用方决定降级
+- **模型路由**：static / complexity / cost / quality 四种策略 + 能力过滤（tools/vision/reasoning）
+- **工具编排**：并行工具调用、每工具超时、风险分级审批门（HITL）
+
+---
+
+## 架构
+
+```
+src/myagent/
+├── config.py              # 12-factor 配置（MYAGENT_ 前缀，嵌套 __）
+├── core/
+│   ├── types.py           # Message/ToolCall/Usage/Citation 协议
+│   ├── events.py          # 事件协议（SSE/持久化/评测共用）
+│   ├── llm/               # Provider：OpenAI 兼容流式 + 重试/熔断/降级 + 路由 + Embedding
+│   ├── agents/            # AgentSpec + ReAct / Plan-Execute / Supervisor 循环
+│   ├── tools/             # 注册表（权限/审批/审计）+ MCP 双向桥
+│   ├── context_engineering.py / memory.py / guardrails.py / cache.py
+│   └── runtime/           # AgentRunner：会话/运行/审批/取消/预算
+├── rag/                   # 分块/解析/向量库/混合检索/重排/知识服务
+├── db/                    # SQLAlchemy 异步模型 + 仓储（审计/反馈/评测持久化）
+├── evals/                 # 评测集/指标/运行器/LLM 评审
+├── observability/         # 指标/追踪/OTel 桥
+├── security/              # 认证/RBAC/脱敏
+├── server/                # FastAPI 组装 + 路由（SSE chat）
+├── tools/                 # 内置工具（HTTP/文件/沙箱/SQL）+ 业务工具
+├── integrations/          # LangGraph 适配层
+└── cli.py                 # chat/serve/ingest/eval/mcp/demo
+```
+
+**请求路径**（一次对话）：
+`POST /chat` → 订阅事件队列 → Runner 启动 run → 护栏检查 → 缓存查询 → 循环（路由选模型 → 流式调用 → 工具权限/审批门 → 结果回传）→ 输出护栏/脱敏 → 事件扇出（SSE）→ 会话/事件/审计持久化 → 记忆抽取 → 缓存写入。
+
+## 安全设计（LLM 写代码 = 敌意输入）
+
+- Python 沙箱：独立进程 + `resource` 限额（CPU/内存/文件）+ 墙钟击杀 + 会话隔离工作区 + 环境变量清洗（生产建议容器/gVisor 加固）
+- SQL：只读连接 + `PRAGMA query_only` + authorizer 拒绝非读操作 + 关键字黑名单
+- HTTP 工具：私网/链路本地/元数据地址拦截（防 SSRF），重定向逐跳复检
+- 文件工具：路径规范化 + 越界拒绝（防穿越）
+- 提示注入护栏：正则规则 + warn/block 两种模式
+- 日志/审计：密钥按字段名脱敏、PII 模式脱敏
+
+## 测试
+
+```bash
+make test        # 或 .venv/bin/python -m pytest tests/ -q
+```
+
+7 个测试文件、140+ 用例，全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量；评测通过率。
+
+## 配置速查
+
+| 变量 | 说明 |
+|---|---|
+| `MYAGENT_LLM__API_KEY` / `BASE_URL` / `MODEL` | 主模型（默认智谱 GLM glm-4-flash） |
+| `MYAGENT_MODELS` | 多模型表（tier/capabilities/fallbacks/价格），供路由 |
+| `MYAGENT_ROUTING__POLICY` | static / complexity / cost / quality |
+| `MYAGENT_AUTH__API_KEYS` | API Key → 角色/权限 |
+| `MYAGENT_AUTH__JWT_SECRET` | 启用 JWT 登录 |
+| `MYAGENT_MCP_SERVERS` | MCP 服务器清单（stdio/http） |
+| `MYAGENT_TOOLS__TAVILY_API_KEY` | 启用联网搜索 |
+| `MYAGENT_DATABASE_URL` | SQLite（默认）/ PostgreSQL |
+| `MYAGENT_MEMORY__*` / `CONTEXT__*` / `CACHE__*` / `AGENT__*` | 记忆/上下文预算/缓存/预算与审批策略 |
+
+## 已知边界
+
+- token 计数为启发式估算（无本地 tokenizer）；接真实模型时以 usage 字段为准
+- 语义缓存阈值针对真实 embedding 调优（0.93）；离线 hash embedding 下建议关闭 `CACHE__SEMANTIC_ENABLED`
+- 定价表为快照，可用 `MYAGENT_MODELS` 覆盖
+- 沙箱是进程级隔离，多租户强对抗场景需容器级隔离

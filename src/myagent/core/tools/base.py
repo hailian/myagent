@@ -1,0 +1,439 @@
+"""Tool abstraction and registry: schema, permissions, approval gate, execution.
+
+A tool is anything with a name, a JSON Schema for its arguments and an async
+``execute``. The registry is the single place where model-requested calls are
+checked against the caller's permissions and the approval policy before they
+run, which keeps authorization out of individual tools.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Iterable
+from enum import StrEnum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, create_model
+
+from ...errors import (
+    ApprovalRequired,
+    ToolError,
+    ToolNotFoundError,
+    ToolPermissionDeniedError,
+    ToolTimeoutError,
+)
+from ...security.permissions import RISK_PERMISSIONS, Principal, has_permission
+from ...security.redact import redact_mapping
+from ...utils import json_dumps, parse_tool_arguments, truncate_text
+from ..types import ToolCall
+
+
+class RiskLevel(StrEnum):
+    SAFE = "safe"  # pure computation, no side effects, no I/O
+    READ = "read"  # reads external systems
+    WRITE = "write"  # mutates external systems (reversible)
+    DANGEROUS = "dangerous"  # irreversible / costly: refunds, deletes, messages to third parties
+
+
+class ToolAnnotations(BaseModel):
+    """Mirrors MCP tool annotations so remote and local tools look alike."""
+
+    title: str | None = None
+    read_only_hint: bool | None = None
+    destructive_hint: bool | None = None
+    idempotent_hint: bool | None = None
+    open_world_hint: bool | None = None
+
+
+class Artifact(BaseModel):
+    kind: str = "file"  # file | image | table | link
+    name: str
+    path: str | None = None
+    url: str | None = None
+    mime: str | None = None
+
+
+class ToolResult(BaseModel):
+    output: str  # what the model sees
+    data: Any = None  # structured payload for UIs / callers
+    error: str | None = None
+    success: bool = True
+    artifacts: list[Artifact] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @classmethod
+    def ok(cls, output: str, *, data: Any = None, artifacts: list[Artifact] | None = None, **metadata: Any) -> ToolResult:
+        return cls(output=output, data=data, artifacts=artifacts or [], metadata=metadata)
+
+    @classmethod
+    def failed(cls, error: str, *, output: str | None = None, **metadata: Any) -> ToolResult:
+        return cls(output=output or f"Error: {error}", error=error, success=False, metadata=metadata)
+
+
+class ToolContext(BaseModel):
+    """Everything a tool may know about the call it is executing."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    run_id: str = ""
+    session_id: str = ""
+    user_id: str = ""
+    agent: str | None = None
+    principal: Principal | None = None
+    scratchpad: dict[str, Any] = Field(default_factory=dict)  # working memory shared with the agent
+    approved: set[str] = Field(default_factory=set)  # tool_call ids approved by a human
+    services: Any = None  # service container (knowledge base, memory, workspace...), set by the runtime
+
+    @property
+    def subject(self) -> str:
+        return self.user_id or (self.principal.subject if self.principal else "anonymous")
+
+
+def coerce_result(value: Any) -> ToolResult:
+    if isinstance(value, ToolResult):
+        return value
+    if isinstance(value, str):
+        return ToolResult.ok(value)
+    return ToolResult.ok(json_dumps(value), data=value)
+
+
+class BaseTool(ABC):
+    name: str = ""
+    description: str = ""
+    parameters: dict[str, Any] = {"type": "object", "properties": {}}
+    timeout_s: float = 30.0
+    risk_level: RiskLevel = RiskLevel.READ
+    required_permissions: tuple[str, ...] = ()
+    annotations: ToolAnnotations | None = None
+    category: str = "general"
+    source: str = "builtin"  # builtin | custom | mcp:<server>
+
+    def to_openai(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {"name": self.name, "description": self.description, "parameters": self.parameters},
+        }
+
+    def permissions(self) -> tuple[str, ...]:
+        return (RISK_PERMISSIONS[self.risk_level.value], *self.required_permissions)
+
+    def summary(self, arguments: dict[str, Any]) -> str:
+        """Short human-readable line used in audit records and approval prompts."""
+        return f"{self.name}({truncate_text(json_dumps(arguments), 200)})"
+
+    async def run(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        """Validate, execute and normalize; tool exceptions become failed results.
+
+        This is the safe entry point whether a tool is called by the registry,
+        the MCP server or tests: ``execute`` implementations may simply raise.
+        """
+        try:
+            return coerce_result(await self.execute(**arguments))
+        except Exception as exc:  # noqa: BLE001 - tools signal failure by raising
+            return ToolResult.failed(f"{exc.__class__.__name__}: {exc}")
+
+    @abstractmethod
+    async def execute(self, **kwargs: Any) -> ToolResult | str | dict[str, Any] | list[Any]:
+        """Run the tool. Raise to signal a failure (the registry converts it)."""
+
+    async def aclose(self) -> None:  # noqa: B027 - optional hook, not a required protocol
+        """Release resources held by the tool (MCP sessions, files...)."""
+
+
+def _model_from_signature(fn: Callable[..., Any]) -> type[BaseModel]:
+    """Build a pydantic model from a function's signature (type hints → schema)."""
+    fields: dict[str, Any] = {}
+    for name, param in inspect.signature(fn).parameters.items():
+        if name == "ctx" or param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+            continue
+        annotation = param.annotation if param.annotation is not inspect.Parameter.empty else Any
+        default = ... if param.default is inspect.Parameter.empty else param.default
+        fields[name] = (annotation, default)
+    return create_model(f"{fn.__name__.title().replace('_', '')}Args", **fields)
+
+
+class FunctionTool(BaseTool):
+    """Wrap a typed Python function as a tool.
+
+    The function may take a ``ctx`` parameter (injected :class:`ToolContext`);
+    every other parameter becomes a schema property. Blocking functions run in
+    a worker thread so tool I/O never blocks the event loop.
+    """
+
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        timeout_s: float | None = None,
+        risk_level: RiskLevel | str = RiskLevel.READ,
+        permissions: Iterable[str] = (),
+        annotations: ToolAnnotations | None = None,
+        category: str = "custom",
+    ) -> None:
+        self.fn = fn
+        self.name = name or fn.__name__
+        self.description = description or (inspect.getdoc(fn) or "").strip().split("\n")[0] or self.name
+        self._takes_ctx = "ctx" in inspect.signature(fn).parameters
+        self.args_model = _model_from_signature(fn)
+        schema = self.args_model.model_json_schema()
+        schema.pop("title", None)
+        self.parameters = schema
+        self.timeout_s = timeout_s if timeout_s is not None else 30.0
+        self.risk_level = RiskLevel(risk_level)
+        self.required_permissions = tuple(permissions)
+        self.annotations = annotations
+        self.category = category
+        self.source = "custom" if category == "custom" else "builtin"
+        self._is_async = inspect.iscoroutinefunction(fn) or callable(fn) and inspect.iscoroutinefunction(fn.__call__)
+
+    async def run(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        try:
+            args = self.args_model.model_validate(arguments)
+        except Exception as exc:  # pydantic.ValidationError → let the model fix its arguments
+            return ToolResult.failed(f"invalid arguments for '{self.name}': {exc}")
+        call_args = args.model_dump()
+        if self._takes_ctx:
+            call_args["ctx"] = ctx
+        return await super().run(call_args, ctx)
+
+    async def execute(self, **kwargs: Any) -> ToolResult | str | dict[str, Any] | list[Any]:
+        if self._is_async:
+            return await self.fn(**kwargs)
+        return await asyncio.to_thread(self.fn, **kwargs)  # never block the event loop
+
+
+def tool(
+    fn: Callable[..., Any] | None = None,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    timeout_s: float | None = None,
+    risk_level: RiskLevel | str = RiskLevel.READ,
+    permissions: Iterable[str] = (),
+    annotations: ToolAnnotations | None = None,
+    category: str = "custom",
+) -> Any:
+    """Decorator turning a typed function into a :class:`FunctionTool`."""
+
+    def wrap(f: Callable[..., Any]) -> FunctionTool:
+        return FunctionTool(
+            f,
+            name=name,
+            description=description,
+            timeout_s=timeout_s,
+            risk_level=risk_level,
+            permissions=permissions,
+            annotations=annotations,
+            category=category,
+        )
+
+    return wrap(fn) if fn is not None else wrap
+
+
+ToolCallListener = Callable[[dict[str, Any]], None]
+
+# Failure classes → (audit status, whether the message is safe to show the model as-is)
+_STRICT_ERRORS: dict[str, type[Exception]] = {
+    "denied": ToolPermissionDeniedError,
+    "timeout": ToolTimeoutError,
+    "unknown_tool": ToolNotFoundError,
+}
+
+
+class ToolRegistry:
+    def __init__(
+        self,
+        *,
+        approval_policy: str = "dangerous",  # never | dangerous | write_and_dangerous
+        hide_unauthorized: bool = True,
+        listener: ToolCallListener | None = None,
+        metrics: Any | None = None,
+    ) -> None:
+        self.approval_policy = approval_policy
+        self.hide_unauthorized = hide_unauthorized
+        self.listener = listener
+        self.metrics = metrics
+        self._tools: dict[str, BaseTool] = {}
+
+    # ───────────────────────── registration ─────────────────────────
+    def register(self, item: BaseTool | Callable[..., Any], *, replace: bool = False, **kwargs: Any) -> BaseTool:
+        item = item if isinstance(item, BaseTool) else FunctionTool(item, **kwargs)
+        if not item.name:
+            raise ValueError("tools need a name")
+        if item.name in self._tools and not replace:
+            raise ValueError(f"tool '{item.name}' is already registered")
+        self._tools[item.name] = item
+        return item
+
+    def register_all(self, items: Iterable[BaseTool | Callable[..., Any]], *, replace: bool = False) -> None:
+        for item in items:
+            self.register(item, replace=replace)
+
+    def unregister(self, name: str) -> None:
+        self._tools.pop(name, None)
+
+    # ───────────────────────── lookup ─────────────────────────
+    def get(self, name: str) -> BaseTool | None:
+        return self._tools.get(name)
+
+    def names(self) -> list[str]:
+        return sorted(self._tools)
+
+    def all(self) -> list[BaseTool]:
+        return [self._tools[name] for name in sorted(self._tools)]
+
+    def authorized(self, principal: Principal | None, item: BaseTool) -> bool:
+        return all(has_permission(principal, perm) for perm in item.permissions())
+
+    def visible(self, principal: Principal | None = None, names: Iterable[str] | None = None) -> list[BaseTool]:
+        """Tools the caller may use, optionally restricted to ``names``."""
+        wanted = set(names) if names is not None else set(self._tools)
+        items = [self._tools[n] for n in sorted(wanted) if n in self._tools]
+        if self.hide_unauthorized:
+            items = [item for item in items if self.authorized(principal, item)]
+        return items
+
+    def to_openai(self, principal: Principal | None = None, names: Iterable[str] | None = None) -> list[dict[str, Any]]:
+        return [item.to_openai() for item in self.visible(principal, names)]
+
+    def requires_approval(self, item: BaseTool) -> bool:
+        level = item.risk_level.value
+        if level == "dangerous":
+            return self.approval_policy in ("dangerous", "write_and_dangerous")
+        return level == "write" and self.approval_policy == "write_and_dangerous"
+
+    def describe(self, principal: Principal | None = None) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": item.name,
+                "description": item.description,
+                "parameters": item.parameters,
+                "risk_level": item.risk_level.value,
+                "permissions": list(item.permissions()),
+                "category": item.category,
+                "source": item.source,
+                "timeout_s": item.timeout_s,
+                "annotations": item.annotations.model_dump(exclude_none=True) if item.annotations else None,
+                "requires_approval": self.requires_approval(item),
+                "authorized": self.authorized(principal, item),
+            }
+            for item in self.all()
+        ]
+
+    # ───────────────────────── execution ─────────────────────────
+    async def invoke(
+        self,
+        call: ToolCall | str,
+        arguments: dict[str, Any] | str | None = None,
+        ctx: ToolContext | None = None,
+        *,
+        strict: bool = False,
+    ) -> ToolResult:
+        """Execute one tool call.
+
+        In model mode (``strict=False``) every failure — unknown tool, bad
+        arguments, permission, timeout, exception — comes back as a failed
+        :class:`ToolResult` so the agent can correct itself. With
+        ``strict=True`` (manual invocations from the API) the same failures raise.
+        """
+        ctx = ctx or ToolContext()
+        if isinstance(call, str):
+            call = ToolCall(name=call, arguments=parse_tool_arguments(arguments) or {})
+        record: dict[str, Any] = {
+            "tool": call.name,
+            "arguments": redact_mapping(call.arguments),
+            "tool_call_id": call.id,
+            "run_id": ctx.run_id,
+            "session_id": ctx.session_id,
+            "subject": ctx.subject,
+            "agent": ctx.agent,
+        }
+        started = time.perf_counter()
+        status = "ok"
+        try:
+            item = self._tools.get(call.name)
+            if item is None:
+                raise LookupError(f"unknown tool '{call.name}'. Available tools: {', '.join(self.names()) or 'none'}")
+            missing = [perm for perm in item.permissions() if not has_permission(ctx.principal, perm)]
+            if missing:
+                raise ToolPermissionDeniedError(
+                    f"tool '{item.name}' requires permission '{missing[0]}'",
+                    details={"missing": missing, "subject": ctx.subject},
+                )
+            # strict=True means a human is calling directly via the API — that call
+            # *is* the approval; the gate exists for model-initiated calls.
+            if strict:
+                ctx.approved.add(call.id)
+            elif self.requires_approval(item) and call.id not in ctx.approved:
+                # Control-flow signal for the agent loop: persist state, ask a human, resume later.
+                raise ApprovalRequired(call, reason=f"'{item.name}' is a {item.risk_level.value} operation")
+            args = call.arguments
+            if call.raw_arguments is not None:
+                args = parse_tool_arguments(call.raw_arguments)
+            if args is None:
+                raise ValueError("tool arguments are not a valid JSON object")
+            # A cancelled to_thread() worker cannot be stopped outright; tools
+            # that spawn processes/queries clean up on CancelledError themselves.
+            async with asyncio.timeout(item.timeout_s):
+                result = await item.run(args, ctx)  # tool exceptions arrive as failed results
+        except ApprovalRequired:
+            raise
+        except (LookupError, ToolPermissionDeniedError, TimeoutError) as exc:
+            status, message = self._classify(exc, item.timeout_s if item is not None else None)
+            record["error"] = message[:500]
+            if strict:
+                self._finish(record, started, status)
+                raise self._strict_error(status, message) from exc
+            result = ToolResult.failed(message)
+        if not result.success and status == "ok":
+            status, record["error"] = "error", (result.error or result.output)[:500]
+        record["status"] = status
+        record["output"] = truncate_text(result.output, 2000)
+        self._finish(record, started, status)
+        return result
+
+    @staticmethod
+    def _classify(exc: Exception, timeout_s: float | None) -> tuple[str, str]:
+        if isinstance(exc, ToolPermissionDeniedError):
+            return "denied", f"permission denied: {exc.message}"
+        if isinstance(exc, LookupError):
+            return "unknown_tool", str(exc)
+        if isinstance(exc, TimeoutError):
+            return "timeout", f"tool call timed out after {timeout_s if timeout_s is not None else '?'}s"
+        return "error", f"{exc.__class__.__name__}: {exc}"
+
+    @staticmethod
+    def _strict_error(status: str, message: str) -> Exception:
+        error_cls = _STRICT_ERRORS.get(status)
+        return error_cls(message) if error_cls else ToolError(message)
+
+    def _finish(self, record: dict[str, Any], started: float, status: str) -> None:
+        if self.metrics is not None:
+            labels = {"tool": record["tool"], "status": status}
+            self.metrics.incr("tool_calls_total", labels)
+            self.metrics.observe("tool_latency_seconds", {"tool": record["tool"]}, time.perf_counter() - started)
+        if self.listener is not None:
+            with contextlib.suppress(Exception):
+                # listeners must never break tool execution
+                self.listener({**record, "status": status, "latency_ms": (time.perf_counter() - started) * 1000})
+
+
+__all__ = [
+    "Artifact",
+    "BaseTool",
+    "FunctionTool",
+    "RiskLevel",
+    "ToolAnnotations",
+    "ToolCallListener",
+    "ToolContext",
+    "ToolRegistry",
+    "ToolResult",
+    "coerce_result",
+    "tool",
+]

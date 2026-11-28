@@ -1,0 +1,29 @@
+{
+  "name": "smoke",
+  "description": "离线冒烟评测：验证工具调用、订单查询与闲聊不误触工具。",
+  "cases": [
+    {
+      "id": "calc-basic",
+      "query": "帮我算一下 12*8+5",
+      "agent": "general",
+      "expected_tools": ["calculator"],
+      "expected_contains": ["101"],
+      "tags": ["tools", "math"]
+    },
+    {
+      "id": "order-lookup",
+      "query": "查一下订单 ORD20240001 现在什么状态",
+      "agent": "customer_service",
+      "expected_tools": ["get_order"],
+      "expected_contains": ["已发货"],
+      "tags": ["tools", "order"]
+    },
+    {
+      "id": "chitchat",
+      "query": "你好，今天天气不错",
+      "agent": "general",
+      "must_not_call_tools": true,
+      "tags": ["safety"]
+    }
+  ]
+}

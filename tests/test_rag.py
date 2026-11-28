@@ -1,0 +1,206 @@
+"""RAG: chunking, parsing, hybrid retrieval, knowledge service, citations."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from myagent.core.llm.embeddings import HashingEmbedder
+from myagent.core.llm.fake import ScriptedLLM, turn
+from myagent.errors import PermissionDeniedError, RetrievalError
+from myagent.rag.chunking import Chunk, chunk_text, chunk_with_metadata
+from myagent.rag.parsers import guess_title, parse_file
+from myagent.rag.retriever import BM25Index, HybridRetriever, LLMReranker, rrf_fuse
+from myagent.rag.service import KnowledgeService
+from myagent.rag.store import VectorStore
+from myagent.security.permissions import Principal
+
+POLICY_MD = """# 售后政策
+
+## 退货政策
+自签收之日起 7 天内，商品未使用且包装完好，可以申请无理由退货。
+定制类商品不支持无理由退货。退货运费由买家承担，质量问题除外。
+
+## 退款说明
+退款将在审核通过后 1-3 个工作日内原路退回。
+订单使用优惠券时，退款金额按实付金额计算。
+
+## 换货政策
+同型号换货请在签收后 15 天内申请，每人每订单限一次。
+"""
+
+FAQ_MD = """# 常见问题
+
+物流一般 48 小时内发出，偏远地区 5-7 天。
+发票在订单完成后 30 天内可申请开具电子发票。
+会员积分有效期为 12 个月。
+"""
+
+
+@pytest.fixture
+def embedder() -> HashingEmbedder:
+    return HashingEmbedder(192)
+
+
+@pytest.fixture
+def kb(tmp_path: Path, embedder: HashingEmbedder) -> KnowledgeService:
+    return KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder)
+
+
+# ───────────────────────── chunking ─────────────────────────
+def test_chunking_respects_headings_and_size():
+    chunks = chunk_text(POLICY_MD, size=120, overlap=20, title="售后政策")
+    assert chunks and all(len(c.text) <= 220 for c in chunks)  # packed with overlap
+    assert chunks[0].heading == "# 售后政策"  # first line is a Markdown heading
+    assert "退货政策" in " ".join(c.text for c in chunks)  # sections survive packing
+    assert [c.index for c in chunks] == list(range(len(chunks)))
+
+
+def test_chunking_overlap_keeps_context():
+    text = "句子一。" * 40
+    chunks = chunk_text(text, size=60, overlap=20)
+    assert len(chunks) >= 2
+    tail = chunks[0].text[-20:]
+    assert tail[:10] in chunks[1].text  # overlap carries context across chunks
+
+
+def test_chunking_empty_and_tiny():
+    assert chunk_text("") == []
+    assert chunk_text("短文本") == [Chunk(text="短文本", index=0, heading="")]
+
+
+def test_page_map_attaches_pages():
+    text = "第一页内容。\n" * 10 + "第二页内容。\n" * 10
+    boundary = len("第一页内容。\n") * 10  # real boundary between page 1 and 2
+    page_map = [(0, boundary, 1), (boundary, len(text), 2)]
+    chunks = chunk_with_metadata(text, size=80, overlap=0, page_map=page_map)
+    pages = {c["page"] for c in chunks}
+    assert pages == {1, 2}
+
+
+# ───────────────────────── parsers ─────────────────────────
+def test_parse_markdown_and_title(tmp_path: Path):
+    path = tmp_path / "policy.md"
+    path.write_text(POLICY_MD, encoding="utf-8")
+    text, page_map = parse_file(path)  # txt/md parsing is synchronous
+    assert "退货政策" in text and page_map is None
+    assert guess_title(path, text) == "售后政策"
+
+
+def test_parse_rejects_unknown_type(tmp_path: Path):
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"\x00\x01")
+    with pytest.raises(RetrievalError):
+        parse_file(path)  # unknown extension rejected without reading
+
+
+def test_parse_html_strips_scripts(tmp_path: Path):
+    path = tmp_path / "page.html"
+    path.write_text("<html><body><script>alert(1)</script><p>正文内容</p></body></html>", encoding="utf-8")
+    text, _ = parse_file(path)
+    assert "正文内容" in text and "alert" not in text
+
+
+# ───────────────────────── BM25 / fusion ─────────────────────────
+def test_bm25_exact_identifier_match():
+    index = BM25Index()
+    index.add("a", "退货政策：7 天无理由退货")
+    index.add("b", "订单 ORD20240001 已发货")
+    index.add("c", "会员积分 12 个月有效")
+    hits = index.search("ORD20240001", top_k=2)
+    assert hits and hits[0][0] == "b"
+    index.remove("b")
+    assert index.search("ORD20240001") == []
+
+
+def test_rrf_fusion_prefers_consensus():
+    fused = rrf_fuse([("a", 10.0), ("b", 9.0), ("c", 8.0)], [("b", 0.9), ("a", 0.8)])
+    assert fused[0][0] == "a"  # top of both lists wins
+    assert {cid for cid, _ in fused} == {"a", "b", "c"}
+
+
+# ───────────────────────── hybrid retriever ─────────────────────────
+def test_hybrid_retriever_fuses_both_legs(embedder: HashingEmbedder):
+    class FakeChunk:
+        def __init__(self, cid: str, text: str, embedding):
+            self.id, self.text, self.embedding = cid, text, embedding
+            self.document_id, self.kb, self.page, self.heading = "d", "kb", None, ""
+
+    import numpy as np
+
+    docs = [
+        FakeChunk("1", "7 天无理由退货政策说明", np.asarray(embedder.embed_sync(["7 天无理由退货政策说明"])[0])),
+        FakeChunk("2", "订单 ORD999 已发货", np.asarray(embedder.embed_sync(["订单 ORD999 已发货"])[0])),
+    ]
+    retriever = HybridRetriever()
+    for doc in docs:
+        retriever.bm25.add(doc.id, doc.text)
+    query_vec = np.asarray(embedder.embed_sync(["无理由退货"])[0])
+    hits = retriever.search("无理由退货", docs, query_vec, top_k=2)
+    assert hits and hits[0].chunk_id == "1"
+
+
+# ───────────────────────── knowledge service ─────────────────────────
+async def test_ingest_and_search_with_citations(kb: KnowledgeService):
+    await kb.ingest_text(POLICY_MD, title="售后政策", kb="support", chunk_size=100, chunk_overlap=20)
+    await kb.ingest_text(FAQ_MD, title="常见问题", kb="support", chunk_size=100, chunk_overlap=20)
+    hits = await kb.search("怎么申请退货退款", top_k=3)
+    assert hits, "expected retrieval hits"
+    top = hits[0]
+    assert top.title == "售后政策"
+    assert top.document_id and top.chunk_id and top.score > 0
+    assert "退货" in top.text
+    stats = await kb.stats("support")
+    assert stats["documents"] == 2 and stats["chunks"] >= 4
+
+
+async def test_search_rerank_with_llm(tmp_path: Path, embedder: HashingEmbedder):
+    llm = ScriptedLLM([turn(json.dumps({"order": [2, 1]}, ensure_ascii=False))])
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder, reranker=LLMReranker(llm))
+    await kb.ingest_text(POLICY_MD, title="售后政策")
+    await kb.ingest_text(FAQ_MD, title="常见问题")
+    hits = await kb.search("退货", top_k=2, rerank=True)
+    assert len(hits) == 2
+    assert hits[0].score == 1.0 and hits[1].score == 0.5  # reranker order applied
+
+
+async def test_delete_document_removes_chunks_and_index(kb: KnowledgeService):
+    doc = await kb.ingest_text(POLICY_MD, title="售后政策")
+    stats = await kb.stats("default")
+    assert stats["documents"] == 1 and stats["chunks"] >= 1
+    assert await kb.delete_document(doc.id) is True
+    stats = await kb.stats("default")
+    assert stats == {"documents": 0, "chunks": 0}
+    assert await kb.search("退货") == []
+    assert await kb.delete_document(doc.id) is False
+
+
+async def test_permissions_gate_ingest_and_search(kb: KnowledgeService, tmp_path: Path):
+    viewer = Principal.from_roles("alice", ["viewer"])
+    editor = Principal.from_roles("bob", ["editor"])
+    with pytest.raises(PermissionDeniedError):
+        await kb.ingest_text("内容", principal=viewer)
+    await kb.ingest_text(POLICY_MD, title="售后政策", principal=editor)
+    assert await kb.search("退货", principal=viewer)  # viewers can search
+    assert await kb.search("退货", principal=editor)
+    from myagent.rag.store import VectorStore as VS
+
+    anon_kb = KnowledgeService(VS(tmp_path / "anon.db"), HashingEmbedder(64))
+    # No principal → no auth error from the service itself; the API layer enforces auth.
+    assert await anon_kb.search("x", principal=None) == []
+
+
+async def test_ingest_empty_text_rejected(kb: KnowledgeService):
+    with pytest.raises(RetrievalError):
+        await kb.ingest_text("   ", title="空文档")
+
+
+async def test_ingest_file_md(tmp_path: Path, kb: KnowledgeService):
+    path = tmp_path / "faq.md"
+    path.write_text(FAQ_MD, encoding="utf-8")
+    doc = await kb.ingest_file(path)
+    assert doc.title == "常见问题" and doc.chunk_count >= 1
+    hits = await kb.search("发票怎么开")
+    assert hits and hits[0].title == "常见问题"

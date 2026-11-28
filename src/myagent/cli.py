@@ -1,0 +1,276 @@
+"""Command-line interface: chat, serve, ingest, eval, mcp, demo.
+
+``myagent serve`` runs the API + web console; ``myagent chat`` is a zero-setup
+REPL against the same kernel (offline demo model without any API key).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+from .config import Settings
+from .logging import setup_logging
+
+ASCII_BANNER = r"""
+   __  __    _    __  _____       _          _
+  |  \/  |  / \  |  \/  \ \   / /_ _  __ _| |
+  | |\/| | / _ \ | |\/| |\ \ / / _` |/ _` | |
+  | |  | |/ ___ \| |  | | \ V / (_| | (_| | |
+  |_|  |_/_/   \_\_|  |_|  \_/ \__,_|\__,_|_|
+  LLM Agent platform — myagent CLI
+"""
+
+
+def _build_state(settings: Settings):
+    from .server.state import build_state
+
+    return build_state(settings, with_db=False)
+
+
+async def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
+    """Interactive REPL streaming from the kernel directly (no HTTP hop)."""
+    from .core.runtime.runner import RunStatus
+    from .security.permissions import Principal
+
+    state = _build_state(settings)
+    runner = state.runner
+    subject = args.subject or "cli-user"
+    session = await runner.create_session(subject, args.agent, title=args.title or "CLI 会话")
+    principal = Principal.from_roles(subject, ["editor"])
+    print(ASCII_BANNER)
+    print(f"agent: {session.agent} | 模型: {'离线演示模型' if settings.offline else settings.llm.model} | 会话: {session.id}")
+    print("输入内容后回车发送；/new 新会话  /agent <名字> 切换  /tools 工具列表  /quit 退出\n")
+    while True:
+        try:
+            content = input("你> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not content:
+            continue
+        if content == "/quit":
+            break
+        if content == "/new":
+            session = await runner.create_session(subject, session.agent, title="CLI 会话")
+            print(f"→ 新会话 {session.id}")
+            continue
+        if content.startswith("/agent "):
+            session = await runner.create_session(subject, content.split(None, 1)[1])
+            print(f"→ 切换到 {session.agent}，新会话 {session.id}")
+            continue
+        if content == "/tools":
+            for name in runner.services.registry.names():
+                print(f"  - {name}")
+            continue
+        run = await runner.start_run(session.id, content, principal=principal, agent=session.agent)
+        while run.status is RunStatus.RUNNING or run.status is RunStatus.WAITING_APPROVAL:
+            if run.pending_call is not None:
+                answer = input(f"\n[审批] 允许执行 {run.pending_call.name} {run.pending_call.arguments}? (y/N) ").strip().lower()
+                decision = "approve" if answer in ("y", "yes") else "deny"
+                await runner.decide_approval(run.id, decision)
+            run = await runner.get_run(run.id) or run
+            await asyncio.sleep(0.1)
+        print()
+        if run.status is RunStatus.FAILED:
+            print(f"[运行失败] {run.error}")
+        elif run.output:
+            print(run.output)
+        if run.citations:
+            print("[引用]")
+            for citation in run.citations:
+                print(f"  [{citation['index']}] {citation['title']} ({citation.get('source', '')})")
+        usage = run.usage or {}
+        print(
+            f"[steps={usage.get('steps', 0)} tools={usage.get('tool_calls', 0)} "
+            f"tokens={usage.get('input_tokens', 0)}→{usage.get('output_tokens', 0)} cost=${usage.get('cost', 0):.4f}]\n"
+        )
+    await state.services.aclose()
+    return 0
+
+
+async def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
+    import uvicorn
+
+    from .server.app import create_app
+
+    app = create_app(settings)
+    config = uvicorn.Config(
+        app, host=args.host or settings.host, port=args.port or settings.port, log_level=settings.log_level.lower()
+    )
+    server = uvicorn.Server(config)
+    await server.serve()
+    return 0
+
+
+async def cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
+    from .security.permissions import Principal
+
+    state = _build_state(settings)
+    principal = Principal.from_roles("cli", ["editor"])
+    knowledge = state.services.knowledge
+    targets = [Path(p) for p in args.paths]
+    total = 0
+    for target in targets:
+        if target.is_dir():
+            files = [p for p in target.rglob("*") if p.suffix.lower() in (".md", ".txt", ".pdf", ".docx", ".html")]
+        else:
+            files = [target]
+        for path in files:
+            document = await knowledge.ingest_file(path, kb=args.kb, principal=principal)
+            print(f"✓ {path.name}: {document.chunk_count} chunks → kb={args.kb}")
+            total += 1
+    stats = await knowledge.stats(args.kb)
+    print(f"知识库 {args.kb}: {stats['documents']} 篇文档 / {stats['chunks']} 个块")
+    await state.services.aclose()
+    return 0
+
+
+async def cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
+    from .evals.dataset import EvalDataset
+    from .evals.metrics import LLMJudge
+    from .evals.runner import EvalRunner
+    from .security.permissions import Principal
+
+    state = _build_state(settings)
+    dataset = EvalDataset.load(Path(args.dataset))
+    judge = LLMJudge(state.services.router.llm()) if args.judge and not settings.offline else None
+    evaluator = EvalRunner(state.runner, judge=judge, principal=Principal.from_roles("cli", ["editor"]))
+    report = await evaluator.run(dataset, agent=args.agent, tags=args.tags, use_judge=bool(judge))
+    print(
+        f"\n评测 {report['dataset']}（agent={report['agent']}）: "
+        f"{report['passed']}/{report['cases']} 通过 ({report['pass_rate']:.0%})"
+    )
+    print(f"平均延迟 {report['avg_latency_ms']}ms | 总成本 ${report['total_cost_usd']:.4f}")
+    for result in report["results"]:
+        mark = "✓" if result["passed"] else "✗"
+        failed = [k for k, v in result["scores"].items() if not v.get("pass")]
+        print(f"  {mark} {result['case_id']}" + (f"  失败项: {', '.join(failed)}" if failed else ""))
+    if args.output:
+        Path(args.output).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"报告已写入 {args.output}")
+    await state.services.aclose()
+    return 0
+
+
+async def cmd_mcp(args: argparse.Namespace, settings: Settings) -> int:
+    if args.mcp_command == "serve":
+        from .core.tools.mcp_server import serve_stdio
+        from .server.state import build_tool_registry
+
+        registry = build_tool_registry(settings)
+        await serve_stdio(registry, name="myagent")
+        return 0
+    # probe: connect to a configured server and list its tools
+    from .config import MCPServerConfig
+    from .core.tools.mcp_client import MCPServerConnection
+
+    state = _build_state(settings)
+    connection = state.services.mcp.connections.get(args.name) if state.services.mcp else None
+    if connection is None and args.command_url:
+        connection = MCPServerConnection(MCPServerConfig(name="adhoc", transport="http", url=args.command_url))
+    if connection is None:
+        print(f"未找到 MCP 服务器 '{args.name}'；请在 MYAGENT_MCP_SERVERS 中配置或用 --url 直连")
+        return 1
+    try:
+        tools = await connection.connect()
+        print(f"✓ {connection.name} ({connection.config.transport}) — {len(tools)} 个工具:")
+        for tool_obj in tools:
+            print(f"  - {tool_obj.name} [{tool_obj.risk_level.value}] {tool_obj.description[:70]}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"✗ 连接失败: {exc}")
+        return 1
+    finally:
+        await connection.disconnect()
+    await state.services.aclose()
+    return 0
+
+
+async def cmd_demo(args: argparse.Namespace, settings: Settings) -> int:
+    """One-shot offline demos over the SSE protocol — useful for screenshots."""
+    from .core.runtime.runner import RunStatus
+    from .security.permissions import Principal
+
+    state = _build_state(settings)
+    principal = Principal.from_roles("demo", ["editor"])
+    demos = [
+        ("customer_service", "查一下订单 ORD20240001 的物流"),
+        ("customer_service", "退货政策是什么？多久能退？"),
+        ("general", "帮我算一下 (1200*0.85+35)/4"),
+        ("customer_service", "耳机用了三天有质量问题，帮我申请退款，订单 ORD20240001，1299 元"),
+    ]
+    for agent, question in demos:
+        session = await state.runner.create_session("demo-user", agent)
+        print(f"\n{'=' * 60}\n[{agent}] {question}")
+        run = await state.runner.start_run(session.id, question, principal=principal, agent=agent)
+        while run.status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL):
+            if run.pending_call is not None:
+                print(f"  [需要审批] {run.pending_call.name} {run.pending_call.arguments} → 自动批准（演示）")
+                await state.runner.decide_approval(run.id, "approve")
+            run = await state.runner.get_run(run.id) or run
+            await asyncio.sleep(0.05)
+        print(f"[回答] {run.output or run.error}")
+    await state.services.aclose()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="myagent", description="LLM Agent platform CLI")
+    parser.add_argument("--env", default=None, help="path to .env (default: search .env)")
+    sub = parser.add_subparsers(dest="command")
+
+    chat = sub.add_parser("chat", help="交互式对话（REPL）")
+    chat.add_argument("--agent", default="general")
+    chat.add_argument("--subject", default=None, help="memory subject (defaults to cli-user)")
+    chat.add_argument("--title", default="")
+    chat.set_defaults(func=cmd_chat)
+
+    serve = sub.add_parser("serve", help="启动 HTTP API + Web 控制台")
+    serve.add_argument("--host", default=None)
+    serve.add_argument("--port", type=int, default=None)
+    serve.set_defaults(func=cmd_serve)
+
+    ingest = sub.add_parser("ingest", help="导入文档到知识库")
+    ingest.add_argument("paths", nargs="+")
+    ingest.add_argument("--kb", default="default")
+    ingest.set_defaults(func=cmd_ingest)
+
+    eval_cmd = sub.add_parser("eval", help="运行评测集")
+    eval_cmd.add_argument("dataset", help="dataset JSON path")
+    eval_cmd.add_argument("--agent", default=None)
+    eval_cmd.add_argument("--tags", nargs="*", default=None)
+    eval_cmd.add_argument("--judge", action="store_true", help="启用 LLM 评审（需要真实模型）")
+    eval_cmd.add_argument("--output", default=None, help="report JSON output path")
+    eval_cmd.set_defaults(func=cmd_eval)
+
+    mcp = sub.add_parser("mcp", help="MCP 集成")
+    mcp_sub = mcp.add_subparsers(dest="mcp_command", required=True)
+    mcp_serve = mcp_sub.add_parser("serve", help="把本平台工具暴露为 MCP server (stdio)")
+    mcp_serve.set_defaults(mcp_command="serve")
+    mcp_probe = mcp_sub.add_parser("probe", help="连接并枚举 MCP 服务器的工具")
+    mcp_probe.add_argument("name", nargs="?", default=None)
+    mcp_probe.add_argument("--url", dest="command_url", default=None, help="直接连接一个 Streamable HTTP URL")
+    mcp_probe.set_defaults(mcp_command="probe")
+
+    demo = sub.add_parser("demo", help="运行离线演示场景（不需要 API key）")
+    demo.set_defaults(func=cmd_demo)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        parser.print_help()
+        return 0
+    settings = Settings(_env_file=args.env)
+    setup_logging(settings.log_level, "text")
+    func = args.func
+    return asyncio.run(func(args, settings))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

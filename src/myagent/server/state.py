@@ -1,0 +1,218 @@
+"""Server assembly: AppServices wiring and the FastAPI application state."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from ..config import Settings
+from ..core.agents.spec import build_registry
+from ..core.cache import SemanticCache
+from ..core.guardrails import Guardrail
+from ..core.llm.embeddings import build_embedder
+from ..core.llm.router import ModelRouter
+from ..core.runtime.runner import AgentRunner
+from ..core.tools.base import ToolRegistry
+from ..db import DatabaseStore, init_db, make_engine, make_session_factory
+from ..observability.metrics import Metrics
+from ..observability.tracing import OTelBridge
+from ..rag.service import build_knowledge
+from ..runtime.services import AppServices, build_memory
+from ..security.auth import Authenticator
+from ..tools import builtin, sandbox, sql
+
+
+def build_tool_registry(settings: Settings) -> ToolRegistry:
+    """All built-in tools + optional integrations configured by settings."""
+    registry = ToolRegistry(approval_policy=settings.agent.approval_policy, metrics=None)
+    web_search = builtin.web_search_tool(_search_backend(settings))
+    tools: list[Any] = [
+        builtin.calculator,
+        builtin.current_time,
+        builtin.http_request,
+        web_search,
+        builtin.read_file,
+        builtin.write_file,
+        builtin.list_dir,
+        sandbox.python_execute,
+        sql.sql_query,
+        builtin.knowledge_search,
+        builtin.memory_recall,
+        builtin.memory_save,
+    ]
+    from myagent.tools.business import business_tools
+
+    tools.extend(business_tools())
+    registry.register_all(tools)
+    return registry
+
+
+def _search_backend(settings: Settings):
+    if settings.tools.search_backend == "tavily" and settings.tools.tavily_api_key:
+        return builtin.TavilySearchBackend(settings.tools.tavily_api_key, timeout=settings.tools.http_timeout)
+    if settings.tools.search_backend == "static" or (
+        settings.tools.search_backend == "auto"
+        and settings.tools.static_search_file
+        and settings.tools.static_search_file.exists()
+    ):
+        return builtin.StaticSearchBackend(path=settings.tools.static_search_file)
+    return None
+
+
+@dataclass
+class AppState:
+    settings: Settings
+    services: AppServices
+    store: DatabaseStore | None
+    runner: AgentRunner
+    engine: Any | None = None
+
+    @property
+    def auth(self) -> Authenticator:
+        return self.services.authenticator
+
+
+def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
+    """Compose every service once (the composition root)."""
+    settings.ensure_dirs()
+    metrics = Metrics() if settings.observability.metrics_enabled else None
+
+    embedder = build_embedder(settings, metrics)
+    router = ModelRouter(
+        settings.resolve_model_specs(),
+        settings.routing,
+        metrics=metrics,
+    )
+    if settings.offline:
+        _install_demo_models(router)
+
+    knowledge = build_knowledge(settings, embedder, llm=router.llm() if not settings.offline else _demo_llm(router))
+    memory_llm = router.llm() if not settings.offline else _demo_llm(router)
+    memory = build_memory(settings, embedder, memory_llm, extract_llm=_small_llm(router)) if settings.memory.enabled else None
+    registry = build_tool_registry(settings)
+    cache = None
+    if settings.cache.enabled:
+        cache = SemanticCache(
+            embedder,
+            ttl_seconds=settings.cache.ttl_seconds,
+            max_entries=settings.cache.max_entries,
+            semantic_enabled=settings.cache.semantic_enabled,
+            semantic_threshold=settings.cache.semantic_threshold,
+            metrics=metrics,
+        )
+    guardrail = Guardrail() if settings.agent.output_guardrails else None
+
+    services = AppServices(
+        settings=settings,
+        router=router,
+        registry=registry,
+        agents=build_registry(),
+        authenticator=Authenticator(settings.auth),
+        embedder=embedder,
+        memory=memory,
+        knowledge=knowledge,
+        cache=cache,
+        guardrail=guardrail,
+        metrics=metrics,
+        tracer=None,
+        mcp=None,
+    )
+    # Tools discover knowledge/memory services through the container.
+    container_extra = {"knowledge": knowledge, "memory": memory, "embedder": embedder}
+    for key, value in container_extra.items():
+        setattr(services, key, value)
+    services.extra["otel"] = (
+        OTelBridge(settings.observability.otlp_endpoint, settings.observability.service_name)
+        if settings.observability.otlp_endpoint
+        else None
+    )
+
+    # LoopServices: the kernel-facing view over the container.
+    from ..core.agents.loops import LoopServices
+    from ..core.context_engineering import ContextBuilder, LLMSummarizer
+
+    summarizer = LLMSummarizer(router.llm()) if settings.memory.summarize and not settings.offline else None
+    builder = ContextBuilder(
+        max_input_tokens=settings.context.max_input_tokens,
+        keep_last=settings.context.keep_last,
+        tool_result_max_tokens=settings.context.tool_result_max_tokens,
+        summary_trigger_ratio=settings.context.summary_trigger_ratio,
+        summarizer=summarizer,
+    )
+    loop_services = LoopServices(
+        router=router,
+        registry=registry,
+        context_builder=builder,
+        memory=memory,
+        knowledge=knowledge,
+        settings=settings,
+        container=services,
+        metrics=metrics,
+        guardrail=guardrail,
+    )
+    runner = AgentRunner(
+        loop_services,
+        services.agents,
+        approval_policy=settings.agent.approval_policy,
+        max_seconds_per_run=settings.agent.max_seconds_per_run,
+    )
+    runner.memory = memory
+
+    store: DatabaseStore | None = None
+    engine = None
+    if with_db:
+        engine = make_engine(settings.database_url)
+        store = DatabaseStore(make_session_factory(engine), audit_enabled=settings.audit.enabled)
+        runner.store = store
+
+    return AppState(settings=settings, services=services, store=store, runner=runner, engine=engine)
+
+
+async def startup(state: AppState) -> None:
+    """Initialize DB schema, connect MCP servers, load demo search corpus."""
+    if state.services.metrics is not None:
+        state.services.metrics.incr("app_started_total", {"app": state.settings.app_name})
+    if state.store is not None and state.engine is not None:
+        await init_db(state.engine)
+    from ..core.tools.mcp_client import MCPManager
+
+    manager = MCPManager(state.services.registry)
+    manager.configure(state.settings.mcp_servers)
+    state.services.mcp = manager
+    if manager.connections:
+        registered = await manager.connect_all()
+        if state.services.metrics is not None:
+            for name, count in registered.items():
+                state.services.metrics.incr("mcp_tools_registered", {"server": name}, count)
+
+
+async def shutdown(state: AppState) -> None:
+    await state.runner.aclose()
+    closer = getattr(state.services, "aclose", None)
+    if callable(closer):
+        await closer()
+
+
+def _install_demo_models(router: ModelRouter) -> None:
+    """Offline mode: back every spec with the rule-based demo model."""
+    from ..core.llm.fake import DemoLLM
+
+    for name, spec in router.specs.items():
+        router._llms[name] = DemoLLM(model=spec.model, pricing=spec.pricing)  # noqa: SLF001
+    router._factory = lambda spec, fallbacks, **kwargs: DemoLLM(model=spec.model, pricing=spec.pricing)  # noqa: SLF001
+
+
+def _demo_llm(router: ModelRouter):
+    from ..core.llm.fake import DemoLLM
+
+    spec = next(iter(router.specs.values()))
+    return router._llms.get("demo") or router._llms.setdefault("demo", DemoLLM(model=spec.model))  # noqa: SLF001
+
+
+def _small_llm(router: ModelRouter):
+    """The router's small-tier model for cheap tasks (extraction, judging)."""
+    decision = router.select(tier="small")
+    return decision.llm
+
+
+__all__ = ["AppState", "build_state", "build_tool_registry", "startup", "shutdown"]

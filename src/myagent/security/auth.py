@@ -1,0 +1,100 @@
+"""Authentication: static API keys (``X-API-Key``) and optional HS/RS JWTs."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import time
+from typing import Any
+
+import jwt
+
+from ..config import AuthSettings
+from ..errors import AuthenticationError
+from .permissions import ROLE_PERMISSIONS, Principal
+
+
+class Authenticator:
+    def __init__(self, settings: AuthSettings) -> None:
+        self.settings = settings
+
+    @property
+    def enabled(self) -> bool:
+        return self.settings.enabled
+
+    def _by_key(self, token: str) -> Principal | None:
+        # Compare digests so timing does not leak the matching prefix, and so the
+        # configured secrets never sit in a comparison loop in plain form.
+        token_digest = hashlib.sha256(token.encode()).digest()
+        for name, spec in self.settings.api_keys.items():
+            if hmac.compare_digest(token_digest, hashlib.sha256(spec.key.encode()).digest()):
+                return Principal(
+                    subject=spec.subject,
+                    roles=frozenset(spec.roles),
+                    permissions=frozenset(spec.permissions),
+                    key_name=name,
+                    auth_method="api_key",
+                )
+        return None
+
+    def _by_jwt(self, token: str) -> Principal | None:
+        if not self.settings.jwt_secret:
+            return None
+        try:
+            claims: dict[str, Any] = jwt.decode(
+                token,
+                self.settings.jwt_secret,
+                algorithms=[self.settings.jwt_algorithm],
+                options={"require": ["exp", "sub"]},
+            )
+        except jwt.PyJWTError as exc:
+            raise AuthenticationError(f"invalid bearer token: {exc.__class__.__name__}") from exc
+        roles = claims.get("roles") or []
+        perms = claims.get("permissions") or []
+        known_roles = [role for role in roles if role in ROLE_PERMISSIONS]
+        return Principal(
+            subject=str(claims["sub"]),
+            roles=frozenset(known_roles),
+            permissions=frozenset(perms),
+            auth_method="jwt",
+            expires_at=claims.get("exp"),
+        )
+
+    def authenticate(self, headers: Any) -> Principal:
+        """Resolve the caller from request headers (a case-insensitive mapping)."""
+
+        def header(name: str) -> str:
+            try:
+                return str(headers.get(name) or "").strip()
+            except AttributeError:  # pragma: no cover - callers always pass Starlette headers
+                return ""
+
+        if not self.settings.enabled:
+            # Auth disabled (local development): act as a privileged editor, not admin.
+            return Principal(subject="anonymous", roles=frozenset({"editor"}), auth_method="none")
+        api_key = header("x-api-key")
+        if api_key:
+            principal = self._by_key(api_key)
+            if principal is None:
+                raise AuthenticationError("unknown API key")
+            return principal
+        bearer = header("authorization")
+        if bearer.lower().startswith("bearer "):
+            principal = self._by_jwt(bearer[7:].strip())
+            if principal is None:
+                raise AuthenticationError("bearer tokens are not accepted (JWT auth is not configured)")
+            return principal
+        raise AuthenticationError("missing credentials: send 'X-API-Key' or 'Authorization: Bearer <jwt>'")
+
+    def issue_jwt(self, subject: str, roles: list[str] | None = None, *, ttl: int | None = None, **claims: Any) -> str:
+        if not self.settings.jwt_secret:
+            raise AuthenticationError("set MYAGENT_AUTH__JWT_SECRET to issue JWTs")
+        now = int(time.time())
+        payload = {
+            "sub": subject,
+            "roles": roles or ["viewer"],
+            "iat": now,
+            "exp": now + (ttl or self.settings.jwt_ttl_seconds),
+            **claims,
+        }
+        return jwt.encode(payload, self.settings.jwt_secret, algorithm=self.settings.jwt_algorithm)

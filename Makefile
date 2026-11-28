@@ -1,0 +1,40 @@
+.PHONY: install dev test lint format run demo eval clean
+
+PYTHON ?= .venv/bin/python
+
+install: ## 创建 venv 并安装依赖
+	python3 -m venv .venv && .venv/bin/pip install -U pip -i https://pypi.tuna.tsinghua.edu.cn/simple
+	.venv/bin/pip install -e ".[dev,rag,data]" -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+dev: ## 安装（含全部可选依赖）
+	.venv/bin/pip install -e ".[dev,rag,data,postgres,otel]" -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+test: ## 全量测试（离线）
+	$(PYTHON) -m pytest tests/ -q
+
+lint: ## 代码检查
+	$(PYTHON) -m ruff check src tests
+
+format: ## 自动修复
+	$(PYTHON) -m ruff check --fix src tests
+
+run: ## 启动 API + 控制台 (127.0.0.1:8000)
+	$(PYTHON) -m myagent.cli serve --host 0.0.0.0 --port 8000
+
+web-dev: ## 控制台前端开发模式 (5173, 代理到 8000)
+	cd web && npm run dev
+
+web-build: ## 构建控制台静态资源
+	cd web && npm run build
+
+demo: ## 离线一键演示
+	$(PYTHON) -m myagent.cli demo
+
+chat: ## 终端对话（默认 general）
+	$(PYTHON) -m myagent.cli chat --agent general
+
+eval: ## 运行离线冒烟评测
+	$(PYTHON) -m myagent.cli eval datasets/smoke.json --output eval_report.json
+
+clean: ## 清理缓存
+	rm -rf .pytest_cache .ruff_cache **/__pycache__ htmlcov .coverage

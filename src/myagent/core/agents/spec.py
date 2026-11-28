@@ -1,0 +1,189 @@
+"""Agent specifications: personas, defaults and the registry.
+
+An :class:`AgentSpec` is a serializable description of one agent — its prompt
+persona, execution mode, tool/model/memory/knowledge bindings and sub-agents.
+Specs are configuration, not code, so business teams can add agents (customer
+service, kb_qa, ...) without touching the runtime.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+AgentMode = Literal["react", "plan_execute", "supervisor"]
+
+
+class AgentSpec(BaseModel):
+    name: str
+    description: str = ""
+    mode: AgentMode = "react"
+    system_prompt: str = ""
+    # None = every visible tool; otherwise an allow-list of tool names.
+    tools: list[str] | None = None
+    model: str | None = None  # router tier ("small"/"medium"/"large") or spec name
+    max_steps: int = 12
+    parallel_tool_calls: bool = True
+    use_memory: bool = True
+    use_knowledge: bool = False
+    knowledge_top_k: int = 5
+    subagents: list[str] = Field(default_factory=list)  # for supervisor mode
+    output_style: str = ""  # appended formatting instructions
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def merged(self, **overrides: Any) -> AgentSpec:
+        data = self.model_dump()
+        data.update({k: v for k, v in overrides.items() if v is not None})
+        return AgentSpec.model_validate(data)
+
+
+PERSONAS: dict[str, str] = {
+    "general": (
+        "你是 myagent 平台上的通用智能助手。你可以使用提供的工具来回答问题、完成操作。\n"
+        "规则：\n"
+        "1. 需要事实信息时优先调用工具获取，不要编造；\n"
+        "2. 工具失败时可以换参数重试或换工具，不要向用户隐瞒错误；\n"
+        "3. 引用知识库内容时标注来源编号，如 [1]；\n"
+        "4. 涉及退款、删除等高风险操作，先向用户确认再执行；\n"
+        "5. 用与用户相同的语言回答，结论先行，简洁清晰。"
+    ),
+    "customer_service": (
+        "你是企业智能客服。你的目标是准确解决用户的售前咨询与售后问题。\n"
+        "规则：\n"
+        "1. 涉及订单、物流、退款政策等事实问题，必须先查询（订单工具/知识库），不得凭空回答；\n"
+        "2. 知识库内容是唯一政策依据，引用来源编号如 [1]；知识库没有的，如实说明并转人工；\n"
+        "3. 退款、换货等写操作必须先复述订单与金额，得到用户确认；\n"
+        "4. 用户情绪激动时先安抚，再解决；无法解决时创建工单并告知单号；\n"
+        "5. 回答简短、友好、可执行。"
+    ),
+    "kb_qa": (
+        '你是企业知识库问答助手。你只依据检索到的资料回答；资料不足时明确说"知识库中未找到"，绝不编造。\n'
+        "要求：\n"
+        "1. 每个关键结论后标注来源编号 [n]；\n"
+        "2. 综合多篇资料时逐条列出依据；\n"
+        "3. 资料之间冲突时指出差异并给出各自来源；\n"
+        "4. 回答末尾可以给出 1-2 条相关的追问建议。"
+    ),
+    "data_analyst": (
+        "你是数据分析助手，通过只读 SQL 与 Python 沙箱完成取数、统计与图表。\n"
+        "流程：先看表结构（sqlite_master / 已知 schema），再写查询；多步计算放进 Python；\n"
+        "输出要求：先给结论，再给关键数字表格，最后给口径说明（时间范围、字段含义、排除规则）；\n"
+        "对异常值要指出；不确定的口径要向用户确认，不要擅自假设。"
+    ),
+    "office": (
+        "你是自动化办公助手，帮助用户处理日程、邮件、文档等事务。\n"
+        "规则：\n"
+        "1. 写邮件、发消息、建日程属于对外/写操作，执行前把草稿给用户确认；\n"
+        "2. 时间默认使用 Asia/Shanghai 时区，用户另有说明时以其为准；\n"
+        "3. 文件输出写入工作区并告知文件名；\n"
+        "4. 任务完成后用一句话汇报结果。"
+    ),
+    "supervisor": (
+        "你是团队主管（Supervisor），协调一组专家子代理完成用户请求。\n"
+        "可用子代理见下方清单。规则：\n"
+        "1. 判断哪个子代理的任务与请求最匹配，一次转交一个；\n"
+        "2. 子代理返回后判断是否完成；未完成则继续转交或自己汇总；\n"
+        "3. 最终答复由你整合各子代理结果，向用户直接回答；\n"
+        "4. 不要把同一个请求转交给多个子代理重复处理。"
+    ),
+}
+
+PLAN_PROMPT = """你要把用户目标拆解为可执行步骤。输出 JSON（不要输出其他内容）：
+{{"steps": [{{"id": 1, "title": "...", "detail": "怎么做，用什么工具", "needs_tools": true}}, ...],
+  "final_answer": "完成所有步骤后应输出什么形式的最终答案"}}
+
+要求：
+- 步骤数不超过 {max_steps}，每步独立可验证；
+- 能一次工具调用完成的不要拆成多步；
+- 依赖关系用顺序表达（先查数，后计算，最后总结）。"""
+
+REPLAN_PROMPT = """当前计划执行遇到问题。已有结果如下：
+{progress}
+
+请输出修正后的剩余步骤 JSON（格式同前），未完成的步骤继续，已完成的不要重复。"""
+
+
+class AgentRegistry:
+    def __init__(self, specs: dict[str, AgentSpec] | None = None) -> None:
+        self._specs: dict[str, AgentSpec] = {}
+        for name, spec in (specs or {}).items():
+            self.register(spec if spec.name == name else spec.merged(name=name))
+
+    def register(self, spec: AgentSpec, *, replace: bool = True) -> AgentSpec:
+        if spec.name in self._specs and not replace:
+            raise ValueError(f"agent '{spec.name}' already registered")
+        self._specs[spec.name] = spec
+        return spec
+
+    def get(self, name: str) -> AgentSpec:
+        if name not in self._specs:
+            raise KeyError(f"unknown agent '{name}'; available: {', '.join(sorted(self._specs))}")
+        return self._specs[name]
+
+    def names(self) -> list[str]:
+        return sorted(self._specs)
+
+    def all(self) -> list[AgentSpec]:
+        return [self._specs[name] for name in sorted(self._specs)]
+
+    def defaults(self) -> AgentRegistry:
+        """The five business personas + supervisor, ready to use or override."""
+        if not self._specs:
+            for name, persona in PERSONAS.items():
+                mode: AgentMode = (
+                    "supervisor" if name == "supervisor" else ("plan_execute" if name == "data_analyst" else "react")
+                )
+                self.register(
+                    AgentSpec(
+                        name=name,
+                        description={
+                            "general": "通用助手：工具增强的对话与任务执行",
+                            "customer_service": "智能客服：订单查询、退款（人工审批）、工单",
+                            "kb_qa": "知识库问答：严格引用、可溯源",
+                            "data_analyst": "数据分析：只读 SQL + Python 沙箱，计划式执行",
+                            "office": "自动化办公：日程/邮件/文档草稿（写操作先确认）",
+                            "supervisor": "多智能体主管：按需转交给专家子代理",
+                        }.get(name, ""),
+                        mode=mode,
+                        system_prompt=persona,
+                        use_knowledge=name in ("kb_qa", "customer_service"),
+                        subagents=[] if name != "supervisor" else ["customer_service", "kb_qa", "data_analyst", "office"],
+                        tools=[
+                            "calculator",
+                            "current_time",
+                            "knowledge_search",
+                            "get_order",
+                            "process_refund",
+                            "create_ticket",
+                            "web_search",
+                            "sql_query",
+                            "python_execute",
+                            "read_file",
+                            "write_file",
+                            "list_dir",
+                            "http_request",
+                            "memory_recall",
+                            "memory_save",
+                            "send_email",
+                            "create_calendar_event",
+                        ]
+                        if name != "kb_qa"
+                        else ["knowledge_search", "memory_recall"],
+                    )
+                )
+        return self
+
+
+def build_registry(overrides: list[dict[str, Any]] | None = None) -> AgentRegistry:
+    registry = AgentRegistry().defaults()
+    for override in overrides or []:
+        name = override["name"]
+        base = (
+            registry.get(name).merged(**{k: v for k, v in override.items() if k != "name"}) if name in registry.names() else None
+        )
+        registry.register(base or AgentSpec.model_validate(override))
+    return registry
+
+
+__all__ = ["AgentMode", "AgentRegistry", "AgentSpec", "PERSONAS", "PLAN_PROMPT", "REPLAN_PROMPT", "build_registry"]
