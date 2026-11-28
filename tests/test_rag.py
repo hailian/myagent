@@ -96,6 +96,40 @@ def test_parse_rejects_unknown_type(tmp_path: Path):
         parse_file(path)  # unknown extension rejected without reading
 
 
+def _make_pdf(tmp_path: Path, pages: list[str]) -> Path:
+    """matplotlib PdfPages (data extra) 生成真实的多页含文本 PDF。"""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    path = tmp_path / "manual.pdf"
+    with PdfPages(path) as pdf:
+        for page_text in pages:
+            fig = plt.figure(figsize=(8.27, 11.69))
+            fig.text(0.1, 0.9, page_text, fontsize=12, va="top")
+            pdf.savefig(fig)
+            plt.close(fig)
+    return path
+
+
+def test_parse_pdf_extracts_text_and_page_map(tmp_path: Path):
+    path = _make_pdf(tmp_path, ["First page content about setup.", "Second page about warranty."])
+    text, page_map = parse_file(path)
+    assert "First page content" in text and "Second page about warranty" in text
+    assert page_map and len(page_map) == 2
+    assert {number for _s, _e, number in page_map} == {1, 2}
+
+
+async def test_ingest_pdf_file(kb: KnowledgeService, tmp_path: Path):
+    path = _make_pdf(tmp_path, ["Gateway manual: press reset for 8 seconds to factory reset.", "Warranty 24 months."])
+    doc = await kb.ingest_file(path, title="网关手册", chunk_size=100)
+    assert doc.chunk_count >= 1
+    hits = await kb.search("factory reset")
+    assert hits and "reset" in hits[0].text
+
+
 def test_parse_html_strips_scripts(tmp_path: Path):
     path = tmp_path / "page.html"
     path.write_text("<html><body><script>alert(1)</script><p>正文内容</p></body></html>", encoding="utf-8")

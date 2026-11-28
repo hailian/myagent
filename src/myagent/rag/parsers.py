@@ -11,7 +11,6 @@ import re
 from pathlib import Path
 
 from ..errors import RetrievalError
-from ..utils import run_sync
 
 MAX_DOCUMENT_CHARS = 2_000_000  # ~500K tokens; bigger files should be split upstream
 
@@ -26,9 +25,9 @@ def parse_file(path: Path | str) -> tuple[str, list[tuple[int, int, int]] | None
         text = path.read_text(encoding="utf-8", errors="replace")
         return _clean(text), None
     if suffix == ".pdf":
-        return run_sync(_parse_pdf, path)
+        return _parse_pdf(path)
     if suffix in (".docx",):
-        return run_sync(_parse_docx, path)
+        return _parse_docx(path)
     if suffix in (".html", ".htm"):
         return _clean(_parse_html(path.read_text(encoding="utf-8", errors="replace"))), None
     if suffix in (".json", ".yaml", ".yml", ".csv", ".py", ".jsonl", ".sql"):
@@ -42,9 +41,9 @@ def parse_bytes(data: bytes, filename: str) -> tuple[str, list[tuple[int, int, i
 
     suffix = Path(filename).suffix.lower()
     if suffix == ".pdf":
-        return run_sync(_parse_pdf_bytes, data)
+        return _parse_pdf_bytes(data)
     if suffix == ".docx":
-        return run_sync(_parse_docx_bytes, data)
+        return _parse_docx_bytes(data)
     with tempfile.NamedTemporaryFile(suffix=suffix or ".txt", delete=False) as handle:
         handle.write(data)
         temp_path = Path(handle.name)
