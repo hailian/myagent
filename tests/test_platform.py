@@ -16,7 +16,6 @@ from myagent.db import AuditRow, DatabaseStore, init_db, make_engine, make_sessi
 from myagent.observability.metrics import Metrics, NullMetrics
 from myagent.observability.tracing import TraceRecorder
 from tests.fake_embedder import FakeEmbedder
-from tests.test_api import make_settings
 
 
 # ───────────────────────── metrics ─────────────────────────
@@ -194,10 +193,8 @@ async def test_runner_exports_otel_spans_on_terminal_state(tmp_path: Path):
     """run 到终态时事件流导出为 OTel spans（内存 exporter 端到端验证）。"""
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-    from myagent.observability.tracing import OTelBridge
-
-
     from myagent.config import Settings
+    from myagent.observability.tracing import OTelBridge
     from myagent.server.state import build_state
 
     cfg = Settings(
@@ -222,7 +219,6 @@ async def test_runner_exports_otel_spans_on_terminal_state(tmp_path: Path):
     assert any(n.startswith("agent.run.customer_service") for n in names), names
     tool_spans = [n for n in names if n.startswith("tool.")]
     assert tool_spans, f"应有工具 span；事件: {[(e.type, e.data.get('tool')) for e in run.events]}"
-    names
 
 
 async def test_cache_invalidate_by_agent():

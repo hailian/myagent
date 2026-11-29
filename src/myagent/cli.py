@@ -240,11 +240,11 @@ async def cmd_eval_compare(args: argparse.Namespace, settings: Settings) -> int:
     comparison = compare_reports(fake_agg(current_results, args.current), fake_agg(baseline_results, args.baseline))
     verdict = {"improved": "↑ 改善", "regressed": "↓ 退化", "unchanged": "→ 持平"}[comparison["verdict"]]
     print(f"\n对比 {comparison['baseline_eval_id']} → {comparison['current_eval_id']} [{verdict}]")
+    rate = comparison["pass_rate"]
+    print(f"通过率: {rate['baseline']:.0%} → {rate['current']:.0%} (Δ{rate['delta']:+.1%})")
+    latency = comparison["avg_latency_ms"]
     print(
-        f"通过率: {comparison['pass_rate']['baseline']:.0%} → {comparison['pass_rate']['current']:.0%} (Δ{comparison['pass_rate']['delta']:+.1%})"
-    )
-    print(
-        f"平均延迟: {comparison['avg_latency_ms']['baseline']:.0f}ms → {comparison['avg_latency_ms']['current']:.0f}ms (Δ{comparison['avg_latency_ms']['delta']:+.0f}ms)"
+        f"平均延迟: {latency['baseline']:.0f}ms → {latency['current']:.0f}ms (Δ{latency['delta']:+.0f}ms)"
     )
     print(f"成本: ${comparison['total_cost_usd']['baseline']:.4f} → ${comparison['total_cost_usd']['current']:.4f}")
     for key, label in (("fixed", "修复"), ("regressed", "退化"), ("still_failing", "仍失败")):

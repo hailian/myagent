@@ -121,11 +121,6 @@ class QdrantVectorStore:
         document = self.get_document(document_id)
         if document is None:
             return False
-        points = self._client.scroll(
-            _COLLECTION_DOCS,
-            scroll_filter=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=document_id))]),
-            limit=1,
-        )[0]
         self._client.set_payload(
             _COLLECTION_DOCS,
             payload={"title": title},

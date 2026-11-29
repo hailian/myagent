@@ -38,7 +38,6 @@ from ..agents.loops import (
     build_loop,
 )
 from ..agents.spec import AgentRegistry, AgentSpec
-
 from ..events import AgentEvent, EventEmitter, EventType
 from ..types import Message, Role, ToolCall, tool_message, user_message
 

@@ -22,8 +22,6 @@ from myagent.evals.metrics import CaseResult, LLMJudge, aggregate, compare_repor
 from myagent.evals.runner import EvalRunner
 from myagent.integrations.langgraph_adapter import LangGraphReActAgent
 from myagent.security.permissions import Principal
-from tests.fake_embedder import FakeEmbedder
-from tests.test_api import make_settings
 from myagent.server.state import build_state
 
 
