@@ -178,13 +178,15 @@ async def cmd_audit_purge(args: argparse.Namespace, settings: Settings) -> int:
     engine = make_engine(settings.database_url)
     await init_db(engine)
     store = DatabaseStore(make_session_factory(engine), audit_enabled=settings.audit.enabled)
+    # 未显式传参时回落到配置值（审计 P2：原实现直接插值 None，打印 ">None 天"）
     retention_days = args.days if args.days is not None else settings.audit.retention_days
+    event_days = args.event_days if args.event_days is not None else settings.audit.event_retention_days
     report = await store.purge_expired(
         retention_days=retention_days,
         purge_events=not args.keep_events,
-        event_retention_days=args.event_days,
+        event_retention_days=event_days,
     )
-    print(f"已清理：审计 {report['audit']} 条（>{args.days} 天）、运行事件 {report['run_events']} 条（>{args.event_days} 天）")
+    print(f"已清理：审计 {report['audit']} 条（>{retention_days} 天）、运行事件 {report['run_events']} 条（>{event_days} 天）")
     await engine.dispose()
     return 0
 
@@ -271,10 +273,14 @@ async def cmd_mcp(args: argparse.Namespace, settings: Settings) -> int:
         return 0
     # probe: connect to a configured server and list its tools
     from .config import MCPServerConfig
-    from .core.tools.mcp_client import MCPServerConnection
+    from .core.tools.base import ToolRegistry
+    from .core.tools.mcp_client import MCPManager, MCPServerConnection
 
-    state = _build_state(settings)
-    connection = state.services.mcp.connections.get(args.name) if state.services.mcp else None
+    # _build_state 不执行 server startup，services.mcp 恒为 None——原实现
+    # 因此永远"找不到服务器"（审计 P2）。这里直接按配置装配连接。
+    manager = MCPManager(ToolRegistry(approval_policy="never"))
+    manager.configure(settings.mcp_servers)
+    connection = manager.connections.get(args.name)
     if connection is None and args.command_url:
         connection = MCPServerConnection(MCPServerConfig(name="adhoc", transport="http", url=args.command_url))
     if connection is None:
@@ -290,7 +296,6 @@ async def cmd_mcp(args: argparse.Namespace, settings: Settings) -> int:
         return 1
     finally:
         await connection.disconnect()
-    await state.services.aclose()
     return 0
 
 
@@ -358,7 +363,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     purge = sub.add_parser("audit-purge", help="清理超过保留期的审计与运行事件记录")
     purge.add_argument("--days", type=int, default=None, help="审计保留天数（默认取配置 audit.retention_days）")
-    purge.add_argument("--event-days", type=int, default=14, help="运行事件保留天数")
+    purge.add_argument("--event-days", type=int, default=None, help="运行事件保留天数（默认取配置 audit.event_retention_days）")
     purge.add_argument("--keep-events", action="store_true", help="不清理运行事件")
     purge.set_defaults(func=cmd_audit_purge)
 
@@ -367,6 +372,9 @@ def build_parser() -> argparse.ArgumentParser:
     reembed.set_defaults(func=cmd_reembed)
 
     mcp = sub.add_parser("mcp", help="MCP 集成")
+    # 子命令组统一绑入口（cmd_mcp 按 mcp_command 分发）——原实现漏绑，
+    # args.func 不存在，`mcp probe/serve` 一执行就 AttributeError（审计 P2）
+    mcp.set_defaults(func=cmd_mcp)
     mcp_sub = mcp.add_subparsers(dest="mcp_command", required=True)
     mcp_serve = mcp_sub.add_parser("serve", help="把本平台工具暴露为 MCP server (stdio)")
     mcp_serve.set_defaults(mcp_command="serve")
@@ -389,9 +397,6 @@ def main(argv: list[str] | None = None) -> int:
     # args.env=None must not disable the default ".env" lookup (pydantic-settings
     # treats an explicit None as "no file"), so only override when the user asked.
     settings = Settings(_env_file=args.env) if args.env else Settings()
-    if getattr(args, "command", None) == "serve" and settings.audit.purge_on_startup:
-        # serve 命令下启动即清理一次（生产建议再配 cron/系统定时任务）
-        pass  # 实际清理在 cmd_serve 的 lifespan 前执行（见 cmd_serve）
     setup_logging(settings.log_level, "text")
     func = args.func
     return asyncio.run(func(args, settings))
