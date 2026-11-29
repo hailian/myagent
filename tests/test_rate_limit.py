@@ -125,6 +125,29 @@ async def test_api_returns_429_when_rate_exhausted(tmp_path: Path):
         assert 429 in codes
 
 
+async def test_unauthenticated_requests_share_an_ip_bucket(tmp_path: Path):
+    """匿名流量也被限流：401 之前先消耗按来源 IP 的匿名桶（审计 P2，修复前全放行）。"""
+    settings = make_settings(tmp_path)
+    settings.rate_limit.enabled = True
+    settings.rate_limit.requests_per_minute = 2
+    async with _live_server(settings) as (http, _state):
+        codes = [(await http.get("/api/v1/sessions")).status_code for _ in range(4)]
+        assert codes[:2] == [401, 401]
+        assert 429 in codes, f"匿名请求应触发限流: {codes}"
+
+
+async def test_429_includes_retry_after_header(tmp_path: Path):
+    """429 带 Retry-After（令牌桶按缺口秒数 / Redis 窗口按剩余秒数）（审计 P2）。"""
+    settings = make_settings(tmp_path)
+    settings.rate_limit.enabled = True
+    settings.rate_limit.requests_per_minute = 1
+    async with _live_server(settings) as (http, _state):
+        assert (await http.get("/api/v1/sessions", headers={"X-API-Key": "test-admin-key"})).status_code == 200
+        response = await http.get("/api/v1/sessions", headers={"X-API-Key": "test-admin-key"})
+        assert response.status_code == 429
+        assert int(response.headers.get("retry-after", "0")) >= 1
+
+
 async def test_chat_concurrent_run_cap_per_session(tmp_path: Path):
     """同一会话第二个并发 run 触发 429（用 waiting_approval 的 run 占住 slot）。"""
     settings = make_settings(tmp_path)

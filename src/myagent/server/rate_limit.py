@@ -32,14 +32,17 @@ class _Bucket:
     tokens: float
     last: float = field(default_factory=time.monotonic)
 
-    def allow(self, cost: float = 1.0) -> bool:
+    def allow(self, cost: float = 1.0) -> float:
+        """Consume ``cost`` tokens; return 0.0 on success, else the seconds to
+        wait before a token is available（供 429 的 Retry-After 使用）。"""
         now = time.monotonic()
         self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.refill_per_second)
         self.last = now
         if self.tokens >= cost:
             self.tokens -= cost
-            return True
-        return False
+            return 0.0
+        deficit = cost - self.tokens
+        return deficit / self.refill_per_second if self.refill_per_second > 0 else 60.0
 
 
 class RedisWindowStore:
@@ -77,6 +80,10 @@ class RedisWindowStore:
             self._retry_at = time.monotonic() + self.backoff_seconds
             return None
 
+    def seconds_until_window_rolls(self) -> int:
+        """当前自然分钟窗口还剩多少秒（供 429 的 Retry-After）。"""
+        return max(1, self.window - (int(time.time()) % self.window))
+
 
 class RateLimiter:
     def __init__(self, settings: RateLimitSettings) -> None:
@@ -110,11 +117,12 @@ class RateLimiter:
     def _allow(self, klass: str, subject: str, limit: int, buckets: dict[str, _Bucket], message: str) -> None:
         if not self.settings.enabled:
             return
+        retry_after: float | None = None
         if self._redis is not None:
             verdict = self._redis.hit(klass, subject, limit)
             if verdict is not None:
                 if not verdict:
-                    raise RateLimitedError(message)
+                    raise RateLimitedError(message, details={"retry_after_seconds": self._redis.seconds_until_window_rolls()})
                 return
             # verdict is None：Redis 退避期 → 落到进程内令牌桶兜底
         with self._lock:
@@ -122,8 +130,11 @@ class RateLimiter:
                 subject,
                 _Bucket(capacity=float(limit), refill_per_second=limit / 60.0, tokens=float(limit)),
             )
-            if not bucket.allow():
-                raise RateLimitedError(message)
+            wait = bucket.allow()
+            if wait > 0:
+                retry_after = wait
+        if retry_after is not None:
+            raise RateLimitedError(message, details={"retry_after_seconds": round(retry_after, 1)})
 
     def snapshot(self) -> dict[str, int]:
         """运维观测用：各类桶的 subject 数（会话并发上限已由 chat 路由按非终态 run 统计，不在此处）。"""
@@ -153,10 +164,31 @@ class RateLimitASGIMiddleware:
             await self.app(scope, receive, send)
             return
         headers = {name.decode("latin-1").lower(): value.decode("latin-1") for name, value in scope.get("headers", [])}
+
+        async def reject(exc: RateLimitedError) -> None:
+            body = json.dumps({"error": exc.to_dict()}, ensure_ascii=False).encode("utf-8")
+            retry_after = exc.details.get("retry_after_seconds") if isinstance(exc.details, dict) else None
+            headers_out = [
+                (b"content-type", b"application/json; charset=utf-8"),
+                (b"content-length", str(len(body)).encode()),
+            ]
+            if retry_after is not None:
+                headers_out.append((b"retry-after", str(max(1, int(float(retry_after) + 0.5))).encode()))
+            await send({"type": "http.response.start", "status": 429, "headers": headers_out})
+            await send({"type": "http.response.body", "body": body})
+
         try:
             principal = self.auth.authenticate(headers)
         except Exception:
-            # 未认证请求交给认证依赖统一回 401，不消耗预算
+            # 未认证请求交给认证依赖统一回 401，但也要消耗一个按来源 IP 的
+            # 匿名桶——否则限流对匿名流量完全不生效（审计 P2）。
+            client = scope.get("client")
+            subject = f"ip:{client[0]}" if client else "ip:unknown"
+            try:
+                self.limiter.check_general(subject)
+            except RateLimitedError as exc:
+                await reject(exc)
+                return
             await self.app(scope, receive, send)
             return
         try:
@@ -164,17 +196,6 @@ class RateLimitASGIMiddleware:
             if scope["path"].endswith("/chat"):
                 self.limiter.check_chat(principal.subject)
         except RateLimitedError as exc:
-            body = json.dumps({"error": exc.to_dict()}, ensure_ascii=False).encode("utf-8")
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 429,
-                    "headers": [
-                        (b"content-type", b"application/json; charset=utf-8"),
-                        (b"content-length", str(len(body)).encode()),
-                    ],
-                }
-            )
-            await send({"type": "http.response.body", "body": body})
+            await reject(exc)
             return
         await self.app(scope, receive, send)
