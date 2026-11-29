@@ -17,6 +17,7 @@ dependency-free (no shapely/clipper).
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -50,16 +51,31 @@ _DESKEW_MIN_ANGLE = 0.3  # 小于此角度不旋转（双三次插值引入的�
 _DESKEW_MAX_ANGLE = 15.0  # 大于此视为非扫描件（照片/海报），不做激进校正
 
 
+def _sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _download(url: str, target: Path) -> None:
     import httpx2  # HTTP 栈与 openai/mcp SDK 同款（httpx 不再是一等依赖）
 
     logger.info("downloading %s -> %s", url, target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with httpx2.Client(timeout=300, follow_redirects=True) as client, client.stream("GET", url) as response:
-        response.raise_for_status()
-        with target.open("wb") as handle:
-            for chunk in response.iter_bytes(1024 * 256):
-                handle.write(chunk)
+    # 原子落盘（list.md 中-17）：先写 .part 再 rename——断连留下的半截文件
+    # 不会再因"存在且非空"被永久当作有效模型
+    partial = target.with_suffix(target.suffix + ".part")
+    try:
+        with httpx2.Client(timeout=300, follow_redirects=True) as client, client.stream("GET", url) as response:
+            response.raise_for_status()
+            with partial.open("wb") as handle:
+                for chunk in response.iter_bytes(1024 * 256):
+                    handle.write(chunk)
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 class PPocrv6OCR:
@@ -87,9 +103,24 @@ class PPocrv6OCR:
     # ───────────────────────── model loading ─────────────────────────
     def _ensure_file(self, name: str, url: str | None = None) -> Path:
         path = self.model_dir / name
+        sidecar = self.model_dir / (name + ".sha256")
         if not path.exists() or path.stat().st_size == 0:
             source = url or (_HF_BASE.format(kind="det" if "det" in name else "rec"))
             _download(source, path)
+            # TOFU 固定指纹（list.md 中-17）：首次成功下载即记录哈希，后续加载校验
+            try:
+                sidecar.write_text(_sha256_of(path), encoding="utf-8")
+            except OSError:
+                logger.warning("无法写入模型哈希旁车文件 %s（完整性校验将跳过）", sidecar)
+        if sidecar.exists():
+            expected = sidecar.read_text(encoding="utf-8").strip()
+            actual = _sha256_of(path)
+            if actual != expected:
+                raise RuntimeError(
+                    f"模型文件 {path.name} 的 sha256 与首次下载记录不一致"
+                    f"（expected {expected[:12]}…, actual {actual[:12]}…）——文件可能损坏或被替换；"
+                    f"请删除 {path} 与 {sidecar.name} 后重试"
+                )
         return path
 
     def _load_table(self) -> list[str]:

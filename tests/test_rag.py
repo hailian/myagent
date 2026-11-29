@@ -608,3 +608,34 @@ async def test_ingest_text_threads_page_map(kb: KnowledgeService):
     assert chunks, "应产生多个分块"
     pages = {c.page for c in chunks}
     assert 1 in pages and 2 in pages, f"两页都应被映射（修复前恒 None）：{pages}"
+
+
+def test_ocr_download_atomic_and_hash_pinned(tmp_path, monkeypatch):
+    """OCR 权重下载原子落盘 + TOFU 哈希固定（list.md 中-17）。
+
+    原实现直接写最终路径——断连留下的半截文件"存在且非空"即被永久当作有效
+    模型；下载无任何完整性校验。
+    """
+    from myagent.rag import ocr_ppocrv6 as ocr
+
+    calls: list[str] = []
+
+    def fake_download(url: str, target) -> None:  # noqa: ANN001
+        calls.append(url)
+        target.parent.mkdir(parents=True, exist_ok=True)  # 与真实 _download 一致
+        target.write_bytes(b"model-bytes-stable-content")
+
+    monkeypatch.setattr(ocr, "_download", fake_download)
+    instance = ocr.PPocrv6OCR(tmp_path / "models")
+    path = instance._ensure_file("det_inference.onnx")  # noqa: SLF001
+    assert path.exists() and path.read_bytes().startswith(b"model-bytes")
+    assert not list(tmp_path.rglob("*.part")), ".part 临时文件应被原子替换清空"
+    sidecar = tmp_path / "models" / "det_inference.onnx.sha256"
+    assert sidecar.exists() and len(sidecar.read_text(encoding="utf-8").strip()) == 64
+    # 同一文件再次加载：哈希一致 → 不重复下载
+    instance._ensure_file("det_inference.onnx")
+    assert len(calls) == 1
+    # 文件被篡改/损坏 → 可操作报错
+    path.write_bytes(b"tampered")
+    with pytest.raises(RuntimeError, match="sha256"):
+        instance._ensure_file("det_inference.onnx")
