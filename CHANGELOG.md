@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- 审批恢复续算预算并保留原发起者权限（list.md 中-22）：恢复时新建 LoopBudget 全归零——多次审批的 run 实际预算 N 倍、`run.usage` 低报；恢复分支硬编码 editor——任何角色发起的 run 被批准后都以 editor 权限继续。现在停车时把已消耗步数/成本随 `run.usage` 持久化，恢复时接回继续累计；发起者 principal 经进程内登记表保留（重启回退 session 属主 editor 并告警），非停车终态显式回收。回归测试：max_steps=1 的 run 停车后恢复按预算失败（续算生效）、admin 发起的 run 恢复后登记表仍为 admin。
 - 文件上传的页码引用透传（list.md 中-20）：`ingest_bytes` 取到了解析器的页码映射却无法传给 `ingest_text`（后者硬编码 `page_map=None`）——API 上传 PDF 的引用全部丢页码。`ingest_text` 新增 `page_map` 参数并透传。回归测试：两页文本分块后页码覆盖 1、2 两页（修复前恒 None）。
 - 办公写工具纳入人工审批（list.md 中-15）：README 声称办公场景"写操作先确认"，但默认审批策略只拦 dangerous 级——`send_email`/`create_calendar_event` 是 write 级，实测未确认直接执行、示例脚本的审批分支是死代码。审批注册表新增逐工具覆盖（`BaseTool.approval=True` 优先于全局策略），两个办公工具显式标注需审批（HITL 停车→批准→执行，examples/office.py 的审批循环随之真正生效）。回归测试：未审批调用抛 ApprovalRequired、批准后放行、其他 write 级工具不受影响。
 - Supervisor 转交指令真正送达子代理（list.md 中-11）：`instruction` 原先只进事件与 handoffs 记录——顺序转交与并行 fan-out 的子代理拿到的都是原会话副本、直接回答原始问题，"分类转交专家"名存实亡。现在指令并入子代理消息副本的最后一条用户消息（召回 query、缓存 key、工具决策都能看到；只改副本不污染父会话）。回归测试：顺序与 fan-out 两条路径的子代理输入含指令、父会话历史不含。

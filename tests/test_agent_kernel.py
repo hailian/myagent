@@ -972,3 +972,51 @@ def test_registry_defaults_cover_personas():
         assert name in registry.names()
     assert registry.get("data_analyst").mode == "plan_execute"
     assert "kb_qa" in registry.get("supervisor").subagents
+
+
+async def test_approval_resume_carries_budget(settings):
+    """审批恢复续算预算（list.md 中-22）：停车前消耗的步数恢复后继续累计。
+
+    原实现恢复即新建 LoopBudget 归零——max_steps=1 的 run 停车一次、批准后
+    还能再跑一步（实际消耗 2 步）；恢复续算后应按预算失败。
+    """
+    runner, llm = make_kernel(
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]),
+            turn(content="退款完成。"),
+        ],
+        settings,
+        specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=1)],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款", wait=False)
+    run = await _wait_parked(runner, run.id)
+    # 停车时步数已消耗且随 run.usage 持久化
+    assert (run.usage or {}).get("steps") == 1
+    run = await runner.decide_approval(run.id, "approve")
+    for _ in range(100):
+        run = await runner.get_run(run.id) or run
+        if run.status.value not in ("running", "waiting_approval"):
+            break
+        await asyncio.sleep(0.02)
+    assert run.status.value == "failed"
+    assert "1-step budget" in (run.error or ""), f"恢复应续算步数预算：{run.error}"
+
+
+async def test_approval_resume_keeps_original_principal(settings):
+    """恢复使用原发起者的 principal（list.md 中-22）：原实现硬编码 editor——
+    任何角色发起的 run 被批准后都以 editor 权限继续。用 admin 发起构造可观察差异。"""
+    from myagent.security.permissions import Principal
+
+    runner, llm = make_kernel(
+        [turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]), turn(content="好。")],
+        settings,
+        specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=3)],
+    )
+    boss = Principal.from_roles("boss", ["admin"])
+    session = await runner.create_session("boss", "cs")
+    run = await runner.start_run(session.id, "退款", principal=boss, wait=False)
+    run = await _wait_parked(runner, run.id)
+    assert runner._principals[run.id].roles == frozenset({"admin"})  # noqa: SLF001 - 登记表即被测对象
+    run = await runner.decide_approval(run.id, "approve")
+    assert runner._principals[run.id].roles == frozenset({"admin"})  # noqa: SLF001 - 恢复沿用发起者，而非硬编码 editor

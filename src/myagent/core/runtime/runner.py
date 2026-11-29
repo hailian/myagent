@@ -39,7 +39,7 @@ from ..agents.loops import (
 )
 from ..agents.spec import AgentRegistry, AgentSpec
 from ..events import AgentEvent, EventEmitter, EventType
-from ..types import Message, Role, ToolCall, tool_message, user_message
+from ..types import Message, Role, ToolCall, Usage, tool_message, user_message
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +210,8 @@ class AgentRunner:
         self.max_seconds_per_run = max_seconds_per_run
         self._tasks: dict[str, asyncio.Task] = {}
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
+        # run → 发起者 principal（恢复时取回；终态随 done_callback 清理）
+        self._principals: dict[str, Principal] = {}
         # services.registry carries the approval policy so tool gating matches.
         self.services.registry.approval_policy = approval_policy
 
@@ -351,9 +353,10 @@ class AgentRunner:
             self._execute(run, session, loop, spec, effective, content),
             name=f"run:{run.id}",
         )
+        self._principals[run.id] = effective
         self._tasks[run.id] = task
         # 完成（含异常）即从注册表移除：原实现只有 wait 路径清理，非阻塞
-        # 发起的 run 会永久留在 _tasks（审计 P1-10）
+        # 发起的 run 会永久留在 _tasks（审计 P1-10）；principal 登记同步清理
         task.add_done_callback(lambda _t, run_id=run.id: self._tasks.pop(run_id, None))
         if wait:
             await self._await_task(run.id, task)
@@ -366,6 +369,10 @@ class AgentRunner:
             pass
         finally:
             self._tasks.pop(run_id, None)
+
+    def _drop_principal(self, run_id: str) -> None:
+        """非停车终态时回收 principal 登记（停车 run 的登记要留到审批恢复）。"""
+        self._principals.pop(run_id, None)
 
     async def _persist_session(self, session: SessionRecord, state_messages: list[Any]) -> None:
         """会话持久化（list.md 高-7）：以库内现行为基线按消息 id 合并，本 run 只追加新消息。
@@ -425,6 +432,7 @@ class AgentRunner:
                     run.events = list(loop.events.events)
                     await self.store.update_run(run)
                     await loop.events.flush(staged)
+                    self._drop_principal(run.id)
                     return
             cached = (
                 await self._cache_lookup(cache, spec.name, content, subject=subject) if cache is not None else None
@@ -454,6 +462,7 @@ class AgentRunner:
                 run.events = list(loop.events.events)
                 await self.store.update_run(run)
                 await loop.events.flush(staged)
+                self._drop_principal(run.id)
                 return
             with bind(run_id=run.id, session_id=session.id, user_id=subject, agent=spec.name):
                 # Recall for memory happens inside the loop; extraction after it.
@@ -464,6 +473,14 @@ class AgentRunner:
             # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
             # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
             await self._persist_session(session, state.messages)
+            # 停车也持久化预算快照（list.md 中-22）：恢复时按已消耗步数/成本续算，
+            # 否则恢复即归零、多次审批的 run 实际预算 N 倍、run.usage 低报。
+            run.usage = {
+                **budget.usage.model_dump(),
+                "steps": budget.steps,
+                "tool_calls": budget.tool_calls,
+                "tool_errors": budget.tool_errors,
+            }
             # Persist *before* fanning out: the client may POST its decision the
             # moment the event arrives, and the endpoint must already see the parked status.
             await self.store.update_run(run)
@@ -491,6 +508,7 @@ class AgentRunner:
                 run.events = list(loop.events.events)
                 await self.store.update_run(run)
                 await loop.events.flush(staged)
+                self._drop_principal(run.id)
                 return
             return
         except RunCancelled:
@@ -501,6 +519,7 @@ class AgentRunner:
             run.events = list(loop.events.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            self._drop_principal(run.id)
             return
         except asyncio.CancelledError:
             run.status = RunStatus.CANCELLED
@@ -510,6 +529,7 @@ class AgentRunner:
             run.events = list(loop.events.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            self._drop_principal(run.id)
             return
         except Exception as exc:  # noqa: BLE001 - any loop failure fails the run visibly
             run.status = RunStatus.FAILED
@@ -521,6 +541,7 @@ class AgentRunner:
                 self._export_otel_spans(run, run.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            self._drop_principal(run.id)
             return
         await self._finalize_success(
             run=run,
@@ -605,6 +626,7 @@ class AgentRunner:
             self._export_otel_spans(run, loop.events.events)
         run.events = list(loop.events.events)
         await self.store.update_run(run)
+        self._drop_principal(run.id)
 
     def _export_otel_spans(self, run: RunRecord, events: list[AgentEvent]) -> None:
         """终态时把 run 事件流映射为 OTel spans（run 总 span + 工具/LLM 子 span）。"""
@@ -694,7 +716,25 @@ class AgentRunner:
             max_cost=self.services.settings.agent.max_cost_per_run if self.services.settings else 2.0,
             deadline=time.monotonic() + self.max_seconds_per_run,
         )
-        principal = Principal.from_roles(session.subject, ["editor"])
+        # 恢复续算（list.md 中-22）：停车前已消耗的步数/工具调用/成本从 run.usage
+        # 接回——原实现恢复即归零。
+        prior_usage = run.usage or {}
+        budget.steps = int(prior_usage.get("steps") or 0)
+        budget.tool_calls = int(prior_usage.get("tool_calls") or 0)
+        budget.tool_errors = int(prior_usage.get("tool_errors") or 0)
+        budget.usage = Usage(
+            input_tokens=int(prior_usage.get("input_tokens") or 0),
+            output_tokens=int(prior_usage.get("output_tokens") or 0),
+            reasoning_tokens=int(prior_usage.get("reasoning_tokens") or 0),
+            cached_tokens=int(prior_usage.get("cached_tokens") or 0),
+            cost=float(prior_usage.get("cost") or 0),
+        )
+        # 原发起者的 principal（list.md 中-22：原实现硬编码 editor——viewer 发起的
+        # run 被批准后以 editor 权限继续）。进程内登记，重启后回退 session 属主的
+        # editor 并产生告警日志。
+        principal = self._principals.get(run_id) or Principal.from_roles(session.subject, ["editor"])
+        if run_id not in self._principals:
+            logger.warning("run %s resumed without a recorded principal (server restarted); using editor roles", run_id)
         self._attach_audit(loop.events, run.id, session, principal)
 
         if decision == "approve":
@@ -720,6 +760,7 @@ class AgentRunner:
             self._execute_resumed(run, session, loop, spec, principal, state, budget),
             name=f"run:{run.id}:resume",
         )
+        self._principals[run.id] = principal
         self._tasks[run.id] = task
         task.add_done_callback(lambda _t, run_id=run.id: self._tasks.pop(run_id, None))
         return await self.store.get_run(run.id) or run
@@ -746,6 +787,12 @@ class AgentRunner:
             # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
             # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
             await self._persist_session(session, state.messages)
+            run.usage = {
+                **budget.usage.model_dump(),
+                "steps": budget.steps,
+                "tool_calls": budget.tool_calls,
+                "tool_errors": budget.tool_errors,
+            }
             # Persist *before* fanning out: the client may POST its decision the
             # moment the event arrives, and the endpoint must already see the parked status.
             await self.store.update_run(run)
@@ -768,6 +815,7 @@ class AgentRunner:
             run.events = list(loop.events.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            self._drop_principal(run.id)
             return
         except asyncio.CancelledError:
             run.status = RunStatus.CANCELLED
@@ -776,6 +824,7 @@ class AgentRunner:
             run.events = list(loop.events.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            self._drop_principal(run.id)
             return
         except Exception as exc:  # noqa: BLE001
             run.status = RunStatus.FAILED
@@ -787,6 +836,7 @@ class AgentRunner:
                 self._export_otel_spans(run, run.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            self._drop_principal(run.id)
             return
         await self._finalize_success(
             run=run,
@@ -841,6 +891,7 @@ class AgentRunner:
         staged = emitter.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while waiting for approval"})
         await self.store.update_run(run)
         await emitter.flush(staged)
+        self._drop_principal(run.id)
         return True
 
     async def get_run(self, run_id: str) -> RunRecord | None:
