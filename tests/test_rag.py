@@ -258,6 +258,32 @@ def test_retriever_filters_dimension_mismatch(embedder):
     assert [h.chunk_id for h in hits] == ["new"]  # 维度不匹配的块被跳过
 
 
+async def test_ocr_batch_rec_multiline_order(tmp_path: Path):
+    """批量 rec：多行文本按阅读序输出，pad 不产生幻影文本。"""
+    import cv2
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams["font.family"] = "Noto Serif CJK SC"
+    fig = plt.figure(figsize=(6, 4), dpi=150)
+    fig.text(0.08, 0.85, "第一行保修二十四个月", fontsize=13)
+    fig.text(0.08, 0.65, "第二行长按复位键八秒", fontsize=13)
+    fig.text(0.08, 0.45, "第三行整机功耗一点二瓦", fontsize=13)
+    fig.savefig(tmp_path / "page.png")
+    plt.close(fig)
+    img = cv2.imread(str(tmp_path / "page.png"))
+
+    from myagent.rag.ocr_ppocrv6 import PPocrv6OCR
+
+    ocr = PPocrv6OCR(Path("data") / "models" / "ppocrv6", dpi=150)
+    text = ocr.recognize_image(img)
+    lines = [line for line in text.splitlines() if line.strip()]
+    assert len(lines) == 3, f"应识别出 3 行：{text!r}"
+    assert "二十四" in lines[0] and "第二行" in lines[1] and "第三行" in lines[2]
+
+
 # ───────────────────────── BM25 / fusion ─────────────────────────
 def test_bm25_exact_identifier_match():
     index = BM25Index()
