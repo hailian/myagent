@@ -26,6 +26,7 @@ dependencies = [
     "numpy>=1.24",
     "pyjwt>=2.8",
     "fastembed>=0.9",
+    "tiktoken>=0.7",
 ]
 
 [project.optional-dependencies]

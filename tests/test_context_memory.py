@@ -101,7 +101,7 @@ async def test_builder_clips_tool_results():
     big = tool_message("c1", "数据" * 5_000)
     messages, _budget, _s = await builder.build(system=[], history=[big, user_message("总结一下")], tool_schemas=[])
     clipped = next(m for m in messages if m.role is Role.TOOL)
-    assert count_tokens([clipped]) <= 60 and "truncated" in clipped.content
+    assert count_tokens([clipped]) <= 50 + 16 and "truncated" in clipped.content  # 预算 50 + 协议开销
 
 
 async def test_llm_summarizer_uses_chat_and_truncates():

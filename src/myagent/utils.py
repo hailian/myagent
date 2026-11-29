@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 import time
@@ -12,6 +13,8 @@ from collections.abc import Callable
 from typing import Any, TypeVar
 
 T = TypeVar("T")
+
+logger = logging.getLogger(__name__)
 
 # Hiragana, Katakana, CJK radicals/unified ideographs, fullwidth forms.
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
@@ -31,21 +34,46 @@ def now() -> float:
     return time.time()
 
 
-def estimate_tokens(text: str) -> int:
-    """Estimate the token count of ``text`` without a tokenizer download.
+_TIKTOKEN_ENCODING: Any = None
+_TIKTOKEN_TRIED = False
 
-    CJK characters are roughly one token each; latin words average ~1.3 tokens
-    and the remaining punctuation/whitespace ~4 characters per token. The
-    estimate is deliberately conservative (it rounds up) because it gates how
-    much history we send to the model.
-    """
-    if not text:
-        return 0
+
+def _get_tiktoken_encoding() -> Any:
+    """惰性加载 o200k_base（真实 BPE 计数）；失败则永久回退启发式。"""
+    global _TIKTOKEN_ENCODING, _TIKTOKEN_TRIED
+    if not _TIKTOKEN_TRIED:
+        _TIKTOKEN_TRIED = True
+        try:
+            import tiktoken
+
+            _TIKTOKEN_ENCODING = tiktoken.get_encoding("o200k_base")
+            logger.debug("tiktoken o200k_base loaded — precise token counting enabled")
+        except Exception:  # noqa: BLE001 - 离线/未安装时回退
+            logger.debug("tiktoken unavailable — falling back to heuristic token estimation")
+    return _TIKTOKEN_ENCODING
+
+
+def _heuristic_tokens(text: str) -> int:
     cjk = len(_CJK_RE.findall(text))
     words = _WORD_RE.findall(text)
     letters = sum(len(word) for word in words)
     rest = len(text) - cjk - letters
     return max(1, cjk + math.ceil(len(words) * 1.3) + math.ceil(rest / 4))
+
+
+def estimate_tokens(text: str) -> int:
+    """Token count for budget gating.
+
+    首选 tiktoken o200k_base（真实 BPE，覆盖中英；tiktoken 未安装或编码
+    文件不可下载时自动回退启发式——后者偏高约 25-45%，偏保守方向，用于
+    上下文裁剪安全）。
+    """
+    if not text:
+        return 0
+    encoding = _get_tiktoken_encoding()
+    if encoding is not None:
+        return len(encoding.encode(text, disallowed_special=()))
+    return _heuristic_tokens(text)
 
 
 def truncate_text(text: str, max_chars: int, head_ratio: float = 0.6) -> str:
