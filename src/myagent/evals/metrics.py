@@ -131,7 +131,9 @@ class LLMJudge:
             ),
         ]
         try:
-            response = await self.llm.chat(messages, ChatParams(temperature=0.0, max_tokens=200))
+            # max_tokens 要给足：推理模型的思考 token 也计入预算——200 会被思考
+            # 吃光致 JSON 截断在半截（实测 finish=length，content='{"score": 0.'）
+            response = await self.llm.chat(messages, ChatParams(temperature=0.0, max_tokens=1024))
             data = extract_json(response.content)
             if isinstance(data, dict) and isinstance(data.get("score"), (int, float)):
                 # 评审员是弱模型：分数夹取到 [0,1]，越界值原样进入会污染通过率（审计 P2）
