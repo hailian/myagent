@@ -103,11 +103,31 @@ class DatabaseStore(SessionStore):
                     updated_at=record.updated_at,
                 )
             )
-            # Replace the message tail strategy: simplest correct approach is to
-            # rewrite rows for the session (conversation sizes are bounded).
-            await session.execute(delete(MessageRow).where(MessageRow.session_id == record.id))
-            for index, message in enumerate(record.messages):
-                session.add(_message_to_row(message, record.id, index))
+            # 增量写：长会话每轮 run 只追加尾部新消息，不再整表重写。
+            # 前缀一致性检查兜底裁剪/重排等非追加改动（罕见时回退全量重写）。
+            existing = (
+                await session.execute(
+                    select(MessageRow.id, MessageRow.idx)
+                    .where(MessageRow.session_id == record.id)
+                    .order_by(MessageRow.idx)
+                )
+            ).all()
+            existing_ids = [row.id for row in existing]
+            new_ids = [m.id for m in record.messages]
+            if existing_ids == new_ids[: len(existing_ids)]:
+                overlaps = len(existing_ids)
+                # 删除被裁剪的尾部行（如摘要压缩后历史变短）
+                await session.execute(
+                    delete(MessageRow).where(
+                        MessageRow.session_id == record.id, MessageRow.idx >= overlaps
+                    )
+                )
+                for index in range(overlaps, len(record.messages)):
+                    session.add(_message_to_row(record.messages[index], record.id, index))
+            else:
+                await session.execute(delete(MessageRow).where(MessageRow.session_id == record.id))
+                for index, message in enumerate(record.messages):
+                    session.add(_message_to_row(message, record.id, index))
             await session.commit()
 
     async def delete_session(self, session_id: str) -> bool:
