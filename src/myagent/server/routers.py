@@ -599,7 +599,7 @@ async def cache_invalidate(state: StateDep, principal: PrincipalDep, agent: str 
     require(principal, "cache:write")
     if state.services.cache is None:
         return {"invalidated": 0}
-    return {"invalidated": state.services.cache.invalidate(agent)}
+    return {"invalidated": await state.services.cache.invalidate(agent)}
 
 
 all_routers = [chat_router, sessions_router, runs_router, platform_router, kb_router, admin_router]

@@ -243,7 +243,7 @@ async def test_cache_invalidate_by_agent():
     cache = SemanticCache()
     await cache.put("cs", "q1", "a1", metadata={"agent": "cs"})
     await cache.put("kb", "q2", "a2", metadata={"agent": "kb"})
-    assert cache.invalidate("cs") == 1
+    assert await cache.invalidate("cs") == 1
     assert cache.stats()["entries"] == 1
 
 
@@ -276,7 +276,7 @@ async def test_cache_invalidate_clears_redis_layer():
     cache.redis_backend = backend
     await cache.put("cs", "退货政策", "7 天无理由退货", metadata={"agent": "cs"})
     assert fake.store, "应写入 Redis"
-    assert cache.invalidate("cs") == 1
+    assert await cache.invalidate("cs") == 1
     assert not fake.store, "Redis 层也应被清理"
     cache2 = SemanticCache(embedder=None, redis_url=None)  # 模拟另一副本
     cache2.redis_backend = backend

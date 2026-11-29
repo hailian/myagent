@@ -12,48 +12,48 @@ from myagent.server.rate_limit import RateLimiter, RedisWindowStore
 from tests.test_api import _live_server, make_settings  # noqa: F401  (fixtures re-export)
 
 
-def test_token_bucket_refills_and_blocks():
+async def test_token_bucket_refills_and_blocks():
     limiter = RateLimiter(
         type("S", (), {"enabled": True, "requests_per_minute": 6, "chat_per_minute": 2, "max_runs_per_session": 1})()
     )
     from myagent.errors import RateLimitedError
 
     for _ in range(6):
-        limiter.check_general("alice")
+        await limiter.check_general("alice")
     with pytest.raises(RateLimitedError) as info:
-        limiter.check_general("alice")
+        await limiter.check_general("alice")
     assert "过于频繁" in str(info.value)
-    limiter.check_general("bob")  # 各 subject 独立预算
+    await limiter.check_general("bob")  # 各 subject 独立预算
 
 
-def test_chat_budget_is_independent_from_general():
+async def test_chat_budget_is_independent_from_general():
     limiter = RateLimiter(
         type("S", (), {"enabled": True, "requests_per_minute": 100, "chat_per_minute": 1, "max_runs_per_session": 1})()
     )
-    limiter.check_chat("alice")
+    await limiter.check_chat("alice")
     with pytest.raises(RateLimitedError):
-        limiter.check_chat("alice")
-    limiter.check_general("alice")  # general 预算不受 chat 消耗影响
+        await limiter.check_chat("alice")
+    await limiter.check_general("alice")  # general 预算不受 chat 消耗影响
 
 
-def test_rate_limiter_disabled_short_circuits():
+async def test_rate_limiter_disabled_short_circuits():
     limiter = RateLimiter(
         type("S", (), {"enabled": False, "requests_per_minute": 0, "chat_per_minute": 0, "max_runs_per_session": 1})()
     )
     for _ in range(200):
-        limiter.check_general("alice")
-        limiter.check_chat("alice")  # disabled 时不限流
+        await limiter.check_general("alice")
+        await limiter.check_chat("alice")  # disabled 时不限流
 
 
-def test_snapshot_reports_bucket_subjects():
+async def test_snapshot_reports_bucket_subjects():
     """snapshot 如实反映各桶 subject 数（曾悬空引用已移除的 _active_runs，调用即 AttributeError）。"""
     limiter = RateLimiter(
         type("S", (), {"enabled": True, "requests_per_minute": 10, "chat_per_minute": 5, "max_runs_per_session": 1})()
     )
     assert limiter.snapshot() == {"general_subjects": 0, "chat_subjects": 0}
-    limiter.check_general("alice")
-    limiter.check_chat("alice")
-    limiter.check_chat("bob")
+    await limiter.check_general("alice")
+    await limiter.check_chat("alice")
+    await limiter.check_chat("bob")
     assert limiter.snapshot() == {"general_subjects": 1, "chat_subjects": 2}
 
 
@@ -85,31 +85,31 @@ def _rl_settings(**over):
     return type("S", (), base)()
 
 
-def test_redis_backend_two_replicas_share_quota(monkeypatch):
+async def test_redis_backend_two_replicas_share_quota(monkeypatch):
     """两个副本共享同一 Redis 配额：合计超限即拒（进程内令牌桶做不到这点）。"""
     fake = _FakeRedis()
     monkeypatch.setattr(RedisWindowStore, "_build_client", staticmethod(lambda url: fake))
     replica_a = RateLimiter(_rl_settings(redis_url="redis://x/0", chat_per_minute=2))
     replica_b = RateLimiter(_rl_settings(redis_url="redis://x/0", chat_per_minute=2))
-    replica_a.check_chat("alice")
-    replica_b.check_chat("alice")  # 另一副本消耗同一份配额
+    await replica_a.check_chat("alice")
+    await replica_b.check_chat("alice")  # 另一副本消耗同一份配额
     with pytest.raises(RateLimitedError):
-        replica_b.check_chat("alice")
+        await replica_b.check_chat("alice")
     assert fake.store, "应写入 Redis 计数键"
 
 
-def test_redis_unreachable_falls_back_to_process_bucket(monkeypatch):
+async def test_redis_unreachable_falls_back_to_process_bucket(monkeypatch):
     """Redis 不可达 → 30s 退避，期间进程内令牌桶继续兜底限流。"""
     fake = _FakeRedis()
     fake.fail = True
     monkeypatch.setattr(RedisWindowStore, "_build_client", staticmethod(lambda url: fake))
     limiter = RateLimiter(_rl_settings(redis_url="redis://x/0", chat_per_minute=2))
     assert limiter._redis.hit("chat", "alice", 2) is None  # 首次故障即进入退避（三态）
-    limiter.check_chat("alice")
-    limiter.check_chat("alice")
+    await limiter.check_chat("alice")
+    await limiter.check_chat("alice")
     with pytest.raises(RateLimitedError):
-        limiter.check_chat("alice")  # 进程内兜底仍然生效
-    limiter.check_general("alice")  # general 走自己的兜底桶，互不影响
+        await limiter.check_chat("alice")  # 进程内兜底仍然生效
+    await limiter.check_general("alice")  # general 走自己的兜底桶，互不影响
 
 
 async def test_api_returns_429_when_rate_exhausted(tmp_path: Path):

@@ -15,6 +15,7 @@ pauses and is freed automatically when a run reaches a terminal state.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -94,9 +95,9 @@ class RateLimiter:
         redis_url = getattr(settings, "redis_url", None)  # 鸭子类型：测试用的临时 settings 可能没有该字段
         self._redis: RedisWindowStore | None = RedisWindowStore(redis_url) if redis_url else None
 
-    def check_general(self, subject: str) -> None:
+    async def check_general(self, subject: str) -> None:
         """One generic API request. Raises RateLimitedError when the bucket is dry."""
-        self._allow(
+        await self._allow(
             "general",
             subject,
             self.settings.requests_per_minute,
@@ -104,9 +105,9 @@ class RateLimiter:
             f"请求过于频繁（每分钟上限 {self.settings.requests_per_minute} 次），请稍后再试",
         )
 
-    def check_chat(self, subject: str) -> None:
+    async def check_chat(self, subject: str) -> None:
         """One chat (LLM) request — stricter budget than generic reads."""
-        self._allow(
+        await self._allow(
             "chat",
             subject,
             self.settings.chat_per_minute,
@@ -114,12 +115,14 @@ class RateLimiter:
             f"对话请求过于频繁（每分钟上限 {self.settings.chat_per_minute} 次），请稍后再试",
         )
 
-    def _allow(self, klass: str, subject: str, limit: int, buckets: dict[str, _Bucket], message: str) -> None:
+    async def _allow(self, klass: str, subject: str, limit: int, buckets: dict[str, _Bucket], message: str) -> None:
         if not self.settings.enabled:
             return
         retry_after: float | None = None
         if self._redis is not None:
-            verdict = self._redis.hit(klass, subject, limit)
+            # 同步 redis 客户端经线程池执行：socket 往返（2s+2s 超时）不得阻塞
+            # 事件循环（todo Redis 异步化）
+            verdict = await asyncio.to_thread(self._redis.hit, klass, subject, limit)
             if verdict is not None:
                 if not verdict:
                     raise RateLimitedError(message, details={"retry_after_seconds": self._redis.seconds_until_window_rolls()})
@@ -185,16 +188,16 @@ class RateLimitASGIMiddleware:
             client = scope.get("client")
             subject = f"ip:{client[0]}" if client else "ip:unknown"
             try:
-                self.limiter.check_general(subject)
+                await self.limiter.check_general(subject)
             except RateLimitedError as exc:
                 await reject(exc)
                 return
             await self.app(scope, receive, send)
             return
         try:
-            self.limiter.check_general(principal.subject)
+            await self.limiter.check_general(principal.subject)
             if scope["path"].endswith("/chat"):
-                self.limiter.check_chat(principal.subject)
+                await self.limiter.check_chat(principal.subject)
         except RateLimitedError as exc:
             await reject(exc)
             return

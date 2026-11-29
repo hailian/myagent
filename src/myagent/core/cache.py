@@ -8,6 +8,7 @@ show provenance. Writes happen only for completed, guardrail-clean answers.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import time
@@ -150,7 +151,8 @@ class SemanticCache:
         if entry is not None:
             self._entries.pop(exact_key, None)
         if self.redis_backend is not None:
-            remote = self.redis_backend.get(exact_key)
+            # 同步 redis 客户端经线程池执行（2s socket 超时不得阻塞事件循环）
+            remote = await asyncio.to_thread(self.redis_backend.get, exact_key)
             if remote is not None:
                 self._entries[exact_key] = remote  # 回填内存层
                 self._metric("hit", "redis")
@@ -199,12 +201,12 @@ class SemanticCache:
         )
         self._entries[entry.query_hash] = entry
         if self.redis_backend is not None:
-            self.redis_backend.put(entry.query_hash, entry)
+            await asyncio.to_thread(self.redis_backend.put, entry.query_hash, entry)
         while len(self._entries) > self.max_entries:
             oldest = min(self._entries.values(), key=lambda entry: entry.created_at)
             self._entries.pop(oldest.query_hash, None)
 
-    def invalidate(self, agent: str | None = None) -> int:
+    async def invalidate(self, agent: str | None = None) -> int:
         if agent is None:
             count = len(self._entries)
             self._entries.clear()
@@ -216,7 +218,7 @@ class SemanticCache:
         if self.redis_backend is not None:
             # 透传共享层：只清内存层会让其他副本继续返回旧答案（审计 P1-7）
             with contextlib.suppress(Exception):
-                self.redis_backend.invalidate(agent)
+                await asyncio.to_thread(self.redis_backend.invalidate, agent)
         return count
 
     def stats(self) -> dict[str, Any]:
