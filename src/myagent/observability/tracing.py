@@ -117,28 +117,37 @@ class TraceRecorder:
 
 
 class OTelBridge:
-    """Optional export of spans to an OpenTelemetry collector (OTLP/HTTP)."""
+    """Export run spans to OpenTelemetry (OTLP collector or injected exporter).
 
-    def __init__(self, endpoint: str, service_name: str = "myagent") -> None:
+    ``export_finished_span`` 用回溯时间戳导出**已结束**的 span（运行终态时
+    批量导出事件流），不需要在执行现场包裹 context manager。
+    """
+
+    def __init__(self, endpoint: str | None = None, service_name: str = "myagent", *, exporter: Any | None = None) -> None:
         self.endpoint = endpoint
         self.service_name = service_name
         self._available = False
+        self._tracer: Any | None = None
+        if exporter is None and not endpoint:
+            return  # 未配置 OTLP 且未注入 exporter：保持不可用（零开销）
         try:
-            from opentelemetry import trace
             from opentelemetry.sdk.resources import Resource
             from opentelemetry.sdk.trace import TracerProvider
+            from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
             resource = Resource.create({"service.name": service_name})
             provider = TracerProvider(resource=resource)
-            try:
-                from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-                from opentelemetry.sdk.trace.export import BatchSpanProcessor
+            if exporter is not None:  # 测试/自定义导出目的地
+                provider.add_span_processor(SimpleSpanProcessor(exporter))
+            elif endpoint:
+                try:
+                    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+                    from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-                provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
-            except ImportError:
-                pass  # collector export optional; in-process tracing still works
-            trace.set_tracer_provider(provider)
-            self._tracer = trace.get_tracer("myagent")
+                    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
+                except ImportError:
+                    pass
+            self._tracer = provider.get_tracer("myagent")  # 不动全局 provider（测试可并行构造）
             self._available = True
         except ImportError:
             self._tracer = None
@@ -147,20 +156,31 @@ class OTelBridge:
     def available(self) -> bool:
         return self._available
 
-    def export_span(self, payload: dict[str, Any]) -> None:
-        """Mirror a finished recorder span into OTel (best-effort)."""
-        if not self._available:
+    def export_finished_span(
+        self, name: str, *, start_ts: float, end_ts: float, status: str = "ok", attributes: dict[str, Any] | None = None
+    ) -> None:
+        """导出一个已结束的 span（秒级时间戳 → 纳秒），best-effort 不抛异常。"""
+        if not self._available or self._tracer is None:
             return
         try:
-            with self._tracer.start_as_current_span(payload["name"]) as span:  # type: ignore[union-attr]
-                for key, value in payload.get("attributes", {}).items():
-                    span.set_attribute(str(key)[:100], str(value)[:500])
-                span.set_attribute("myagent.kind", payload.get("kind", "internal"))
-                span.set_attribute("myagent.duration_ms", payload.get("duration_ms", 0))
-                if payload.get("status") == "error":
-                    span.record_exception(Exception(payload.get("attributes", {}).get("error", "error")))
+            span = self._tracer.start_span(name, start_time=int(start_ts * 1e9))
+            for key, value in (attributes or {}).items():
+                span.set_attribute(str(key)[:100], str(value)[:500])
+            span.set_attribute("myagent.status", status)
+            span.end(end_time=int(end_ts * 1e9))
         except Exception:  # noqa: BLE001 - observability must never break the run
             pass
+
+    def export_span(self, payload: dict[str, Any]) -> None:
+        """兼容入口：即时导出一个当前时刻的 span。"""
+        now = time.time()
+        self.export_finished_span(
+            payload.get("name", "span"),
+            start_ts=now,
+            end_ts=now + payload.get("duration_ms", 0) / 1000,
+            status=payload.get("status", "ok"),
+            attributes=payload.get("attributes"),
+        )
 
 
 __all__ = ["OTelBridge", "Span", "TraceRecorder"]

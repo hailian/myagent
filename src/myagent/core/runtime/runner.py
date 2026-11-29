@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -37,6 +38,8 @@ from ..agents.loops import (
     build_loop,
 )
 from ..agents.spec import AgentRegistry, AgentSpec
+
+logger = logging.getLogger(__name__)
 from ..events import AgentEvent, EventEmitter, EventType
 from ..types import Message, Role, ToolCall, tool_message, user_message
 
@@ -405,6 +408,8 @@ class AgentRunner:
             run.finished_at = time.time()
             await loop.events.emit(EventType.RUN_FAILED, {"error": run.error})
             run.events = list(loop.events.events)
+            with contextlib.suppress(Exception):
+                self._export_otel_spans(run, run.events)
             await self.store.update_run(run)
             return
         final_content = result.final.content
@@ -444,8 +449,43 @@ class AgentRunner:
         if cache is not None and result.final.content:
             with contextlib.suppress(Exception):
                 await cache.put(spec.name, content, result.final.content, metadata={"agent": spec.name, "layer": "exact"})
+        with contextlib.suppress(Exception):
+            self._export_otel_spans(run, loop.events.events)
         run.events = list(loop.events.events)
         await self.store.update_run(run)
+
+    def _export_otel_spans(self, run: RunRecord, events: list[AgentEvent]) -> None:
+        """终态时把 run 事件流映射为 OTel spans（run 总 span + 工具/LLM 子 span）。"""
+        container = self.services.container if self.services is not None else None
+        bridge = container.extra.get("otel") if container is not None else None
+        if bridge is None or not getattr(bridge, "available", False):
+            return
+        try:
+            started = events[0].timestamp if events else time.time()
+            ended = run.finished_at or time.time()
+            bridge.export_finished_span(
+                f"agent.run.{run.agent}",
+                start_ts=started,
+                end_ts=ended,
+                status="ok" if run.status is RunStatus.COMPLETED else "error",
+                attributes={"run_id": run.id, "session_id": run.session_id, "steps": run.usage.get("steps", 0)},
+            )
+            tool_start: dict[str, float] = {}
+            for event in events:
+                if event.type == EventType.TOOL_CALL.value:
+                    tool_start[str(event.data.get("tool_call_id"))] = event.timestamp
+                elif event.type == EventType.TOOL_RESULT.value:
+                    call_id = str(event.data.get("tool_call_id"))
+                    start_ts = tool_start.pop(call_id, event.timestamp)
+                    bridge.export_finished_span(
+                        f"tool.{event.data.get('tool')}",
+                        start_ts=start_ts,
+                        end_ts=event.timestamp,
+                        status="ok" if event.data.get("success") else "error",
+                        attributes={"tool": event.data.get("tool"), "run_id": run.id},
+                    )
+        except Exception:  # noqa: BLE001 - observability must never break persistence
+            logger.debug("otel export failed", exc_info=True)
 
     async def _cache_lookup(self, cache: Any, agent: str, content: str) -> Any:
         try:

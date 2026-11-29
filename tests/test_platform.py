@@ -16,6 +16,7 @@ from myagent.db import AuditRow, DatabaseStore, init_db, make_engine, make_sessi
 from myagent.observability.metrics import Metrics, NullMetrics
 from myagent.observability.tracing import TraceRecorder
 from tests.fake_embedder import FakeEmbedder
+from tests.test_api import make_settings
 
 
 # ───────────────────────── metrics ─────────────────────────
@@ -187,6 +188,40 @@ async def test_redis_backend_failure_degrades_silently():
     assert backend._available is False  # 失败后标记不可用，后续直接跳过 Redis
     hit = await cache.get("cs", "q")
     assert hit is not None and hit.answer == "a"  # 本副本内存层仍命中（Redis 只是共享层）
+
+
+async def test_runner_exports_otel_spans_on_terminal_state(tmp_path: Path):
+    """run 到终态时事件流导出为 OTel spans（内存 exporter 端到端验证）。"""
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from myagent.observability.tracing import OTelBridge
+
+    settings = make_settings(tmp_path) if "make_settings" in dir() else None
+    # make_settings 在 test_api 中，此处手动构造
+    from myagent.config import Settings
+    from myagent.server.state import build_state
+
+    cfg = Settings(environment="test", data_dir=tmp_path / "data",
+                   database_url=f"sqlite+aiosqlite:///{tmp_path / 'otel.db'}", _env_file=None)
+    cfg.rate_limit.enabled = False
+    cfg.ensure_dirs()
+    from myagent.server.state import startup as _startup
+
+    state = build_state(cfg)
+    await _startup(state)  # 建 DB schema
+    state.rate_limiter = None
+    exporter = InMemorySpanExporter()
+    state.services.extra["otel"] = OTelBridge(exporter=exporter)
+    await state.store.save_session(await state.runner.create_session("otel-user", "customer_service"))
+    session_id = (await state.runner.list_sessions())[0].id
+    # 用会触发工具调用的请求（demo 模型对订单查询会调 get_order）
+    run = await state.runner.start_run(session_id, "帮我查一下订单 ORD20240001 的状态", wait=True)
+    assert run.status.value == "completed", run.error
+    spans = exporter.get_finished_spans()
+    names = [span.name for span in spans]
+    assert any(n.startswith("agent.run.customer_service") for n in names), names
+    tool_spans = [n for n in names if n.startswith("tool.")]
+    assert tool_spans, f"应有工具 span；事件: {[(e.type, e.data.get('tool')) for e in run.events]}"; names
 
 
 async def test_cache_invalidate_by_agent():
