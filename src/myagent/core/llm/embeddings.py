@@ -8,6 +8,7 @@ Both are wrapped by ``CachedEmbedder`` (LRU + TTL) at build time.
 from __future__ import annotations
 
 import asyncio
+import threading
 import os
 import re
 from collections import OrderedDict
@@ -39,23 +40,32 @@ class Embedder:
         return (await self.embed([text]))[0]
 
 
-class FastEmbedEmbedder(Embedder):
-    """Local embeddings via fastembed (ONNX, no torch).
+_FASTEMBED_CACHE: dict[tuple[str, str], Any] = {}
+_FASTEMBED_LOCK = threading.Lock()
 
-    Models run in-process on CPU — e.g. ``BAAI/bge-small-zh-v1.5`` (~100MB,
-    strong Chinese retrieval quality). Weights are downloaded once from
-    HuggingFace (set ``HF_ENDPOINT=https://hf-mirror.com`` behind the GFW)
-    and cached under ``<data_dir>/models``; afterwards it works offline.
-    """
+
+def _shared_fastembed(model: str, cache_dir: str | None) -> Any:
+    """进程级模型单例：同 model+cache_dir 只加载一次（测试/多服务共享）。"""
+    from fastembed import TextEmbedding
+
+    key = (model, cache_dir or "")
+    with _FASTEMBED_LOCK:
+        if key not in _FASTEMBED_CACHE:
+            _FASTEMBED_CACHE[key] = TextEmbedding(model, cache_dir=cache_dir or None)
+    return _FASTEMBED_CACHE[key]
+
+
+class FastEmbedEmbedder(Embedder):
+    """Local embeddings via fastembed (ONNX, no torch) — see module docstring."""
 
     def __init__(self, model: str = "BAAI/bge-small-zh-v1.5", *, cache_dir: str | None = None, max_length: int = 512) -> None:
-        # huggingface.co 直连常不可达；仅当用户未显式配置时才默认镜像
         os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
         self.model_name = model
         self.name = f"fastembed:{model.split('/')[-1]}"
         self._cache_dir = cache_dir
         self.max_length = max_length
         self._model: Any | None = None
+        self._dim: int | None = None
         self._lock = asyncio.Lock()
 
     @property
@@ -63,14 +73,9 @@ class FastEmbedEmbedder(Embedder):
         self._ensure_loaded()
         return self._dim
 
-    def _load_sync(self) -> Any:
-        from fastembed import TextEmbedding
-
-        return TextEmbedding(self.model_name, cache_dir=self._cache_dir or None)
-
     def _ensure_loaded(self) -> Any:
         if self._model is None:
-            self._model = self._load_sync()
+            self._model = _shared_fastembed(self.model_name, self._cache_dir)
             probe = next(iter(self._model.embed(["dim"])))
             self._dim = int(np.asarray(probe).shape[0])
         return self._model

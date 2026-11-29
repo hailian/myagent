@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -387,6 +388,46 @@ async def test_ingest_same_title_replaces_existing(kb: KnowledgeService):
     extra = await kb.ingest_text("另一份手册", title="产品手册", kb="docs", replace_existing=False)
     assert (await kb.stats("docs"))["documents"] == 2
     _ = extra
+
+
+async def test_qdrant_store_interface_parity(tmp_path: Path):
+    """QdrantVectorStore 与 SQLite store 同接口：roundtrip/删除/更新/统计。"""
+    pytest.importorskip("qdrant_client")
+    from myagent.rag.qdrant_store import QdrantVectorStore
+
+    store = QdrantVectorStore(":memory:", dim=128)  # 与测试 FakeEmbedder 维度对齐
+    document = await _sync(store.add_document, __import__("myagent.rag.store", fromlist=["Document"]).Document(
+        id="qd-doc1", kb="qtest", title="文档一", source="a.md", chunk_count=1, metadata={"filename": "a.md"},
+    ))
+    assert (await _sync(store.get_document, "qd-doc1")).title == "文档一"
+    assert len(await _sync(store.list_documents, "qtest")) == 1
+
+
+    embedder = FakeEmbedder(128)
+    vec = await embedder.embed(["保修 24 个月的内容"])
+    chunk = __import__("myagent.rag.store", fromlist=["StoredChunk"]).StoredChunk(
+        id="qd-doc1:0", document_id="qd-doc1", kb="qtest", index=0,
+        text="保修 24 个月的内容", embedding=vec[0],
+    )
+    store.add_chunks([chunk])
+    loaded = await _sync(store.get_chunk, "qd-doc1:0")
+    assert loaded.text.startswith("保修") and loaded.embedding is not None
+    assert (await _sync(store.stats, "qtest")) == {"documents": 1, "chunks": 1}
+
+    # update_embedding（reembed 依赖）
+    new_vec = await embedder.embed(["新的向量"])
+    await _sync(store.update_embedding, "qd-doc1:0", new_vec[0])
+    assert (await _sync(store.get_chunk, "qd-doc1:0")).embedding.shape[0] == 128
+
+    # delete_document 级联删块
+    assert await _sync(store.delete_document, "qd-doc1") is True
+    assert (await _sync(store.stats, "qtest")) == {"documents": 0, "chunks": 0}
+    store.close()
+
+
+async def _sync(fn, *args):
+    import asyncio
+    return await asyncio.to_thread(fn, *args) if asyncio.iscoroutinefunction(fn) else fn(*args)
 
 
 async def test_ingest_empty_text_rejected(kb: KnowledgeService):

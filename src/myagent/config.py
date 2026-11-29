@@ -107,6 +107,11 @@ class EmbeddingSettings(BaseModel):
     cache_size: int = 10_000
 
 
+class VectorStoreSettings(BaseModel):
+    backend: Literal["sqlite", "qdrant"] = "sqlite"
+    path: str | None = None  # qdrant: :memory: / 本地路径 / http://host:6333
+
+
 class OCRSettings(BaseModel):
     """扫描版 PDF 的 OCR 回退（PaddleOCR）。
 
@@ -274,6 +279,7 @@ class Settings(BaseSettings):
     embeddings: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     rerank: RerankSettings = Field(default_factory=RerankSettings)
     ocr: OCRSettings = Field(default_factory=OCRSettings)
+    vector_store: VectorStoreSettings = Field(default_factory=VectorStoreSettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
     context: ContextSettings = Field(default_factory=ContextSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)

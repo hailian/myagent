@@ -342,9 +342,21 @@ def ocr_settings(settings: Any) -> Any:
     return ocr
 
 
+def build_vector_store(settings: Any) -> Any:
+    """按 settings.vector_store 选择存储后端（sqlite 默认 / qdrant）。"""
+    backend = getattr(settings, "vector_store", None)
+    backend_kind = getattr(backend, "backend", "sqlite") if backend else "sqlite"
+    if backend_kind == "qdrant":
+        from .qdrant_store import QdrantVectorStore
+
+        path = getattr(backend, "path", None) or str(Path(settings.data_dir) / "qdrant")
+        return QdrantVectorStore(path)
+    return VectorStore(Path(settings.data_dir) / "knowledge.db")
+
+
 def build_knowledge(settings: Any, embedder: Any, llm: Callable[..., Any] | None = None) -> KnowledgeService:
     """Assemble the service from Settings (SQLite store under data_dir)."""
-    store = VectorStore(Path(settings.data_dir) / "knowledge.db")
+    store = build_vector_store(settings)
     reranker = LLMReranker(llm) if (llm is not None and settings.rerank.enabled) else None
     return KnowledgeService(
         store,
