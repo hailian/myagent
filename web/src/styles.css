@@ -223,6 +223,9 @@ button.ghost { background: var(--panel-2); color: var(--text); border: 1px solid
 .kb-upload input:not([type="file"]) { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 6px 10px; }
 .kb-upload textarea { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 8px; font-family: inherit; resize: vertical; }
 .kb-upload .hint { font-size: 11px; color: var(--muted); }
+.kb-upload-progress { position: relative; height: 18px; background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.kb-upload-progress-bar { height: 100%; background: var(--accent); transition: width 0.15s ease; }
+.kb-upload-progress-text { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 11px; color: var(--text); }
 .kb-row { display: flex; gap: 8px; }
 .kb-row input { flex: 1; background: var(--panel-2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 6px 10px; }
 .kb-hits { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }

@@ -14,6 +14,7 @@ export function KBView() {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<KBSearchHit[] | null>(null);
   const [busy, setBusy] = useState("");
+  const [uploadPercent, setUploadPercent] = useState(0);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -35,9 +36,12 @@ export function KBView() {
   const uploadFile = async () => {
     if (!file || busy) return;
     setBusy("upload");
+    setUploadPercent(0);
     setMessage(null);
     try {
-      const { document } = await api.kbIngestFile(file, kb, fileTitle);
+      // XHR 上传：fetch 拿不到上传进度，大 PDF 需要进度条
+      const document = await api.kbIngestFileWithProgress(file, kb, fileTitle, setUploadPercent);
+      setUploadPercent(100);
       setMessage({ ok: true, text: `已入库「${document.title}」：${document.chunk_count} 个块` });
       setFile(null);
       setFileTitle("");
@@ -119,6 +123,12 @@ export function KBView() {
           <button className="ghost" onClick={uploadFile} disabled={!file || busy === "upload"}>
             {busy === "upload" ? "解析入库中…" : "上传 PDF / 文档"}
           </button>
+          {busy === "upload" && (
+            <div className="kb-upload-progress">
+              <div className="kb-upload-progress-bar" style={{ width: `${uploadPercent}%` }} />
+              <span className="kb-upload-progress-text">{uploadPercent}%</span>
+            </div>
+          )}
           <div className="hint">支持 PDF（含文本层）、Markdown、Word、HTML、TXT、CSV；单文件 ≤ 20MB</div>
         </div>
         <div className="kb-upload">

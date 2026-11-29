@@ -11,15 +11,37 @@ interface Comparison {
   verdict: string;
 }
 
+const LAST_REPORT_KEY = "myagent.lastEvalReport";
+
+function loadLastReport(): EvalReport | null {
+  try {
+    const raw = localStorage.getItem(LAST_REPORT_KEY);
+    return raw ? (JSON.parse(raw) as EvalReport) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLastReport(report: EvalReport | null) {
+  if (report) localStorage.setItem(LAST_REPORT_KEY, JSON.stringify(report));
+  else localStorage.removeItem(LAST_REPORT_KEY);
+}
+
 export function EvalsView() {
   const [runs, setRuns] = useState<Record<string, unknown>[]>([]);
-  const [report, setReport] = useState<EvalReport | null>(null);
+  const [report, setReportState] = useState<EvalReport | null>(null);
   const [dataset, setDataset] = useState("smoke");
   const [judge, setJudge] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [baselineId, setBaselineId] = useState("");
   const [comparison, setComparison] = useState<Comparison | null>(null);
+
+  // 报告持久化：内存态在刷新后丢失，落 localStorage 并可点击历史行回看
+  const setReport = useCallback((value: EvalReport | null) => {
+    setReportState(value);
+    saveLastReport(value);
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -32,7 +54,35 @@ export function EvalsView() {
 
   useEffect(() => {
     refresh();
+    const restored = loadLastReport();
+    if (restored) setReportState(restored);
   }, [refresh]);
+
+  const openHistoryReport = async (evalId: string, row: Record<string, unknown>) => {
+    setError("");
+    try {
+      const { results } = await api.evalResults(evalId);
+      setReport({
+        eval_id: evalId,
+        dataset: String(row.dataset ?? ""),
+        agent: String(row.agent ?? ""),
+        cases: Number(row.cases ?? results.length),
+        passed: Number(row.passed ?? results.filter((r) => r.passed).length),
+        pass_rate: Number(row.cases) ? Number(row.passed) / Number(row.cases) : 0,
+        avg_latency_ms: Number(row.avg_latency_ms ?? 0),
+        total_cost_usd: Number(row.cost_usd ?? 0),
+        avg_judge_score: row.avg_judge_score === undefined ? null : Number(row.avg_judge_score),
+        metric_failures: {},
+        results: results.map((r) => ({
+          ...r,
+          tool_calls: [],
+          scores: r.scores as EvalReport["results"][number]["scores"],
+        })),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const runEval = async () => {
     setBusy(true);
@@ -88,7 +138,12 @@ export function EvalsView() {
           </thead>
           <tbody>
             {runs.map((run, index) => (
-              <tr key={String(run.eval_id) + index}>
+              <tr
+                key={String(run.eval_id) + index}
+                style={{ cursor: "pointer" }}
+                onClick={() => openHistoryReport(String(run.eval_id), run)}
+                title="点击查看该次报告"
+              >
                 <td style={{ fontFamily: "monospace", fontSize: 12 }}>{String(run.eval_id).slice(0, 12)}</td>
                 <td>{String(run.dataset)}</td>
                 <td>{String(run.passed)}/{String(run.cases)}</td>
@@ -97,7 +152,8 @@ export function EvalsView() {
                 <td>
                   <button
                     className="ghost"
-                    onClick={() => {
+                    onClick={(event) => {
+                      event.stopPropagation();
                       setBaselineId(String(run.eval_id));
                       setComparison(null);
                     }}
@@ -141,10 +197,15 @@ export function EvalsView() {
         )}
       </section>
       <section className="panel">
-        {!report && <div className="empty">运行一次评测查看报告</div>}
+        {!report && <div className="empty">运行一次评测查看报告，或点击左侧历史记录回看</div>}
         {report && (
           <>
-            <h2>报告 · {report.dataset}</h2>
+            <h2>
+              报告 · {report.dataset}
+              <span style={{ fontSize: 12, color: "var(--muted)", fontWeight: 400, marginLeft: 8 }}>
+                {report.eval_id.slice(0, 12)}
+              </span>
+            </h2>
             <div className="kv">
               <div className="card">通过率<b>{report.pass_rate ? Math.round(report.pass_rate * 100) : 0}% ({report.passed}/{report.cases})</b></div>
               <div className="card">平均延迟<b>{Math.round(report.avg_latency_ms)}ms</b></div>
