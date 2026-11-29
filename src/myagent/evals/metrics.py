@@ -69,7 +69,9 @@ def score_case(case: Any, run: Any) -> CaseResult:
         has_marker = bool(re.search(r"\[\d+\]", output)) and len(run.citations) > 0
         scores["citation"] = {"pass": has_marker, "citations": run.citations}
     if case.max_latency_ms is not None:
-        latency = usage.get("latency_ms") or 0.0
+        # 用 run 的墙钟耗时（Usage 没有 latency 字段，原实现恒取 0 导致
+        # 预算断言永远通过——审计 P2）
+        latency = (run.finished_at - run.created_at) * 1000 if run.finished_at else 0.0
         scores["latency"] = {"pass": latency <= case.max_latency_ms, "latency_ms": latency, "budget_ms": case.max_latency_ms}
     if case.max_cost_usd is not None:
         cost = usage.get("cost", 0.0)
@@ -88,6 +90,8 @@ def score_case(case: Any, run: Any) -> CaseResult:
         error=run.error,
     )
 
+
+JUDGE_PASS_THRESHOLD = 0.6  # LLM 评审的及格线（CLI/HTTP/控制台共用）
 
 JUDGE_PROMPT = """你是评估员。根据评分细则为下面的回答打分（0 到 1 的小数）。
 只输出 JSON：{{"score": 0.8, "rationale": "一句话理由"}}。
@@ -123,7 +127,9 @@ class LLMJudge:
             response = await self.llm.chat(messages, ChatParams(temperature=0.0, max_tokens=200))
             data = extract_json(response.content)
             if isinstance(data, dict) and isinstance(data.get("score"), (int, float)):
-                return {"score": round(float(data["score"]), 2), "rationale": str(data.get("rationale", ""))}
+                # 评审员是弱模型：分数夹取到 [0,1]，越界值原样进入会污染通过率（审计 P2）
+                score = max(0.0, min(1.0, float(data["score"])))
+                return {"score": round(score, 2), "rationale": str(data.get("rationale", ""))}
         except Exception as exc:  # noqa: BLE001 - judging must not break evals
             return {"score": None, "rationale": f"judge failed: {exc.__class__.__name__}"}
         return {"score": None, "rationale": "judge returned no score"}

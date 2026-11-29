@@ -15,7 +15,7 @@ from typing import Any
 from ..core.runtime.runner import AgentRunner
 from ..security.permissions import Principal
 from .dataset import EvalDataset
-from .metrics import CaseResult, LLMJudge, aggregate, score_case
+from .metrics import JUDGE_PASS_THRESHOLD, CaseResult, LLMJudge, aggregate, score_case
 
 
 class EvalRunner:
@@ -38,14 +38,17 @@ class EvalRunner:
         for case in dataset.filter(tags=tags, agent=agent):
             agent_name = agent or case.agent
             session = await self.runner.create_session(f"eval:{eval_id}", agent_name, title=f"eval {case.id}")
-            run = await self.runner.start_run(session.id, case.query, principal=self.principal, agent=agent_name, wait=True)
-            result = score_case(case, run)
-            if use_judge and self.judge is not None:
-                result.scores["llm_judge"] = await self.judge.judge(case.query, result.output)
-                if result.scores["llm_judge"].get("score") is not None:
-                    result.passed = result.passed and result.scores["llm_judge"]["score"] >= 0.6
-            results.append(result)
-            await self.runner.delete_session(session.id)  # keep eval data out of session lists
+            try:
+                run = await self.runner.start_run(session.id, case.query, principal=self.principal, agent=agent_name, wait=True)
+                result = score_case(case, run)
+                if use_judge and self.judge is not None:
+                    result.scores["llm_judge"] = await self.judge.judge(case.query, result.output)
+                    if result.scores["llm_judge"].get("score") is not None:
+                        result.passed = result.passed and result.scores["llm_judge"]["score"] >= JUDGE_PASS_THRESHOLD
+                results.append(result)
+            finally:
+                # start_run/打分抛错也要清理会话，避免 eval:* 残留（审计 P2）
+                await self.runner.delete_session(session.id)  # keep eval data out of session lists
         report = aggregate(results, dataset=dataset.name, agent=agent or "mixed", started=started)
         report["eval_id"] = eval_id
         report["tags"] = tags or []

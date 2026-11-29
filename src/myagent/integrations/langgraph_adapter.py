@@ -40,7 +40,10 @@ class LangGraphReActAgent:
     def __init__(
         self, services: LoopServices, spec: AgentSpec, *, principal: Principal | None = None, max_steps: int | None = None
     ) -> None:
-        from langgraph.graph import END, StateGraph
+        try:
+            from langgraph.graph import END, StateGraph
+        except ImportError as exc:  # 可选依赖缺失给可操作报错（审计 P2）
+            raise RuntimeError("LangGraph 未安装：请 `pip install -e \".[langgraph]\"` 或改用内置 ReAct 循环") from exc
 
         if not services.router:
             raise ValueError("LangGraphReActAgent needs LoopServices with a model router")
@@ -199,7 +202,10 @@ class LangGraphSupervisorAgent:
         principal: Principal | None = None,
         max_handoffs: int = 3,
     ) -> None:
-        from langgraph.graph import END, StateGraph
+        try:
+            from langgraph.graph import END, StateGraph
+        except ImportError as exc:  # 可选依赖缺失给可操作报错（审计 P2）
+            raise RuntimeError("LangGraph 未安装：请 `pip install -e \".[langgraph]\"` 或改用内置 SupervisorLoop") from exc
 
         if not subagents:
             raise ValueError("supervisor topology needs at least one sub-agent")

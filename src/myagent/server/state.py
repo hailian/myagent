@@ -24,9 +24,10 @@ from ..security.auth import Authenticator
 from ..tools import builtin, sandbox, sql
 
 
-def build_tool_registry(settings: Settings) -> ToolRegistry:
+def build_tool_registry(settings: Settings, metrics: Any | None = None) -> ToolRegistry:
     """All built-in tools + optional integrations configured by settings."""
-    registry = ToolRegistry(approval_policy=settings.agent.approval_policy, metrics=None)
+    # metrics 接线：原实现恒 None，/metrics 的 tool_calls_total 永不产生（审计 P2）
+    registry = ToolRegistry(approval_policy=settings.agent.approval_policy, metrics=metrics)
     web_search = builtin.web_search_tool(_search_backend(settings))
     tools: list[Any] = [
         builtin.calculator,
@@ -92,7 +93,7 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
     knowledge = build_knowledge(settings, embedder, llm=router.llm() if not settings.offline else _demo_llm(router))
     memory_llm = router.llm() if not settings.offline else _demo_llm(router)
     memory = build_memory(settings, embedder, memory_llm, extract_llm=_small_llm(router)) if settings.memory.enabled else None
-    registry = build_tool_registry(settings)
+    registry = build_tool_registry(settings, metrics)
     cache = None
     if settings.cache.enabled:
         cache = SemanticCache(
