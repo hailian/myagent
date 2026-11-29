@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -41,7 +43,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ",".join(state.services.agents.names()),
             len(state.services.registry.names()),
         )
+        # 周期审计清理（todo 审计链：原仅启动一次性 + 手动触发）
+        purge_task: asyncio.Task | None = None
+        interval = settings.audit.purge_interval_hours
+        if interval and state.store is not None:
+
+            async def _periodic_purge() -> None:
+                while True:
+                    await asyncio.sleep(interval * 3600)
+                    try:
+                        report = await state.store.purge_expired(
+                            retention_days=settings.audit.retention_days,
+                            purge_events=settings.audit.purge_events,
+                            event_retention_days=settings.audit.event_retention_days,
+                        )
+                        logger.info("periodic audit purge: %s", report)
+                        if state.services.metrics is not None:
+                            state.services.metrics.incr("audit_purges_total", {"trigger": "periodic"})
+                    except Exception:  # noqa: BLE001 - 周期任务不因单次失败退出
+                        logger.exception("periodic audit purge failed")
+
+            purge_task = asyncio.create_task(_periodic_purge(), name="audit-purge")
         yield
+        if purge_task is not None:
+            purge_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await purge_task
         await shutdown(state)
 
     app = FastAPI(

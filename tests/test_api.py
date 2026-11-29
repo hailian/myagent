@@ -601,6 +601,29 @@ async def test_task_registry_is_cleaned_after_completion(client):
     assert run_id not in state.runner._tasks, f"任务未清理：{list(state.runner._tasks)}"
 
 
+async def test_tool_calls_and_chat_send_are_audited(client):
+    """审计链闭环：chat 发起与 agent 循环内的工具调用落审计表（todo 审计链）。
+
+    原实现只有 /tools/{name}/invoke 直调与运维动作有审计——模型发起的调用
+    （含审批后执行的 dangerous 调用）在审计表里不存在。
+    """
+    http, _state = client
+    response = await http.post(
+        "/api/v1/chat", headers=auth_headers(EDITOR_KEY), json={"content": "查一下订单 ORD20240001 的物流", "agent": "customer_service"}
+    )
+    assert response.status_code == 200
+    run_id = parse_sse(response.text)[-1]["run_id"]
+
+    audit = (await http.get("/api/v1/audit", headers=auth_headers(ADMIN_KEY))).json()["records"]
+    actions = [r["action"] for r in audit]
+    assert "chat.send" in actions, actions
+    chat_row = next(r for r in audit if r["action"] == "chat.send")
+    assert chat_row["resource"] == run_id and chat_row["detail"]["agent"] == "customer_service"
+    tool_rows = [r for r in audit if r["action"] == "tool.invoke" and r["resource"] == "get_order"]
+    assert tool_rows, f"模型发起的工具调用应入审计：{actions}"
+    assert any(r["session_id"] == chat_row["session_id"] for r in tool_rows)
+
+
 # ───────────────────────── 平台信息 / 记忆 ─────────────────────────
 async def test_platform_info_and_memory_endpoints(client):
     http, _state = client

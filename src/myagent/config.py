@@ -269,6 +269,8 @@ class AuditSettings(BaseModel):
     log_prompts: bool = False  # include full prompts/outputs in audit records
     retention_days: int = 90
     purge_on_startup: bool = False  # true 时启动即清理一次（生产建议配合 cron/系统定时）
+    # 设置后由 lifespan 起周期清理任务（小时）；None=不启用（仅启动一次性+手动）
+    purge_interval_hours: int | None = None
     purge_events: bool = True
     event_retention_days: int = 14
 

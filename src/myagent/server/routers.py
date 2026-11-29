@@ -175,6 +175,10 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
             status_code=429,
         )
     queue = state.runner.subscribe(run_id)
+    # 对话发起入审计链（审计链：原仅工具直调与运维动作有审计）
+    await state.store.audit(
+        actor=principal.subject, action="chat.send", resource=run_id, session_id=session.id, detail={"agent": agent}
+    )
 
     async def event_stream():
         try:

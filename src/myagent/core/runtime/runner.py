@@ -226,6 +226,36 @@ class AgentRunner:
 
         emitter.subscribe(sink)
 
+    def _attach_audit(self, emitter: Any, run_id: str, session: SessionRecord, principal: Principal | None) -> None:
+        """工具调用审计：TOOL_CALL 事件落审计表（参数由仓储侧脱敏）。
+
+        原实现只有 `POST /tools/{name}/invoke` 直调写审计——agent 循环内的
+        工具调用（含审批通过后实际执行的 dangerous 调用）不落审计（todo
+        审计链）。内存 store 无 audit 接口时静默跳过。
+        """
+        store = self.store
+        if store is None or not hasattr(store, "audit"):
+            return
+        actor = principal.subject if principal is not None else session.subject
+
+        async def sink(event: Any) -> None:
+            if event.type != EventType.TOOL_CALL.value:
+                return
+            with contextlib.suppress(Exception):
+                await store.audit(
+                    actor=actor,
+                    action="tool.invoke",
+                    resource=str(event.data.get("tool", "")),
+                    session_id=session.id,
+                    detail={
+                        "arguments": event.data.get("arguments"),
+                        "tool_call_id": event.data.get("tool_call_id"),
+                        "run_id": run_id,
+                    },
+                )
+
+        emitter.subscribe(sink)
+
     # ───────────────────────── sessions ─────────────────────────
     async def create_session(self, subject: str, agent: str = "general", title: str = "") -> SessionRecord:
         self.agents.get(agent)  # validate
@@ -294,6 +324,7 @@ class AgentRunner:
         loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
         self._attach_fanout(loop.events, run.id)
         effective = principal or Principal.from_roles(session.subject, ["editor"])
+        self._attach_audit(loop.events, run.id, session, effective)
         task = asyncio.create_task(
             self._execute(run, session, loop, spec, effective, content),
             name=f"run:{run.id}",
@@ -570,6 +601,7 @@ class AgentRunner:
             deadline=time.monotonic() + self.max_seconds_per_run,
         )
         principal = Principal.from_roles(session.subject, ["editor"])
+        self._attach_audit(loop.events, run.id, session, principal)
 
         if decision == "approve":
             # Execute the pending call now (approved), then continue the loop.
