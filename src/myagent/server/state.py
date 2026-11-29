@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..config import Settings
@@ -107,7 +108,7 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
         settings=settings,
         router=router,
         registry=registry,
-        agents=build_registry(),
+        agents=build_registry(assets_path=Path("prompts") / "agents.yaml"),
         authenticator=Authenticator(settings.auth),
         embedder=embedder,
         memory=memory,

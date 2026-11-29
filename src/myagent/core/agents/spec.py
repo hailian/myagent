@@ -8,7 +8,12 @@ service, kb_qa, ...) without touching the runtime.
 
 from __future__ import annotations
 
+import logging
+import re
+from pathlib import Path
 from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
 
 from pydantic import BaseModel, Field
 
@@ -104,11 +109,64 @@ REPLAN_PROMPT = """当前计划执行遇到问题。已有结果如下：
 请输出修正后的剩余步骤 JSON（格式同前），未完成的步骤继续，已完成的不要重复。"""
 
 
+class PromptAssets:
+    """agents.yaml persona 资产：按 mtime 缓存，文件更新后自动重读（热加载）。"""
+
+    def __init__(self, path: Path | str | None) -> None:
+        self.path = Path(path) if path else None
+        self._mtime: float | None = None
+        self._data: dict[str, dict[str, Any]] | None = None
+
+    def load(self) -> dict[str, dict[str, Any]]:
+        if self.path is None or not self.path.exists():
+            return {}
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            return {}
+        if self._data is None or self._mtime != mtime:
+            import yaml
+
+            data = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+            agents = data.get("agents", {})
+            self._data = {name: spec for name, spec in agents.items() if isinstance(spec, dict)}
+            self._mtime = mtime
+            logger.info("loaded prompt assets: %s (%d agents)", self.path, len(self._data))
+        return self._data
+
+
 class AgentRegistry:
-    def __init__(self, specs: dict[str, AgentSpec] | None = None) -> None:
+    def __init__(self, specs: dict[str, AgentSpec] | None = None, *, assets: PromptAssets | None = None) -> None:
         self._specs: dict[str, AgentSpec] = {}
         for name, spec in (specs or {}).items():
             self.register(spec if spec.name == name else spec.merged(name=name))
+        self._assets = assets
+        self.apply_assets()
+
+    def apply_assets(self) -> None:
+        """把 agents.yaml 的 persona 覆盖到已注册 spec 上（热加载入口）。"""
+        if self._assets is None:
+            return
+        for name, asset in self._assets.load().items():
+            if name in self._specs:
+                self._specs[name] = self.apply_asset_fields(self._specs[name], asset)
+
+    @staticmethod
+    def apply_asset_fields(spec: AgentSpec, asset: dict[str, Any]) -> AgentSpec:
+        allowed = {
+            key: asset[key]
+            for key in ("system_prompt", "description", "output_style", "max_steps", "use_knowledge", "use_memory", "subagents", "tools")
+            if key in asset
+        }
+        return spec.merged(**allowed) if allowed else spec
+
+    def refresh_assets(self) -> int:
+        """显式触发热加载（API 管理端点/文件监听调用）。返回更新的 agent 数。"""
+        if self._assets is None:
+            return 0
+        before = {name: spec.model_dump() for name, spec in self._specs.items()}
+        self.apply_assets()
+        return sum(1 for name, spec in self._specs.items() if before.get(name) != spec.model_dump())
 
     def register(self, spec: AgentSpec, *, replace: bool = True) -> AgentSpec:
         if spec.name in self._specs and not replace:
@@ -175,14 +233,16 @@ class AgentRegistry:
         return self
 
 
-def build_registry(overrides: list[dict[str, Any]] | None = None) -> AgentRegistry:
-    registry = AgentRegistry().defaults()
+def build_registry(overrides: list[dict[str, Any]] | None = None, *, assets_path: Path | str | None = None) -> AgentRegistry:
+    registry = AgentRegistry(assets=PromptAssets(assets_path))
+    registry.defaults()
     for override in overrides or []:
         name = override["name"]
         base = (
             registry.get(name).merged(**{k: v for k, v in override.items() if k != "name"}) if name in registry.names() else None
         )
         registry.register(base or AgentSpec.model_validate(override))
+    registry.apply_assets()  # 资产覆盖在 overrides 之后（资产优先级更高）
     return registry
 
 

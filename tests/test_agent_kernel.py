@@ -476,6 +476,24 @@ async def test_supervisor_fanout_single_failure_does_not_break_batch(settings):
     assert "订单已发货" in run.output
 
 
+def test_prompt_assets_hot_reload(tmp_path: Path):
+    """agents.yaml 资产覆盖 spec；refresh_assets 重读文件内容。"""
+    import yaml
+
+    from myagent.core.agents.spec import PromptAssets, build_registry
+
+    asset_path = tmp_path / "agents.yaml"
+    asset_path.write_text(yaml.safe_dump({"agents": {"kb_qa": {"system_prompt": "V1 提示词"}}}), encoding="utf-8")
+    registry = build_registry(assets_path=asset_path)
+    assert "V1 提示词" in registry.get("kb_qa").system_prompt
+
+    # 热加载：改文件 → refresh_assets → 生效；其他 agent 不受影响
+    asset_path.write_text(yaml.safe_dump({"agents": {"kb_qa": {"system_prompt": "V2 提示词"}}}), encoding="utf-8")
+    updated = registry.refresh_assets()
+    assert updated >= 1 and "V2 提示词" in registry.get("kb_qa").system_prompt
+    assert "你是企业智能客服" in registry.get("customer_service").system_prompt
+
+
 def test_registry_defaults_cover_personas():
     registry = build_registry()
     for name in ("general", "customer_service", "kb_qa", "data_analyst", "office", "supervisor"):

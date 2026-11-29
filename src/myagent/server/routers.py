@@ -554,6 +554,14 @@ async def audit_purge(state: StateDep, principal: PrincipalDep):
     return {"report": report}
 
 
+@admin_router.post("/agents/refresh-assets")
+async def agents_refresh_assets(state: StateDep, principal: PrincipalDep):
+    """显式触发热加载：重读 prompts/agents.yaml 并覆盖已注册 spec。"""
+    require(principal, "agent:write")
+    updated = state.services.agents.refresh_assets()
+    return {"updated": updated, "agents": state.services.agents.names()}
+
+
 @admin_router.get("/mcp")
 async def mcp_status(state: StateDep, principal: PrincipalDep):
     require(principal, "mcp:use")
