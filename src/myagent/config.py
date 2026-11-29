@@ -62,6 +62,7 @@ class ModelSpec(BaseModel):
     pricing: Pricing | None = None
     params: dict[str, Any] = Field(default_factory=dict)  # temperature, top_p, extra_body...
     timeout: float | None = None
+    stream_idle_timeout: float | None = 120.0  # None 关闭流式 idle 超时
     max_retries: int | None = None
     stream_usage: bool | None = None
     fallbacks: list[str] = Field(default_factory=list)
@@ -75,6 +76,7 @@ class LLMSettings(BaseModel):
     temperature: float = 0.3
     max_tokens: int = 4096
     timeout: float = 120.0
+    stream_idle_timeout: float | None = 120.0  # 流式相邻 chunk 间的最大等待；None 关闭
     max_retries: int = 2
     stream_usage: bool = True
     extra_body: dict[str, Any] = Field(default_factory=dict)
@@ -426,6 +428,7 @@ class Settings(BaseSettings):
                     **({"extra_body": llm.extra_body} if llm.extra_body else {}),
                 },
                 timeout=llm.timeout,
+                stream_idle_timeout=llm.stream_idle_timeout,
                 max_retries=llm.max_retries,
                 stream_usage=llm.stream_usage,
             )

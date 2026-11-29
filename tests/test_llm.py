@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 
 import httpx2
@@ -23,7 +24,7 @@ from myagent.core.llm.fake import DemoLLM, ScriptedLLM, turn
 from myagent.core.llm.openai_compat import LLMUnsupportedParamError, OpenAICompatLLM, classify_provider_error
 from myagent.core.llm.pricing import Pricing, lookup_pricing
 from myagent.core.llm.resilient import CircuitBreaker, ResilientLLM, RetryPolicy, is_retryable
-from myagent.core.llm.router import ModelRouter, RouteHint
+from myagent.core.llm.router import ModelRouter, RouteHint, build_llm
 from myagent.core.types import Message, Role, ToolCall, tool_message, user_message
 from myagent.errors import (
     LLMContextLengthError,
@@ -356,6 +357,53 @@ async def test_consumer_abort_does_not_trip_the_breaker():
     assert inner.circuit_breaker.state == "closed"
     received = [chunk.delta_content async for chunk in llm.stream([user_message("q")])]
     assert received == ["a", "b", "c"]
+
+
+class _HangAfterFirst(BaseLLM):
+    kind = "hang"
+
+    def __init__(self) -> None:
+        super().__init__(model="hang")
+        self.calls = 0
+
+    async def stream(self, messages, params=None):  # type: ignore[override]
+        self.calls += 1
+        yield LLMChunk(delta_content="first")
+        await asyncio.sleep(5)  # 首包后 provider 挂起
+        yield LLMChunk(delta_content="never")  # pragma: no cover
+
+
+async def test_stream_idle_timeout_fails_mid_stream_and_counts_as_fault():
+    """首包之后 provider 挂起：idle 超时把流按 mid_stream 失败收口，不再无限悬挂 run。"""
+    inner = _HangAfterFirst()
+    llm = ResilientLLM(inner, retry=_fast_retry(), stream_idle_timeout=0.05)
+    received = []
+    with pytest.raises(LLMError) as info:
+        async for chunk in llm.stream([user_message("q")]):
+            received.append(chunk.delta_content)
+    assert received == ["first"] and inner.calls == 1
+    assert info.value.details["mid_stream"] is True
+    assert "idle" in info.value.message
+    assert inner.circuit_breaker.failures == 1  # 挂起属于提供方故障，计入熔断
+    assert inner.circuit_breaker.state == "closed"  # 未达阈值，不误开
+
+
+async def test_stream_idle_timeout_disabled_by_default():
+    """未配置 idle 超时时行为不变（None = 不限制），由外部超时/断连兜底。"""
+    inner = _HangAfterFirst()
+    llm = ResilientLLM(inner, retry=_fast_retry())
+    gen = llm.stream([user_message("q")])
+    assert (await gen.__anext__()).delta_content == "first"
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(gen.__anext__(), 0.3)
+    await gen.aclose()
+
+
+def test_build_llm_wires_stream_idle_timeout():
+    spec = ModelSpec(name="x", model="m", stream_idle_timeout=7.5)
+    llm = build_llm(spec)
+    assert llm.stream_idle_timeout == 7.5
+    assert build_llm(ModelSpec(name="y", model="m")).stream_idle_timeout == 120.0  # 默认值
 
 
 # ───────────────────────── routing ─────────────────────────

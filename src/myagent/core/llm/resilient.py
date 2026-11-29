@@ -8,6 +8,10 @@ Deliberate design points:
 * **Streams retry only before the first chunk.** Once a token has been shown to
   the user a replay would duplicate output, so mid-stream failures are raised
   (the caller decides whether to degrade the answer).
+* **Mid-stream stalls are bounded.** Each chunk wait is capped by
+  ``stream_idle_timeout`` (``None`` disables): a provider that hangs after the
+  first chunk fails the stream with a ``mid_stream`` marker instead of hanging
+  the run until a client disconnects. A stall counts as a provider fault.
 * **Fallbacks are last resort.** Each fallback model gets a single attempt so a
   run cannot multiply latency across an outage.
 """
@@ -124,6 +128,7 @@ class ResilientLLM(BaseLLM):
         fallbacks: Sequence[BaseLLM] = (),
         retry: RetryPolicy | None = None,
         timeout: float | None = None,
+        stream_idle_timeout: float | None = None,
         metrics: Any | None = None,
         on_event: EventCallback | None = None,
     ) -> None:
@@ -140,6 +145,7 @@ class ResilientLLM(BaseLLM):
         self.fallbacks = list(fallbacks)
         self.retry = retry or RetryPolicy()
         self.timeout = timeout
+        self.stream_idle_timeout = stream_idle_timeout
         self.metrics = metrics
         self.on_event = on_event
         self.provider = getattr(inner, "provider", inner.kind)
@@ -290,15 +296,32 @@ class ResilientLLM(BaseLLM):
                 if first is not None:
                     accumulator.add(first)
                     yield first
-                async for chunk in source:
+                # 首包之后逐 chunk 设 idle 超时：provider 挂起不再无限悬挂 run
+                #（TimeoutError 落入下方 except Exception，按 mid_stream 失败收口）。
+                while True:
+                    try:
+                        async with asyncio.timeout(self.stream_idle_timeout):
+                            chunk = await source.__anext__()
+                    except StopAsyncIteration:
+                        break
                     accumulator.add(chunk)
                     yield chunk
                 completed = True
             except (asyncio.CancelledError, GeneratorExit):
                 # 消费者放弃（用户"停止"/SSE 断开）不是提供方故障，不计入熔断
                 # 失败——否则几次主动取消就会误开熔断器把模型判为不可用。
+                # idle 超时表现为 TimeoutError 而非 CancelledError，不会被误归入此处。
                 aborted = True
                 raise
+            except TimeoutError as exc:
+                # idle 超时（provider 首包后挂起）也是提供方故障：计入熔断并按
+                # mid_stream 上抛，让调用方决定降级。
+                failed = True
+                breaker.record_failure()
+                self._record(llm, "error", started)
+                error = LLMError(f"stream idle timeout: no chunk within {self.stream_idle_timeout:.0f}s", retryable=False)
+                error.details = {**(error.details or {}), "mid_stream": True, "model": llm.model}
+                raise error from exc
             except Exception as exc:  # noqa: BLE001 - normalized below
                 failed = True
                 breaker.record_failure()

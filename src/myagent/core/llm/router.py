@@ -65,9 +65,15 @@ def build_llm(
         max_tokens_field=max_tokens_field,
     )
     attempts = max(1, (spec.max_retries if spec.max_retries is not None else 2) + 1)
+    stream_idle_timeout = getattr(spec, "stream_idle_timeout", None)
     if not fallback_specs:
         return ResilientLLM(
-            inner, retry=RetryPolicy(max_attempts=attempts), timeout=spec.timeout or 120.0, metrics=metrics, on_event=on_event
+            inner,
+            retry=RetryPolicy(max_attempts=attempts),
+            timeout=spec.timeout or 120.0,
+            stream_idle_timeout=stream_idle_timeout,
+            metrics=metrics,
+            on_event=on_event,
         )
     fallbacks = [build_llm(fallback) for fallback in fallback_specs]
     return ResilientLLM(
@@ -75,6 +81,7 @@ def build_llm(
         fallbacks=fallbacks,
         retry=RetryPolicy(max_attempts=attempts),
         timeout=spec.timeout or 120.0,
+        stream_idle_timeout=stream_idle_timeout,
         metrics=metrics,
         on_event=on_event,
     )
