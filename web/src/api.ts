@@ -150,6 +150,19 @@ export const api = {
   tools: () => request<{ tools: ToolInfo[] }>("/api/v1/tools"),
   agents: () => request<{ agents: AgentInfo[] }>("/api/v1/agents"),
   evals: () => request<{ runs: Record<string, unknown>[] }>("/api/v1/evals"),
+  evalResults: (evalId: string) =>
+    request<{ results: { case_id: string; passed: boolean; scores: Record<string, unknown>; output: string; latency_ms: number; cost_usd: number }[] }>(
+      `/api/v1/evals/${evalId}`,
+    ),
+  evalCompare: (current: string, baseline: string) =>
+    request<{ comparison: Record<string, unknown> }>(
+      `/api/v1/evals/compare?current=${encodeURIComponent(current)}&baseline=${encodeURIComponent(baseline)}`,
+    ),
+  renameSession: (id: string, title: string) =>
+    request<{ session: SessionInfo }>(`/api/v1/sessions/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
   runEval: (dataset: string, useJudge: boolean) =>
     request<{ report: EvalReport }>("/api/v1/evals/run", {
       method: "POST",

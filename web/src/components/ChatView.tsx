@@ -167,6 +167,14 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     }, 800);
   };
 
+  const renameSession = async (id: string) => {
+    const title = prompt("新的会话标题：");
+    if (!title || !title.trim()) return;
+    await api.renameSession(id, title.trim()).catch((err) => setError(String(err)));
+    refreshSessions();
+    if (activeId === id) openSession(id);
+  };
+
   const newSession = async () => {
     const { session } = await api.createSession(agent, "新会话");
     await refreshSessions();
@@ -205,15 +213,26 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
             <div className="session-title">{session.title || "(无标题)"}</div>
             <div className="session-meta">
               {session.agent} · {session.message_count} 条 · {new Date(session.updated_at * 1000).toLocaleTimeString()}
-              <a
-                style={{ float: "right", color: "var(--red)", cursor: "pointer" }}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  removeSession(session.id);
-                }}
-              >
-                删
-              </a>
+              <span style={{ float: "right" }}>
+                <a
+                  style={{ color: "var(--accent)", cursor: "pointer", marginRight: 6 }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    renameSession(session.id);
+                  }}
+                >
+                  改名
+                </a>
+                <a
+                  style={{ color: "var(--red)", cursor: "pointer" }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    removeSession(session.id);
+                  }}
+                >
+                  删
+                </a>
+              </span>
             </div>
           </div>
         ))}
@@ -242,6 +261,10 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
               content={message.content}
               reasoning={message.reasoning || undefined}
               agentTag={message.agent || undefined}
+              toolName={message.tool_calls?.[0]?.name}
+              toolArgs={
+                message.role === "tool" ? undefined : message.tool_calls ? JSON.stringify(message.tool_calls.map((c) => c.arguments)) : undefined
+              }
             />
           ))}
           {live.map((message, index) => (
@@ -302,9 +325,9 @@ function MessageBubble(props: {
 }) {
   if (props.role === "tool") {
     return (
-      <div className={`tool-card ${props.toolOk === undefined ? "" : props.toolOk ? "ok" : "error"}`}>
-        <span className="tool-name">🔧 {props.toolName}</span>{" "}
-        <span className="tool-args">{props.toolArgs}</span>
+      <div className={`tool-card ${props.toolOk === undefined ? "ok" : props.toolOk ? "ok" : "error"}`}>
+        <span className="tool-name">🔧 {props.toolName || "工具调用"}</span>{" "}
+        {props.toolArgs && <span className="tool-args">{props.toolArgs}</span>}
         {props.content && (
           <pre style={{ margin: "6px 0 0", whiteSpace: "pre-wrap", maxHeight: 160, overflow: "auto", fontSize: 11 }}>
             {props.content}
