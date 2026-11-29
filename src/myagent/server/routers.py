@@ -301,7 +301,11 @@ async def decide_approval(run_id: str, body: ApprovalRequest, state: StateDep, p
             "arguments": pending.arguments if pending else None,
         },
     )
-    run = await state.runner.decide_approval(run_id, body.decision, tool_call_id=body.tool_call_id)
+    try:
+        run = await state.runner.decide_approval(run_id, body.decision, tool_call_id=body.tool_call_id)
+    except ValueError as exc:
+        # 并发审批/取消竞争下原子认领失败（list.md 高-3）：409 而非 500
+        raise ConflictError(str(exc)) from exc
     return {"run": _run_public(run)}
 
 

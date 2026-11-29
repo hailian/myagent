@@ -167,6 +167,20 @@ class DatabaseStore(SessionStore):
                 )
             await session.commit()
 
+    async def transition_run_status(self, run_id: str, from_status: str, to_status: str) -> bool:
+        """条件状态迁移（原子，list.md 高-3）：仅当当前状态匹配时更新，返回是否成功。
+
+        审批认领（waiting_approval → running）与停车取消（→ cancelled）用它做
+        互斥：原实现的状态检查在内存、落库在工具执行之后，两个并发审批都能
+        通过检查、危险工具执行两次。
+        """
+        async with self.factory() as session:
+            result = await session.execute(
+                update(RunRow).where(RunRow.id == run_id, RunRow.status == from_status).values(status=to_status)
+            )
+            await session.commit()
+            return bool(result.rowcount)
+
     async def get_run(self, run_id: str) -> RunRecord | None:
         async with self.factory() as session:
             row = (await session.execute(select(RunRow).where(RunRow.id == run_id))).scalar_one_or_none()

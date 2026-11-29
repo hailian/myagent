@@ -540,6 +540,74 @@ async def test_overlapping_runs_do_not_erase_each_other(settings):
     assert stored2 is not None and len(stored2.messages) == len(stored.messages)
 
 
+async def _wait_parked(runner, run_id: str, timeout_s: float = 5.0):
+    import time as _time
+
+    deadline = _time.monotonic() + timeout_s
+    while _time.monotonic() < deadline:
+        run = await runner.get_run(run_id)
+        if run is not None and run.status.value == "waiting_approval":
+            return run
+        await asyncio.sleep(0.02)
+    raise AssertionError("run 未在超时前停车")
+
+
+async def test_double_approval_executes_dangerous_tool_once(settings):
+    """审批原子认领（list.md 高-3）：并发/重复审批只有一个生效，危险工具只执行一次。
+
+    原实现在内存改状态、工具执行之后才落库——两个并发审批请求都能通过
+    waiting_approval 检查，退款会执行两次。
+    """
+    runner, llm = make_kernel(
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]),
+            turn(content="退款已完成。"),
+        ],
+        settings,
+        specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=3)],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款", wait=False)
+    run = await _wait_parked(runner, run.id)
+
+    results = await asyncio.gather(
+        runner.decide_approval(run.id, "approve"),
+        runner.decide_approval(run.id, "approve"),
+        return_exceptions=True,
+    )
+    errors = [r for r in results if isinstance(r, BaseException)]
+    assert len(errors) == 1, f"两次审批应恰好一次失败：{results!r}"
+    assert "not waiting for approval" in str(errors[0])
+
+    for _ in range(100):
+        run = await runner.get_run(run.id)
+        if run is not None and run.status.value not in ("running", "waiting_approval"):
+            break
+        await asyncio.sleep(0.02)
+    assert run is not None and run.status.value == "completed"
+    refund_results = [
+        e for e in run.events if e.type == "tool.result" and e.data.get("tool") == "process_refund"
+    ]
+    assert len(refund_results) == 1, f"危险工具应只执行一次，实际 {len(refund_results)} 次"
+
+
+async def test_parked_cancel_claims_atomically(settings):
+    """停车取消原子认领（list.md 高-3）：重复取消第二次返回 False；取消后 run 为终态。"""
+    runner, llm = make_kernel(
+        [turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]), turn(content="好。")],
+        settings,
+        specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=3)],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款", wait=False)
+    run = await _wait_parked(runner, run.id)
+    assert await runner.request_cancel(run.id) is True
+    cancelled = await runner.get_run(run.id)
+    assert cancelled is not None and cancelled.status.value == "cancelled"
+    assert await runner.request_cancel(run.id) is False  # 已终态，认领失败
+    assert (await runner.get_run(run.id)).status.value == "cancelled"
+
+
 # ───────────────────────── plan-and-execute ─────────────────────────
 PLAN_JSON = json.dumps(
     {

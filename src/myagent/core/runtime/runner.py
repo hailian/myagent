@@ -162,6 +162,17 @@ class SessionStore:
     async def update_run(self, run: RunRecord) -> None:
         self._runs[run.id] = run
 
+    async def transition_run_status(self, run_id: str, from_status: str, to_status: str) -> bool:
+        """条件状态迁移（list.md 高-3）：仅当当前状态匹配时更新，返回是否成功。
+
+        检查与赋值之间无 await，asyncio 单线程下原子；DB 实现用条件 UPDATE。
+        """
+        run = self._runs.get(run_id)
+        if run is None or run.status.value != from_status:
+            return False
+        run.status = RunStatus(to_status)
+        return True
+
     async def get_run(self, run_id: str) -> RunRecord | None:
         return self._runs.get(run_id)
 
@@ -656,6 +667,11 @@ class AgentRunner:
             raise KeyError(f"unknown run '{run_id}'")
         if run.status is not RunStatus.WAITING_APPROVAL or run.pending_call is None:
             raise ValueError(f"run '{run_id}' is not waiting for approval")
+        # 原子认领（list.md 高-3）：仅当仍处 waiting_approval 时置 running。
+        # 原实现在内存改状态、工具执行之后才落库——两个并发审批请求都能通过
+        # 上面的检查，危险工具（退款）会执行两次。
+        if not await self.store.transition_run_status(run.id, RunStatus.WAITING_APPROVAL.value, RunStatus.RUNNING.value):
+            raise ValueError(f"run '{run_id}' is not waiting for approval (claimed by a concurrent request)")
         session = await self.store.get_session(run.session_id)
         if session is None:
             raise KeyError("session vanished")
@@ -796,13 +812,20 @@ class AgentRunner:
         if task is not None and not task.done():
             task.cancel()
             return True
-        run = await self.store.get_run(run_id)
-        if run is not None and run.status is RunStatus.WAITING_APPROVAL:
-            await self._cancel_parked(run)
-            return True
-        return False
+        return await self._cancel_parked(run_id)
 
-    async def _cancel_parked(self, run: RunRecord) -> None:
+    async def _cancel_parked(self, run_id: str) -> bool:
+        """停车 run 取消：原子认领（waiting_approval → cancelled），与并发审批互斥。
+
+        认领失败说明 run 已被审批恢复（running）或已取消/终态化——返回 False，
+        不覆盖任何一方的状态（list.md 高-3：原实现无条件下写入，取消与批准
+        交叠时"已取消"会被审批覆盖、工具照常执行）。
+        """
+        run = await self.store.get_run(run_id)
+        if run is None:
+            return False
+        if not await self.store.transition_run_status(run_id, RunStatus.WAITING_APPROVAL.value, RunStatus.CANCELLED.value):
+            return False
         run.status = RunStatus.CANCELLED
         run.output = "(run cancelled)"
         run.pending_call = None
@@ -812,9 +835,10 @@ class AgentRunner:
         for event in run.events:
             emitter.seq = max(emitter.seq, event.seq)
             emitter.events.append(event)
-        await emitter.emit(EventType.RUN_CANCELLED, {"reason": "cancelled while waiting for approval"})
-        run.events = list(emitter.events)
+        staged = emitter.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while waiting for approval"})
         await self.store.update_run(run)
+        await emitter.flush(staged)
+        return True
 
     async def get_run(self, run_id: str) -> RunRecord | None:
         return await self.store.get_run(run_id)
