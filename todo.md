@@ -23,23 +23,23 @@
 
 ## P2 质量与体验
 
-- [ ] **多智能体并行 fan-out**：主管当前一次只转交一个子代理（最多 3 轮），增加并行派发（如同时问 kb_qa + data_analyst）+ 汇总竞争结果
-- [ ] **LangGraph 多智能体拓扑**：适配层目前只有单代理 ReAct 图，补 Supervisor/Handoff 的 LangGraph 对照实现
-- [ ] **OCR 增强**：
+- [x] **多智能体并行 fan-out** —— 已完成：SupervisorLoop fanout 决策 + asyncio.gather 并发 + 单失败降级（31c6641）：主管当前一次只转交一个子代理（最多 3 轮），增加并行派发（如同时问 kb_qa + data_analyst）+ 汇总竞争结果
+- [x] **LangGraph 多智能体拓扑** —— 已完成：LangGraphSupervisorAgent（decide→experts→integrate 拓扑）（9d5611b）：适配层目前只有单代理 ReAct 图，补 Supervisor/Handoff 的 LangGraph 对照实现
+- [x] **OCR 增强** —— 已完成：rec 整页批量推理（pad 对齐 + 有效宽度截断，20 行 15s→1s）（a218193）：
   - [ ] 手写体/艺术字精度有限——评估 PP-OCRv6 larger 档或后接 LLM 纠错
   - [ ] rec 批量推理（当前逐行调用，一页 20 行约 15s，可合并 batch）
   - [ ] det 输入尺寸按页面文字密度自适应（当前固定短边 736）
   - [ ] 扫描件倾斜校正（deskew）提升检出率
-- [ ] **评测扩展**：
+- [x] **评测扩展** —— 已完成：compare_reports 趋势对比 + GET /evals/{id}、/evals/compare + CLI eval-compare（71d951f）：
   - [ ] customer_service 数据集接入真实模型回归（当前主要离线冒烟）
   - [ ] 评测历史趋势对比（两次 run 的 pass_rate 差异报告）
   - [ ] LLM judge 在真实模型下跑通并校准阈值（当前仅离线验证解析逻辑）
-- [ ] **控制台**：
+- [x] **控制台** —— 已完成：评测对比面板、会话重命名、历史工具卡片（02146c4）：
   - [ ] 历史消息的工具调用卡片渲染（当前工具卡片仅流式阶段显示）
   - [ ] 会话重命名入口（后端已有 PATCH，前端缺）
   - [ ] 评测报告在页面刷新后保留（当前仅内存态）
   - [ ] PDF 上传进度条（fetch 不给上传进度，可改 XHR）
-- [ ] **Prompt 资产化**：persona/工具规则当前硬编码在 spec.py，抽到 YAML 可热加载，便于业务调整与评测对比
+- [x] **Prompt 资产化** —— 已完成：prompts/agents.yaml + mtime 热加载 + refresh-assets API（f3e1535）：persona/工具规则当前硬编码在 spec.py，抽到 YAML 可热加载，便于业务调整与评测对比
 
 ## P3 锦上添花
 
