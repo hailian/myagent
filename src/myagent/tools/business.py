@@ -146,7 +146,7 @@ def create_ticket(subject: str, description: str = "", priority: str = "normal")
     return ToolResult.ok(f"工单 {ticket_id} 已创建（{priority}），人工客服会尽快跟进。", data=ticket)
 
 
-@tool(risk_level=RiskLevel.WRITE, name="send_email", category="office")
+@tool(risk_level=RiskLevel.WRITE, name="send_email", category="office", approval=True)
 def send_email(to: str, subject: str, body: str, ctx: ToolContext = None) -> ToolResult:  # type: ignore[assignment]
     """发送邮件（对外操作，审批后执行）。"""
     if "@" not in to:
@@ -156,7 +156,7 @@ def send_email(to: str, subject: str, body: str, ctx: ToolContext = None) -> Too
     return ToolResult.ok(f"邮件已发送给 {to}：「{draft['subject']}」", data=draft)
 
 
-@tool(risk_level=RiskLevel.WRITE, name="create_calendar_event", category="office")
+@tool(risk_level=RiskLevel.WRITE, name="create_calendar_event", category="office", approval=True)
 def create_calendar_event(title: str, start: str = "", duration_minutes: int = 30, attendees: str = "") -> ToolResult:
     """创建日程。start 用 ISO 时间（如 2024-11-29 14:00）， attendees 用逗号分隔。"""
     event = {

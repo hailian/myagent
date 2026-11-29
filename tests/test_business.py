@@ -133,3 +133,28 @@ def test_seed_demo_sqlite_roundtrip(tmp_path: Path):
     conn.close()
     assert counts == {"products": 6, "orders": 6, "order_items": 7}  # 幂等重播种由 DELETE 保证
     business.seed_demo_sqlite(path)  # 再播种不报错（IF NOT EXISTS + DELETE）
+
+
+async def test_office_write_tools_require_approval(settings):
+    """send_email / create_calendar_event 需人工审批（list.md 中-15）。
+
+    README 声称办公场景"写操作先确认"，但默认策略只拦 dangerous 级——write 级
+    的邮件/日程此前未经确认直接执行（examples/office.py 的审批分支是死代码）。
+    registry.requires_approval 现支持逐工具覆盖（BaseTool.approval=True）。
+    """
+    from myagent.core.tools.base import ApprovalRequired, ToolCall, ToolRegistry
+
+    registry = ToolRegistry(approval_policy="dangerous")
+    registry.register_all(business.business_tools())
+    assert registry.requires_approval(business.send_email) is True
+    assert registry.requires_approval(business.create_calendar_event) is True
+    assert registry.requires_approval(business.create_ticket) is False  # 其他 write 级不受影响
+
+    ctx = _ctx(settings)
+    call = ToolCall(name="send_email", arguments={"to": "a@b.com", "subject": "s", "body": "b"})
+    with pytest.raises(ApprovalRequired):
+        await registry.invoke(call, ctx=ctx)
+    # 审批后（ctx.approved 含该 call id）放行执行
+    ctx.approved.add(call.id)
+    ok = await registry.invoke(call, ctx=ctx)
+    assert ok.success and "已发送" in ok.output

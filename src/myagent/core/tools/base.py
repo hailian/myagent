@@ -111,6 +111,9 @@ class BaseTool(ABC):
     annotations: ToolAnnotations | None = None
     category: str = "general"
     source: str = "builtin"  # builtin | custom | mcp:<server>
+    # 逐工具审批覆盖（list.md 中-15）：True=无论全局策略如何都需人工审批；
+    # None=按 registry.approval_policy 由风险级别决定
+    approval: bool | None = None
 
     def to_openai(self) -> dict[str, Any]:
         return {
@@ -175,6 +178,7 @@ class FunctionTool(BaseTool):
         permissions: Iterable[str] = (),
         annotations: ToolAnnotations | None = None,
         category: str = "custom",
+        approval: bool | None = None,
     ) -> None:
         self.fn = fn
         self.name = name or fn.__name__
@@ -187,6 +191,7 @@ class FunctionTool(BaseTool):
         self.timeout_s = timeout_s if timeout_s is not None else 30.0
         self.risk_level = RiskLevel(risk_level)
         self.required_permissions = tuple(permissions)
+        self.approval = approval
         self.annotations = annotations
         self.category = category
         self.source = "custom" if category == "custom" else "builtin"
@@ -218,6 +223,7 @@ def tool(
     permissions: Iterable[str] = (),
     annotations: ToolAnnotations | None = None,
     category: str = "custom",
+    approval: bool | None = None,
 ) -> Any:
     """Decorator turning a typed function into a :class:`FunctionTool`."""
 
@@ -231,6 +237,7 @@ def tool(
             permissions=permissions,
             annotations=annotations,
             category=category,
+            approval=approval,
         )
 
     return wrap(fn) if fn is not None else wrap
@@ -303,6 +310,8 @@ class ToolRegistry:
         return [item.to_openai() for item in self.visible(principal, names)]
 
     def requires_approval(self, item: BaseTool) -> bool:
+        if item.approval is not None:
+            return item.approval  # 逐工具覆盖优先于全局策略（list.md 中-15）
         level = item.risk_level.value
         if level == "dangerous":
             return self.approval_policy in ("dangerous", "write_and_dangerous")
