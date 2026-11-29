@@ -107,9 +107,7 @@ class DatabaseStore(SessionStore):
             # 前缀一致性检查兜底裁剪/重排等非追加改动（罕见时回退全量重写）。
             existing = (
                 await session.execute(
-                    select(MessageRow.id, MessageRow.idx)
-                    .where(MessageRow.session_id == record.id)
-                    .order_by(MessageRow.idx)
+                    select(MessageRow.id, MessageRow.idx).where(MessageRow.session_id == record.id).order_by(MessageRow.idx)
                 )
             ).all()
             existing_ids = [row.id for row in existing]
@@ -117,11 +115,7 @@ class DatabaseStore(SessionStore):
             if existing_ids == new_ids[: len(existing_ids)]:
                 overlaps = len(existing_ids)
                 # 删除被裁剪的尾部行（如摘要压缩后历史变短）
-                await session.execute(
-                    delete(MessageRow).where(
-                        MessageRow.session_id == record.id, MessageRow.idx >= overlaps
-                    )
-                )
+                await session.execute(delete(MessageRow).where(MessageRow.session_id == record.id, MessageRow.idx >= overlaps))
                 for index in range(overlaps, len(record.messages)):
                     session.add(_message_to_row(record.messages[index], record.id, index))
             else:
@@ -227,14 +221,10 @@ class DatabaseStore(SessionStore):
         audit_cutoff = _time.time() - retention_days * 86400
         event_cutoff = _time.time() - event_retention_days * 86400
         async with self.factory() as session:
-            audit_count = (
-                await session.execute(delete(AuditRow).where(AuditRow.created_at < audit_cutoff))
-            ).rowcount
+            audit_count = (await session.execute(delete(AuditRow).where(AuditRow.created_at < audit_cutoff))).rowcount
             event_count = 0
             if purge_events:
-                event_count = (
-                    await session.execute(delete(RunEventRow).where(RunEventRow.created_at < event_cutoff))
-                ).rowcount
+                event_count = (await session.execute(delete(RunEventRow).where(RunEventRow.created_at < event_cutoff))).rowcount
             await session.commit()
         return {"audit": audit_count or 0, "run_events": event_count or 0}
 
@@ -300,12 +290,10 @@ class DatabaseStore(SessionStore):
         """取回一次评测的逐用例结果（趋势对比用）。"""
         async with self.factory() as session:
             rows = (
-                await session.execute(
-                    select(EvalResultRow)
-                    .where(EvalResultRow.eval_id == eval_id)
-                    .order_by(EvalResultRow.id)
-                )
-            ).scalars().all()
+                (await session.execute(select(EvalResultRow).where(EvalResultRow.eval_id == eval_id).order_by(EvalResultRow.id)))
+                .scalars()
+                .all()
+            )
         return [
             {
                 "case_id": row.case_id,

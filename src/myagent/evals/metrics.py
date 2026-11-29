@@ -181,15 +181,23 @@ def compare_reports(current: dict[str, Any], baseline: dict[str, Any]) -> dict[s
     return {
         "baseline_eval_id": baseline.get("eval_id"),
         "current_eval_id": current.get("eval_id"),
-        "pass_rate": {"current": current.get("pass_rate"), "baseline": baseline.get("pass_rate"), "delta": round(delta_pass_rate, 3)},
-        "avg_latency_ms": {"current": current.get("avg_latency_ms"), "baseline": baseline.get("avg_latency_ms"), "delta": round(delta_latency, 1)},
-        "total_cost_usd": {"current": current.get("total_cost_usd"), "baseline": baseline.get("total_cost_usd"), "delta": round(delta_cost, 6)},
+        "pass_rate": {
+            "current": current.get("pass_rate"),
+            "baseline": baseline.get("pass_rate"),
+            "delta": round(delta_pass_rate, 3),
+        },
+        "avg_latency_ms": {
+            "current": current.get("avg_latency_ms"),
+            "baseline": baseline.get("avg_latency_ms"),
+            "delta": round(delta_latency, 1),
+        },
+        "total_cost_usd": {
+            "current": current.get("total_cost_usd"),
+            "baseline": baseline.get("total_cost_usd"),
+            "delta": round(delta_cost, 6),
+        },
         "transitions": transitions,
-        "verdict": (
-            "improved" if delta_pass_rate > 0 else
-            "regressed" if delta_pass_rate < 0 else
-            "unchanged"
-        ),
+        "verdict": ("improved" if delta_pass_rate > 0 else "regressed" if delta_pass_rate < 0 else "unchanged"),
     }
 
 

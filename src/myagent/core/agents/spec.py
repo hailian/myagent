@@ -12,9 +12,9 @@ import logging
 from pathlib import Path
 from typing import Any, Literal
 
-logger = logging.getLogger(__name__)
-
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 AgentMode = Literal["react", "plan_execute", "supervisor"]
 
@@ -154,7 +154,16 @@ class AgentRegistry:
     def apply_asset_fields(spec: AgentSpec, asset: dict[str, Any]) -> AgentSpec:
         allowed = {
             key: asset[key]
-            for key in ("system_prompt", "description", "output_style", "max_steps", "use_knowledge", "use_memory", "subagents", "tools")
+            for key in (
+                "system_prompt",
+                "description",
+                "output_style",
+                "max_steps",
+                "use_knowledge",
+                "use_memory",
+                "subagents",
+                "tools",
+            )
             if key in asset
         }
         return spec.merged(**allowed) if allowed else spec

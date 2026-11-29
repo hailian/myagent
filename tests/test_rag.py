@@ -46,7 +46,6 @@ def embedder() -> FakeEmbedder:
 
 
 async def _to_thread(fn, *args):  # test-local mirror of service._to_thread
-    import asyncio
 
     return await asyncio.to_thread(fn, *args)
 
@@ -214,8 +213,12 @@ async def test_reembed_mismatched_upgrades_old_vectors(kb: KnowledgeService, tmp
     good_vec = chunks[0].embedding
     # 手工注入一个维度错误的块（模拟旧模型遗留）
     stale = StoredChunk(
-        id=f"{good_id.rsplit(':', 1)[0]}-stale:0", document_id=good_id.rsplit(':', 1)[0],
-        kb="migrate", index=0, text="另一段旧文本", embedding=np.zeros((128,), dtype=np.float32),
+        id=f"{good_id.rsplit(':', 1)[0]}-stale:0",
+        document_id=good_id.rsplit(":", 1)[0],
+        kb="migrate",
+        index=0,
+        text="另一段旧文本",
+        embedding=np.zeros((128,), dtype=np.float32),
     )
     # 用一个独立文档承载 stale 块（避免主键冲突）
     await kb.ingest_text("另一段旧文本", title="旧维度文档", kb="migrate")
@@ -396,18 +399,29 @@ async def test_qdrant_store_interface_parity(tmp_path: Path):
     from myagent.rag.qdrant_store import QdrantVectorStore
 
     store = QdrantVectorStore(":memory:", dim=128)  # 与测试 FakeEmbedder 维度对齐
-    document = await _sync(store.add_document, __import__("myagent.rag.store", fromlist=["Document"]).Document(
-        id="qd-doc1", kb="qtest", title="文档一", source="a.md", chunk_count=1, metadata={"filename": "a.md"},
-    ))
+    document = await _sync(
+        store.add_document,
+        __import__("myagent.rag.store", fromlist=["Document"]).Document(
+            id="qd-doc1",
+            kb="qtest",
+            title="文档一",
+            source="a.md",
+            chunk_count=1,
+            metadata={"filename": "a.md"},
+        ),
+    )
     assert (await _sync(store.get_document, "qd-doc1")).title == "文档一"
     assert len(await _sync(store.list_documents, "qtest")) == 1
-
 
     embedder = FakeEmbedder(128)
     vec = await embedder.embed(["保修 24 个月的内容"])
     chunk = __import__("myagent.rag.store", fromlist=["StoredChunk"]).StoredChunk(
-        id="qd-doc1:0", document_id="qd-doc1", kb="qtest", index=0,
-        text="保修 24 个月的内容", embedding=vec[0],
+        id="qd-doc1:0",
+        document_id="qd-doc1",
+        kb="qtest",
+        index=0,
+        text="保修 24 个月的内容",
+        embedding=vec[0],
     )
     store.add_chunks([chunk])
     loaded = await _sync(store.get_chunk, "qd-doc1:0")
@@ -426,7 +440,7 @@ async def test_qdrant_store_interface_parity(tmp_path: Path):
 
 
 async def _sync(fn, *args):
-    import asyncio
+
     return await asyncio.to_thread(fn, *args) if asyncio.iscoroutinefunction(fn) else fn(*args)
 
 

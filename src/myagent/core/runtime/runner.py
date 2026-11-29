@@ -39,9 +39,10 @@ from ..agents.loops import (
 )
 from ..agents.spec import AgentRegistry, AgentSpec
 
-logger = logging.getLogger(__name__)
 from ..events import AgentEvent, EventEmitter, EventType
 from ..types import Message, Role, ToolCall, tool_message, user_message
+
+logger = logging.getLogger(__name__)
 
 
 class RunStatus(StrEnum):

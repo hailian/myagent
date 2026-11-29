@@ -145,15 +145,23 @@ def test_compare_reports_transitions_and_verdict():
     def report(eval_id, pass_rate, results):
         return {"eval_id": eval_id, "pass_rate": pass_rate, "avg_latency_ms": 100, "total_cost_usd": 0.01, "results": results}
 
-    baseline = report("base", 0.5, [
-        {"case_id": "a", "passed": True},
-        {"case_id": "b", "passed": False},
-    ])
-    current = report("curr", 1.0, [
-        {"case_id": "a", "passed": True},   # still_passing
-        {"case_id": "b", "passed": True},   # fixed
-        {"case_id": "c", "passed": False},  # 新增失败用例（不在基线，不算 regressed）
-    ])
+    baseline = report(
+        "base",
+        0.5,
+        [
+            {"case_id": "a", "passed": True},
+            {"case_id": "b", "passed": False},
+        ],
+    )
+    current = report(
+        "curr",
+        1.0,
+        [
+            {"case_id": "a", "passed": True},  # still_passing
+            {"case_id": "b", "passed": True},  # fixed
+            {"case_id": "c", "passed": False},  # 新增失败用例（不在基线，不算 regressed）
+        ],
+    )
     comparison = compare_reports(current, baseline)
     assert comparison["verdict"] == "improved"
     assert comparison["pass_rate"]["delta"] == pytest.approx(0.5)
@@ -171,21 +179,33 @@ def test_compare_reports_transitions_and_verdict():
 async def test_eval_results_roundtrip_and_compare(tmp_path: Path):
     """两次评测入库 → get_eval_results → compare_reports 迁移正确。"""
     settings = Settings(
-        environment="test", data_dir=tmp_path / "data",
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'eval.db'}", _env_file=None,
+        environment="test",
+        data_dir=tmp_path / "data",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'eval.db'}",
+        _env_file=None,
     )
     settings.ensure_dirs()
     engine = make_engine(settings.database_url)
     await init_db(engine)
     store = DatabaseStore(make_session_factory(engine))
-    await store.save_eval_results("eval_old", "smoke", "general", [
-        {"case_id": "c1", "passed": False, "scores": {}, "output": "x", "latency_ms": 50, "cost_usd": 0.001},
-        {"case_id": "c2", "passed": True, "scores": {}, "output": "y", "latency_ms": 50, "cost_usd": 0.001},
-    ])
-    await store.save_eval_results("eval_new", "smoke", "general", [
-        {"case_id": "c1", "passed": True, "scores": {}, "output": "x", "latency_ms": 40, "cost_usd": 0.001},
-        {"case_id": "c2", "passed": True, "scores": {}, "output": "y", "latency_ms": 60, "cost_usd": 0.001},
-    ])
+    await store.save_eval_results(
+        "eval_old",
+        "smoke",
+        "general",
+        [
+            {"case_id": "c1", "passed": False, "scores": {}, "output": "x", "latency_ms": 50, "cost_usd": 0.001},
+            {"case_id": "c2", "passed": True, "scores": {}, "output": "y", "latency_ms": 50, "cost_usd": 0.001},
+        ],
+    )
+    await store.save_eval_results(
+        "eval_new",
+        "smoke",
+        "general",
+        [
+            {"case_id": "c1", "passed": True, "scores": {}, "output": "x", "latency_ms": 40, "cost_usd": 0.001},
+            {"case_id": "c2", "passed": True, "scores": {}, "output": "y", "latency_ms": 60, "cost_usd": 0.001},
+        ],
+    )
     current = await store.get_eval_results("eval_new")
     baseline = await store.get_eval_results("eval_old")
     assert len(current) == 2 and len(baseline) == 2
@@ -194,7 +214,9 @@ async def test_eval_results_roundtrip_and_compare(tmp_path: Path):
         cases = len(results)
         passed = sum(1 for r in results if r["passed"])
         return {
-            "eval_id": eval_id, "cases": cases, "passed": passed,
+            "eval_id": eval_id,
+            "cases": cases,
+            "passed": passed,
             "pass_rate": round(passed / cases, 3) if cases else 0.0,
             "avg_latency_ms": sum(r["latency_ms"] for r in results) / cases if cases else 0,
             "total_cost_usd": sum(r["cost_usd"] for r in results),
@@ -229,29 +251,42 @@ async def test_langgraph_supervisor_topology(tmp_path: Path):
     registry = ToolRegistry(approval_policy="never")
     registry.register(calculator)
     # 决策轮序列：fanout → （专家各自 ReAct：kb 两轮 / cs 两轮）→ 整合
-    llm = ScriptedLLM([
-        turn(content=jsonlib.dumps({"fanout": [
-            {"agent": "kb_qa", "instruction": "查退货政策"},
-            {"agent": "customer_service", "instruction": "查订单"},
-        ]}, ensure_ascii=False)),
-        turn(content="政策：7 天无理由退货。"),   # kb_qa（无工具直接答）
-        turn(content="订单已发货。"),             # customer_service
-        turn(content="政策允许退货，订单已发货。"),  # 整合
-    ])
+    llm = ScriptedLLM(
+        [
+            turn(
+                content=jsonlib.dumps(
+                    {
+                        "fanout": [
+                            {"agent": "kb_qa", "instruction": "查退货政策"},
+                            {"agent": "customer_service", "instruction": "查订单"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            ),
+            turn(content="政策：7 天无理由退货。"),  # kb_qa（无工具直接答）
+            turn(content="订单已发货。"),  # customer_service
+            turn(content="政策允许退货，订单已发货。"),  # 整合
+        ]
+    )
 
     class RouterStub:
         def select(self, hint=None, tier=None, model=None):  # noqa: ANN001, ANN202
             return NS(llm=llm, model="scripted", tier="medium", reason="stub", estimated_cost=0.0)
 
     services = LoopServices(
-        router=RouterStub(), registry=registry, context_builder=ContextBuilder(max_input_tokens=8000),
-        settings=NS(agent=AgentSettings()), container=NS(workspace_for=lambda s: tmp_path / "ws"),
+        router=RouterStub(),
+        registry=registry,
+        context_builder=ContextBuilder(max_input_tokens=8000),
+        settings=NS(agent=AgentSettings()),
+        container=NS(workspace_for=lambda s: tmp_path / "ws"),
     )
     sup = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"])
     kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=2)
     cs = AgentSpec(name="customer_service", mode="react", system_prompt="客服助手", max_steps=2)
-    agent = LangGraphSupervisorAgent(services, sup, {"kb_qa": kb, "customer_service": cs},
-                                     principal=Principal.from_roles("lg", ["editor"]))
+    agent = LangGraphSupervisorAgent(
+        services, sup, {"kb_qa": kb, "customer_service": cs}, principal=Principal.from_roles("lg", ["editor"])
+    )
     result = await agent.run("退货政策？订单呢？")
     assert "退货" in result["output"] and "发货" in result["output"]
     assert {h["to"] for h in result["handoffs"]} == {"kb_qa", "customer_service"}

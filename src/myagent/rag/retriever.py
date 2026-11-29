@@ -183,7 +183,8 @@ class HybridRetriever:
             logger.warning(
                 "skipping %d chunk(s) embedded with a different model (dim != %d); "
                 "re-ingest the affected documents to restore vector recall",
-                mismatched, expected_dim,
+                mismatched,
+                expected_dim,
             )
         embedded = [chunk for chunk in embedded if int(chunk.embedding.shape[0]) == expected_dim]
         if embedded:

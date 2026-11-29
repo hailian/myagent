@@ -321,8 +321,7 @@ class Settings(BaseSettings):
                 raise ValueError("refusing to start in production with debug=true")
             if "*" in self.cors_origins:
                 raise ValueError(
-                    "refusing to start in production with CORS allow-all; "
-                    "set MYAGENT_CORS_ORIGINS to an explicit origin list"
+                    "refusing to start in production with CORS allow-all; set MYAGENT_CORS_ORIGINS to an explicit origin list"
                 )
             if self.audit.enabled is False:
                 raise ValueError("refusing to start in production with audit disabled (compliance requirement)")

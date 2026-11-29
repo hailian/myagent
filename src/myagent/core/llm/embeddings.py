@@ -8,9 +8,9 @@ Both are wrapped by ``CachedEmbedder`` (LRU + TTL) at build time.
 from __future__ import annotations
 
 import asyncio
-import threading
 import os
 import re
+import threading
 from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path

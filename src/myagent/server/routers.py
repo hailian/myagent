@@ -166,11 +166,7 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep, requ
     run_id = new_id("run")
     # 并发上限：按非终态 run 数动态判定（不绑 SSE 连接——审批暂停/断线后
     # run 仍占 slot，终态自动释放）
-    active_runs = [
-        r
-        for r in await state.runner.list_runs(session.id)
-        if r.status.value in ("running", "waiting_approval")
-    ]
+    active_runs = [r for r in await state.runner.list_runs(session.id) if r.status.value in ("running", "waiting_approval")]
     if len(active_runs) >= state.settings.rate_limit.max_runs_per_session:
         raise AppError(
             f"该会话已有 {len(active_runs)} 个运行在进行（含等待审批），请先处理或取消",
@@ -419,7 +415,11 @@ async def ingest_file(
     if len(data) > 20_000_000:
         raise AppError("file too large (20MB limit)", status_code=413)
     document = await state.services.knowledge.ingest_bytes(
-        data, file.filename or "upload.txt", kb=kb, title=title, principal=principal,
+        data,
+        file.filename or "upload.txt",
+        kb=kb,
+        title=title,
+        principal=principal,
         replace_existing=replace_existing,
     )
     await state.store.audit(

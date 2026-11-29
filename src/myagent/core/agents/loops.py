@@ -397,7 +397,7 @@ class PlanExecuteLoop(BaseLoop):
             prompt.append(
                 Message(
                     role=Role.USER,
-                    content='上面的输出不是合法的计划 JSON。'
+                    content="上面的输出不是合法的计划 JSON。"
                     '请只输出 JSON，结构：{"steps":[{"id":1,"title":"…","detail":"…"}],"final_answer":"…"}',
                 )
             )
@@ -622,7 +622,7 @@ class SupervisorLoop(BaseLoop):
         )
         system = (
             f"{self.spec.system_prompt or PERSONA_FALLBACK}\n\n可用子代理：\n{roster}\n\n"
-            '请输出 JSON（三选一）：\n'
+            "请输出 JSON（三选一）：\n"
             '1. 单专家顺序转交：{"agent": "子代理名", "instruction": "给它的具体任务"}\n'
             '2. 并行派发（多个专家互不依赖时）：{"fanout": [{"agent": "kb_qa", "instruction": "..."},'
             ' {"agent": "customer_service", "instruction": "..."}]}\n'

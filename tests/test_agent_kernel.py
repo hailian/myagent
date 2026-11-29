@@ -424,16 +424,24 @@ async def test_supervisor_parallel_fanout_runs_all_experts(settings):
     """主管一次并行派发多个专家（asyncio.gather 并发、各自独立会话），全部报告进整合。"""
     kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=3)
     cs = AgentSpec(name="customer_service", mode="react", system_prompt="客服助手", max_steps=3)
-    supervisor = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8)
+    supervisor = AgentSpec(
+        name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8
+    )
     runner, llm = make_kernel(
         [
-            turn(content=json.dumps(
-                {"fanout": [
-                    {"agent": "kb_qa", "instruction": "查退货政策"},
-                    {"agent": "customer_service", "instruction": "查订单状态"},
-                ]}, ensure_ascii=False)),  # 并行派发决策
-            turn(content="政策规定 7 天无理由退货。"),   # kb_qa 报告
-            turn(content="订单已发货。"),               # customer_service 报告
+            turn(
+                content=json.dumps(
+                    {
+                        "fanout": [
+                            {"agent": "kb_qa", "instruction": "查退货政策"},
+                            {"agent": "customer_service", "instruction": "查订单状态"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            ),  # 并行派发决策
+            turn(content="政策规定 7 天无理由退货。"),  # kb_qa 报告
+            turn(content="订单已发货。"),  # customer_service 报告
             turn(content="综合结果：政策允许退货，订单已发货。"),  # 整合（fan-out 就地进入整合，无二次决策）
         ],
         settings,
@@ -454,15 +462,24 @@ async def test_supervisor_fanout_single_failure_does_not_break_batch(settings):
     """fan-out 中单个专家失败：产出错误报告，其余专家与整合不受影响。"""
     boom = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=1)
     cs = AgentSpec(name="customer_service", mode="react", system_prompt="客服助手", max_steps=3)
-    supervisor = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8)
+    supervisor = AgentSpec(
+        name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8
+    )
     runner, llm = make_kernel(
         [
-            turn(content=json.dumps({"fanout": [
-                {"agent": "kb_qa", "instruction": "会失败的任务"},
-                {"agent": "customer_service", "instruction": "查订单 ORD20240001"},
-            ]}, ensure_ascii=False)),
-            turn(error="脚本耗尽（专家内故障）"),              # kb_qa 失败
-            turn(content="订单已发货。"),                     # customer_service 正常
+            turn(
+                content=json.dumps(
+                    {
+                        "fanout": [
+                            {"agent": "kb_qa", "instruction": "会失败的任务"},
+                            {"agent": "customer_service", "instruction": "查订单 ORD20240001"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            ),
+            turn(error="脚本耗尽（专家内故障）"),  # kb_qa 失败
+            turn(content="订单已发货。"),  # customer_service 正常
             turn(content="整合：订单已发货；政策查询暂不可用。"),
         ],
         settings,

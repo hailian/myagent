@@ -322,9 +322,7 @@ class DemoLLM(BaseLLM):
                 whole = "\n".join(m.content for m in messages)
                 blocks = re.findall(r"【(\w+)】([^【]+)", whole)
                 if blocks:
-                    lines = [
-                        (agent, max(block.strip().splitlines(), key=len)) for agent, block in blocks if block.strip()
-                    ]
+                    lines = [(agent, max(block.strip().splitlines(), key=len)) for agent, block in blocks if block.strip()]
                     body = "\n".join(f"[{agent}] {line}" for agent, line in lines)
                     return turn(content="综合专家结果：\n" + body[:800])
                 return turn(content="专家结果为空，无法汇总，请换个问法或转人工。")

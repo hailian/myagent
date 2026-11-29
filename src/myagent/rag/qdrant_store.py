@@ -14,10 +14,8 @@ qdrant-client：
 from __future__ import annotations
 
 import logging
-import time
 import uuid
 from collections import defaultdict
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -39,7 +37,6 @@ class QdrantVectorStore:
 
     def __init__(self, path_or_url: str = ":memory:", *, dim: int = 512) -> None:
         from qdrant_client import QdrantClient
-        from qdrant_client.models import Distance, VectorParams
 
         self._dim_hint = dim
         if path_or_url.startswith(("http://", "https://")):
@@ -66,20 +63,29 @@ class QdrantVectorStore:
 
         self._client.upsert(
             _COLLECTION_DOCS,
-            [PointStruct(id=str(uuid.uuid5(uuid.NAMESPACE_URL, document.id)), vector=[0.0] * 4,
-                         payload={**document.public(), "doc_id": document.id})],
+            [
+                PointStruct(
+                    id=str(uuid.uuid5(uuid.NAMESPACE_URL, document.id)),
+                    vector=[0.0] * 4,
+                    payload={**document.public(), "doc_id": document.id},
+                )
+            ],
         )
         return document
 
     def _doc_from_payload(self, payload: dict[str, Any]) -> Document:
         return Document(
-            id=payload.get("doc_id", ""), kb=payload.get("kb", ""), title=payload.get("title", ""),
-            source=payload.get("source", ""), chunk_count=payload.get("chunk_count", 0),
-            created_at=payload.get("created_at", 0.0), metadata=payload.get("metadata", {}),
+            id=payload.get("doc_id", ""),
+            kb=payload.get("kb", ""),
+            title=payload.get("title", ""),
+            source=payload.get("source", ""),
+            chunk_count=payload.get("chunk_count", 0),
+            created_at=payload.get("created_at", 0.0),
+            metadata=payload.get("metadata", {}),
         )
 
     def get_document(self, document_id: str) -> Document | None:
-        from qdrant_client.models import Filter, FieldCondition, MatchValue
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         points = self._client.scroll(
             _COLLECTION_DOCS,
@@ -89,7 +95,7 @@ class QdrantVectorStore:
         return self._doc_from_payload(points[0].payload) if points else None
 
     def list_documents(self, kb: str | None = None) -> list[Document]:
-        from qdrant_client.models import Filter, FieldCondition, MatchValue
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         flt = Filter(must=[FieldCondition(key="kb", match=MatchValue(value=kb))]) if kb else None
         points, _offset = self._client.scroll(_COLLECTION_DOCS, scroll_filter=flt, limit=1000)
@@ -97,15 +103,20 @@ class QdrantVectorStore:
         return docs
 
     def delete_document(self, document_id: str) -> bool:
-        from qdrant_client.models import Filter, FieldCondition, MatchValue
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         existed = self.get_document(document_id) is not None
-        self._client.delete(_COLLECTION_CHUNKS, points_selector=Filter(must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))]))
-        self._client.delete(_COLLECTION_DOCS, points_selector=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=document_id))]))
+        self._client.delete(
+            _COLLECTION_CHUNKS,
+            points_selector=Filter(must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))]),
+        )
+        self._client.delete(
+            _COLLECTION_DOCS, points_selector=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=document_id))])
+        )
         return existed
 
     def rename_document(self, document_id: str, title: str) -> bool:
-        from qdrant_client.models import Filter, FieldCondition, MatchValue
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         document = self.get_document(document_id)
         if document is None:
@@ -129,51 +140,74 @@ class QdrantVectorStore:
         points = []
         for chunk in chunks:
             vector = chunk.embedding if chunk.embedding is not None else [0.0] * self._chunk_dim
-            points.append(PointStruct(
-                id=str(uuid.uuid5(uuid.NAMESPACE_URL, chunk.id)),
-                vector=[float(v) for v in np.asarray(vector, dtype=np.float32)],
-                payload={
-                    "chunk_id": chunk.id, "document_id": chunk.document_id, "kb": chunk.kb,
-                    "idx": chunk.index, "text": chunk.text, "page": chunk.page, "heading": chunk.heading,
-                },
-            ))
+            points.append(
+                PointStruct(
+                    id=str(uuid.uuid5(uuid.NAMESPACE_URL, chunk.id)),
+                    vector=[float(v) for v in np.asarray(vector, dtype=np.float32)],
+                    payload={
+                        "chunk_id": chunk.id,
+                        "document_id": chunk.document_id,
+                        "kb": chunk.kb,
+                        "idx": chunk.index,
+                        "text": chunk.text,
+                        "page": chunk.page,
+                        "heading": chunk.heading,
+                    },
+                )
+            )
         if points:
             self._client.upsert(_COLLECTION_CHUNKS, points)
         return len(chunks)
 
     def all_chunks(self, kb: str | None = None) -> list[StoredChunk]:
-        from qdrant_client.models import Filter, FieldCondition, MatchValue
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         flt = Filter(must=[FieldCondition(key="kb", match=MatchValue(value=kb))]) if kb else None
         chunks, _offset = self._client.scroll(_COLLECTION_CHUNKS, scroll_filter=flt, limit=10000, with_vectors=True)
         out = []
         for point in chunks:
             payload = point.payload
-            vector = np.asarray(point.vector.get("default") if isinstance(point.vector, dict) else point.vector, dtype=np.float32) if point.vector else None
-            out.append(StoredChunk(
-                id=payload.get("chunk_id", ""), document_id=payload.get("document_id", ""), kb=payload.get("kb", ""),
-                index=payload.get("idx", 0), text=payload.get("text", ""), embedding=vector,
-                page=payload.get("page"), heading=payload.get("heading", ""),
-            ))
+            vector = (
+                np.asarray(point.vector.get("default") if isinstance(point.vector, dict) else point.vector, dtype=np.float32)
+                if point.vector
+                else None
+            )
+            out.append(
+                StoredChunk(
+                    id=payload.get("chunk_id", ""),
+                    document_id=payload.get("document_id", ""),
+                    kb=payload.get("kb", ""),
+                    index=payload.get("idx", 0),
+                    text=payload.get("text", ""),
+                    embedding=vector,
+                    page=payload.get("page"),
+                    heading=payload.get("heading", ""),
+                )
+            )
         return out
 
     def get_chunk(self, chunk_id: str) -> StoredChunk | None:
-        from qdrant_client.models import Filter, FieldCondition, MatchValue
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         points = self._client.scroll(
             _COLLECTION_CHUNKS,
             scroll_filter=Filter(must=[FieldCondition(key="chunk_id", match=MatchValue(value=chunk_id))]),
-            limit=1, with_vectors=True,
+            limit=1,
+            with_vectors=True,
         )[0]
         if not points:
             return None
         payload = points[0].payload
         vector = points[0].vector
         return StoredChunk(
-            id=payload.get("chunk_id", ""), document_id=payload.get("document_id", ""), kb=payload.get("kb", ""),
-            index=payload.get("idx", 0), text=payload.get("text", ""),
+            id=payload.get("chunk_id", ""),
+            document_id=payload.get("document_id", ""),
+            kb=payload.get("kb", ""),
+            index=payload.get("idx", 0),
+            text=payload.get("text", ""),
             embedding=np.asarray(vector, dtype=np.float32) if vector else None,
-            page=payload.get("page"), heading=payload.get("heading", ""),
+            page=payload.get("page"),
+            heading=payload.get("heading", ""),
         )
 
     def update_embedding(self, chunk_id: str, embedding: np.ndarray) -> None:

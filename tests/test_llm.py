@@ -451,6 +451,8 @@ async def test_fake_embedder_deterministic_and_cached():
     assert vectors.shape == (3, 128)
     again = await embedder.embed(["如何申请退款"])
     assert (again[0] == vectors[0]).all() and embedder.hits >= 1
+
+
 async def test_remote_embedder_via_mock_endpoint():
     from myagent.core.llm.embeddings import OpenAICompatEmbedder
 

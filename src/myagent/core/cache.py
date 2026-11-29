@@ -53,7 +53,13 @@ class RedisCacheBackend:
         import pickle
 
         payload = pickle.loads(raw)
-        return CacheEntry(query_hash="", query=payload["query"], embedding=None, answer=payload["answer"], metadata=payload.get("metadata") or {})
+        return CacheEntry(
+            query_hash="",
+            query=payload["query"],
+            embedding=None,
+            answer=payload["answer"],
+            metadata=payload.get("metadata") or {},
+        )
 
     def get(self, key: str) -> CacheEntry | None:
         if not self._available:

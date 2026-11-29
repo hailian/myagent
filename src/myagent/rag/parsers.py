@@ -21,9 +21,7 @@ MAX_DOCUMENT_CHARS = 2_000_000  # ~500K tokens; bigger files should be split ups
 _MARKDOWN_NOISE = re.compile(r"<[^>]+>|\{[^}]{0,80}\}")
 
 
-def parse_file(
-    path: Path | str, ocr: Any | None = None
-) -> tuple[str, list[tuple[int, int, int]] | None]:
+def parse_file(path: Path | str, ocr: Any | None = None) -> tuple[str, list[tuple[int, int, int]] | None]:
     """Parse a file into text plus an optional (start, end, page) offset map.
 
     ``ocr`` is an :class:`~myagent.config.OCRSettings`; when the PDF's text
@@ -46,9 +44,7 @@ def parse_file(
     raise RetrievalError(f"unsupported file type '{suffix}' for knowledge ingestion")
 
 
-def parse_bytes(
-    data: bytes, filename: str, ocr: Any | None = None
-) -> tuple[str, list[tuple[int, int, int]] | None]:
+def parse_bytes(data: bytes, filename: str, ocr: Any | None = None) -> tuple[str, list[tuple[int, int, int]] | None]:
     """Parse uploaded bytes by filename extension (API uploads)."""
     import tempfile
 
@@ -112,9 +108,7 @@ def _parse_pdf_with_ocr(path: Path, ocr: Any) -> tuple[str, list[tuple[int, int,
     try:
         from .ocr_ppocrv6 import get_ocr
     except ImportError as exc:  # pragma: no cover - onnxruntime/pymupdf/cv2 missing
-        raise RetrievalError(
-            "扫描版 PDF 需要 OCR 支持：pip install 'myagent[ocr]'（onnxruntime/pymupdf/opencv）"
-        ) from exc
+        raise RetrievalError("扫描版 PDF 需要 OCR 支持：pip install 'myagent[ocr]'（onnxruntime/pymupdf/opencv）") from exc
     model_dir = getattr(ocr, "model_dir", None) or Path("data/models/ppocrv6")
     pipeline = get_ocr(
         model_dir,

@@ -196,13 +196,13 @@ async def test_runner_exports_otel_spans_on_terminal_state(tmp_path: Path):
 
     from myagent.observability.tracing import OTelBridge
 
-    settings = make_settings(tmp_path) if "make_settings" in dir() else None
-    # make_settings 在 test_api 中，此处手动构造
+
     from myagent.config import Settings
     from myagent.server.state import build_state
 
-    cfg = Settings(environment="test", data_dir=tmp_path / "data",
-                   database_url=f"sqlite+aiosqlite:///{tmp_path / 'otel.db'}", _env_file=None)
+    cfg = Settings(
+        environment="test", data_dir=tmp_path / "data", database_url=f"sqlite+aiosqlite:///{tmp_path / 'otel.db'}", _env_file=None
+    )
     cfg.rate_limit.enabled = False
     cfg.ensure_dirs()
     from myagent.server.state import startup as _startup
@@ -221,7 +221,8 @@ async def test_runner_exports_otel_spans_on_terminal_state(tmp_path: Path):
     names = [span.name for span in spans]
     assert any(n.startswith("agent.run.customer_service") for n in names), names
     tool_spans = [n for n in names if n.startswith("tool.")]
-    assert tool_spans, f"应有工具 span；事件: {[(e.type, e.data.get('tool')) for e in run.events]}"; names
+    assert tool_spans, f"应有工具 span；事件: {[(e.type, e.data.get('tool')) for e in run.events]}"
+    names
 
 
 async def test_cache_invalidate_by_agent():

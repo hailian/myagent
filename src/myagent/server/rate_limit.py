@@ -60,9 +60,7 @@ class RateLimiter:
                 ),
             )
             if not bucket.allow():
-                raise RateLimitedError(
-                    f"请求过于频繁（每分钟上限 {self.settings.requests_per_minute} 次），请稍后再试"
-                )
+                raise RateLimitedError(f"请求过于频繁（每分钟上限 {self.settings.requests_per_minute} 次），请稍后再试")
 
     def check_chat(self, subject: str) -> None:
         """One chat (LLM) request — stricter budget than generic reads."""
@@ -78,9 +76,7 @@ class RateLimiter:
                 ),
             )
             if not bucket.allow():
-                raise RateLimitedError(
-                    f"对话请求过于频繁（每分钟上限 {self.settings.chat_per_minute} 次），请稍后再试"
-                )
+                raise RateLimitedError(f"对话请求过于频繁（每分钟上限 {self.settings.chat_per_minute} 次），请稍后再试")
 
     def snapshot(self) -> dict[str, int]:
         return {"sessions_with_active_runs": len(self._active_runs)}
@@ -120,14 +116,16 @@ class RateLimitASGIMiddleware:
                 self.limiter.check_chat(principal.subject)
         except RateLimitedError as exc:
             body = json.dumps({"error": exc.to_dict()}, ensure_ascii=False).encode("utf-8")
-            await send({
-                "type": "http.response.start",
-                "status": 429,
-                "headers": [
-                    (b"content-type", b"application/json; charset=utf-8"),
-                    (b"content-length", str(len(body)).encode()),
-                ],
-            })
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 429,
+                    "headers": [
+                        (b"content-type", b"application/json; charset=utf-8"),
+                        (b"content-length", str(len(body)).encode()),
+                    ],
+                }
+            )
             await send({"type": "http.response.body", "body": body})
             return
         await self.app(scope, receive, send)

@@ -82,7 +82,7 @@ class LangGraphReActAgent:
         last = state["messages"][-1]
         if not last.tool_calls:
             return {"tool_trace": state.get("tool_trace", [])}
-        ctx = ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
+        ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
         trace: list[dict[str, Any]] = []
         for call in last.tool_calls:
             result = await self.services.registry.invoke(call, ctx=ctx)
@@ -99,7 +99,7 @@ class LangGraphReActAgent:
     # ───────────────────────── public API ─────────────────────────
     async def run(self, user_input: str, *, approved: set[str] | None = None) -> dict[str, Any]:
         """Run to completion; returns the final message and telemetry."""
-        ctx = ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
+        ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
         ctx.approved = approved or set()
         started = time.perf_counter()
         final_state = await self.graph.ainvoke(
@@ -190,7 +190,15 @@ class LangGraphSupervisorAgent:
     supervisor_fanout 节点内部 gather）→ ``integrate`` → END。
     """
 
-    def __init__(self, services: LoopServices, spec: AgentSpec, subagents: dict[str, AgentSpec], *, principal: Principal | None = None, max_handoffs: int = 3) -> None:
+    def __init__(
+        self,
+        services: LoopServices,
+        spec: AgentSpec,
+        subagents: dict[str, AgentSpec],
+        *,
+        principal: Principal | None = None,
+        max_handoffs: int = 3,
+    ) -> None:
         from langgraph.graph import END, StateGraph
 
         if not subagents:
@@ -231,7 +239,9 @@ class LangGraphSupervisorAgent:
         reports = state.get("reports", [])
         goal = state["goal"]
         llm = self.services.router.select().llm
-        roster = "\n".join(f"- {s.name}: {s.description or (s.system_prompt.splitlines() or [''])[0][:60]}" for s in self.subagents.values())
+        roster = "\n".join(
+            f"- {s.name}: {s.description or (s.system_prompt.splitlines() or [''])[0][:60]}" for s in self.subagents.values()
+        )
         system = (
             f"{self.spec.system_prompt or PERSONA_FALLBACK}\n\n可用子代理：\n{roster}\n\n"
             "请输出 JSON（三选一）：\n"
@@ -240,7 +250,10 @@ class LangGraphSupervisorAgent:
             '3. 报告已足够：{"final": true}\n只输出 JSON。'
         )
         conversation = "\n\n".join(f"[{r['agent']} 的报告]\n{truncate_text(r['report'], 600)}" for r in reports) or "（尚无报告）"
-        messages = [Message(role=Role.SYSTEM, content=system), Message(role=Role.USER, content=f"用户请求：{goal}\n\n已收到的报告：\n{conversation}")]
+        messages = [
+            Message(role=Role.SYSTEM, content=system),
+            Message(role=Role.USER, content=f"用户请求：{goal}\n\n已收到的报告：\n{conversation}"),
+        ]
         decision: dict[str, Any] = {"final": True}
         for _attempt in (1, 2):
             message = await llm.chat(messages, ChatParams(temperature=0.2))
@@ -250,7 +263,9 @@ class LangGraphSupervisorAgent:
                     decision = {"final": True}
                     break
                 fanout = data.get("fanout")
-                if isinstance(fanout, list) and any(isinstance(i, dict) and str(i.get("agent", "")) in self.subagents for i in fanout):
+                if isinstance(fanout, list) and any(
+                    isinstance(i, dict) and str(i.get("agent", "")) in self.subagents for i in fanout
+                ):
                     decision = data
                     break
                 if str(data.get("agent", "")) in self.subagents:
@@ -263,10 +278,12 @@ class LangGraphSupervisorAgent:
         decision = state.get("decision", {})
         items = [i for i in decision.get("fanout", []) if isinstance(i, dict) and str(i.get("agent", "")) in self.subagents]
         reports, handoffs = [], []
-        ctx = ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
+        ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
 
         async def run_one(name: str, instruction: str) -> tuple[dict[str, Any], dict[str, Any]]:
-            agent = LangGraphReActAgent(self.services, self.subagents[name], principal=self.principal, max_steps=self.subagents[name].max_steps)
+            agent = LangGraphReActAgent(
+                self.services, self.subagents[name], principal=self.principal, max_steps=self.subagents[name].max_steps
+            )
             result = await agent.run(instruction or state["goal"])
             report = {"agent": name, "report": result["output"], "citations": []}
             handoff = {"to": name, "round": 1, "parallel": True}
@@ -297,7 +314,10 @@ class LangGraphSupervisorAgent:
         reports = state.get("reports", [])
         llm = self.services.router.select().llm
         if not reports:
-            messages = [Message(role=Role.SYSTEM, content=self.spec.system_prompt or PERSONA_FALLBACK), Message(role=Role.USER, content=state["goal"])]
+            messages = [
+                Message(role=Role.SYSTEM, content=self.spec.system_prompt or PERSONA_FALLBACK),
+                Message(role=Role.USER, content=state["goal"]),
+            ]
             response = await llm.chat(messages)
             return {"final": response.content}
         digest = "\n\n".join(f"【{r['agent']}】{r['report']}" for r in reports)

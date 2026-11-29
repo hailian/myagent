@@ -228,7 +228,9 @@ async def cmd_eval_compare(args: argparse.Namespace, settings: Settings) -> int:
         cases = len(results)
         passed = sum(1 for r in results if r["passed"])
         return {
-            "eval_id": eval_id, "cases": cases, "passed": passed,
+            "eval_id": eval_id,
+            "cases": cases,
+            "passed": passed,
             "pass_rate": round(passed / cases, 3) if cases else 0.0,
             "avg_latency_ms": sum(r["latency_ms"] for r in results) / cases if cases else 0,
             "total_cost_usd": sum(r["cost_usd"] for r in results),
@@ -238,8 +240,12 @@ async def cmd_eval_compare(args: argparse.Namespace, settings: Settings) -> int:
     comparison = compare_reports(fake_agg(current_results, args.current), fake_agg(baseline_results, args.baseline))
     verdict = {"improved": "↑ 改善", "regressed": "↓ 退化", "unchanged": "→ 持平"}[comparison["verdict"]]
     print(f"\n对比 {comparison['baseline_eval_id']} → {comparison['current_eval_id']} [{verdict}]")
-    print(f"通过率: {comparison['pass_rate']['baseline']:.0%} → {comparison['pass_rate']['current']:.0%} (Δ{comparison['pass_rate']['delta']:+.1%})")
-    print(f"平均延迟: {comparison['avg_latency_ms']['baseline']:.0f}ms → {comparison['avg_latency_ms']['current']:.0f}ms (Δ{comparison['avg_latency_ms']['delta']:+.0f}ms)")
+    print(
+        f"通过率: {comparison['pass_rate']['baseline']:.0%} → {comparison['pass_rate']['current']:.0%} (Δ{comparison['pass_rate']['delta']:+.1%})"
+    )
+    print(
+        f"平均延迟: {comparison['avg_latency_ms']['baseline']:.0f}ms → {comparison['avg_latency_ms']['current']:.0f}ms (Δ{comparison['avg_latency_ms']['delta']:+.0f}ms)"
+    )
     print(f"成本: ${comparison['total_cost_usd']['baseline']:.4f} → ${comparison['total_cost_usd']['current']:.4f}")
     for key, label in (("fixed", "修复"), ("regressed", "退化"), ("still_failing", "仍失败")):
         if comparison["transitions"][key]:

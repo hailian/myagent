@@ -15,7 +15,9 @@ pytestmark = pytest.mark.asyncio
 
 
 def test_token_bucket_refills_and_blocks():
-    limiter = RateLimiter(type("S", (), {"enabled": True, "requests_per_minute": 6, "chat_per_minute": 2, "max_runs_per_session": 1})())
+    limiter = RateLimiter(
+        type("S", (), {"enabled": True, "requests_per_minute": 6, "chat_per_minute": 2, "max_runs_per_session": 1})()
+    )
     from myagent.errors import RateLimitedError
 
     for _ in range(6):
@@ -27,7 +29,9 @@ def test_token_bucket_refills_and_blocks():
 
 
 def test_chat_budget_is_independent_from_general():
-    limiter = RateLimiter(type("S", (), {"enabled": True, "requests_per_minute": 100, "chat_per_minute": 1, "max_runs_per_session": 1})())
+    limiter = RateLimiter(
+        type("S", (), {"enabled": True, "requests_per_minute": 100, "chat_per_minute": 1, "max_runs_per_session": 1})()
+    )
     limiter.check_chat("alice")
     with pytest.raises(RateLimitedError):
         limiter.check_chat("alice")
@@ -35,7 +39,9 @@ def test_chat_budget_is_independent_from_general():
 
 
 def test_rate_limiter_disabled_short_circuits():
-    limiter = RateLimiter(type("S", (), {"enabled": False, "requests_per_minute": 0, "chat_per_minute": 0, "max_runs_per_session": 1})())
+    limiter = RateLimiter(
+        type("S", (), {"enabled": False, "requests_per_minute": 0, "chat_per_minute": 0, "max_runs_per_session": 1})()
+    )
     for _ in range(200):
         limiter.check_general("alice")
         limiter.check_chat("alice")  # disabled 时不限流
@@ -83,7 +89,11 @@ async def test_chat_concurrent_run_cap_per_session(tmp_path: Path):
                     for line in block.splitlines():
                         if line.startswith("id: "):
                             run_id = line[4:].split(":")[0]
-                    if '"type": "approval.required"' in block.replace("'type': 'approval.required'", '"type": "approval.required"') or "approval.required" in block:
+                    if (
+                        '"type": "approval.required"'
+                        in block.replace("'type': 'approval.required'", '"type": "approval.required"')
+                        or "approval.required" in block
+                    ):
                         break
                 if run_id and "approval.required" in buffer + block:
                     break
