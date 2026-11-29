@@ -8,6 +8,7 @@ service, kb_qa, ...) without touching the runtime.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any, Literal
@@ -109,25 +110,29 @@ REPLAN_PROMPT = """当前计划执行遇到问题。已有结果如下：
 
 
 class PromptAssets:
-    """agents.yaml persona 资产：按 mtime 缓存，文件更新后自动重读（热加载）。"""
+    """agents.yaml persona 资产：按内容指纹缓存，文件更新后自动重读（热加载）。
+
+    指纹用内容哈希而非 mtime+size：同一时钟粒度内的同长度重写（mtime/size 均不变）
+    也能被感知；文件很小，读取开销可忽略，贵的只是 YAML 解析。
+    """
 
     def __init__(self, path: Path | str | None) -> None:
         self.path = Path(path) if path else None
-        self._fingerprint: tuple[int, int] | None = None  # (st_mtime_ns, st_size)
+        self._fingerprint: bytes | None = None  # 文件内容 blake2b 摘要
         self._data: dict[str, dict[str, Any]] | None = None
 
     def load(self) -> dict[str, dict[str, Any]]:
         if self.path is None or not self.path.exists():
             return {}
         try:
-            stat = self.path.stat()
-            fingerprint = (stat.st_mtime_ns, stat.st_size)
+            raw = self.path.read_bytes()
         except OSError:
             return {}
+        fingerprint = hashlib.blake2b(raw, digest_size=16).digest()
         if self._data is None or self._fingerprint != fingerprint:
             import yaml
 
-            data = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+            data = yaml.safe_load(raw.decode("utf-8")) or {}
             agents = data.get("agents", {})
             self._data = {name: spec for name, spec in agents.items() if isinstance(spec, dict)}
             self._fingerprint = fingerprint
