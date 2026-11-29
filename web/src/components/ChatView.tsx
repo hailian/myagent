@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
 import {
   api,
   streamChat,
@@ -9,15 +7,7 @@ import {
   type MessageInfo,
   type SessionInfo,
 } from "../api";
-
-marked.setOptions({ breaks: true, gfm: true });
-
-function renderMarkdown(content: string): string {
-  // img/form 整体剔除：模型/知识库内容里的外域图片是隐私外连向量（todo 控制台残余）
-  return DOMPurify.sanitize(marked.parse(content, { async: false }) as string, {
-    FORBID_TAGS: ["img", "form", "style"],
-  });
-}
+import { renderMarkdown } from "../lib/markdown";
 
 interface ChatMessage {
   role: "user" | "assistant" | "tool";

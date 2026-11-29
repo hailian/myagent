@@ -1,4 +1,4 @@
-.PHONY: install dev test test-offline coverage lint format run demo eval clean web-dev web-build chat
+.PHONY: install dev test test-offline coverage lint format run demo eval clean web-dev web-build web-test web-lint chat
 
 PYTHON ?= .venv/bin/python
 
@@ -32,6 +32,12 @@ web-dev: ## 控制台前端开发模式 (5173, 代理到 8000)
 
 web-build: ## 构建控制台静态资源
 	cd web && npm run build
+
+web-test: ## 控制台前端测试（vitest + jsdom）
+	cd web && npm test
+
+web-lint: ## 控制台前端检查（eslint）
+	cd web && npm run lint
 
 demo: ## 离线一键演示
 	$(PYTHON) -m myagent.cli demo
