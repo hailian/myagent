@@ -584,10 +584,16 @@ class SupervisorLoop(BaseLoop):
             if sub_spec is None:
                 continue
             assignments.append((name, sub_spec, str(item.get("instruction") or "")))
+        instructions = {name: instruction for name, _spec, instruction in assignments}
         for name, _spec, _instruction in assignments:
             await self.events.emit(
                 EventType.HANDOFF,
-                {"to": name, "instruction": truncate_text(next(i for n, _s, i in assignments if n == name) or "", 300), "parallel": True, "round": round_no},
+                {
+                    "to": name,
+                    "instruction": truncate_text(instructions.get(name, ""), 300),
+                    "parallel": True,
+                    "round": round_no,
+                },
             )
         handoffs = [{"to": name, "round": round_no, "parallel": True} for name, _s, _i in assignments]
 
