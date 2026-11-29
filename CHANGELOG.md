@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- 流式路径的成本计价补齐（list.md 高-6）：`Usage.from_openai` 只填 token 不填 cost，而生产路径走流式——`max_cost_per_run` 成本预算对真实 Provider 恒不触发、`run.usage.cost` 与评测 `total_cost_usd` 恒 0（离线 `ScriptedLLM` 自带计价，测试全绿掩盖了缺陷）。现在 provider 流式 usage 落地时即按定价快照计价（`openai_compat.stream`），Provider 不回报 usage 的估算兜底路径同样计价（`loops.call_model`）。测试加强：流式断言从"外部计算正确"收紧为"usage 自带 cost"，新增估算兜底计价用例。
 - 混合检索的 BM25 词法腿接线（list.md 高-8）：KnowledgeService 构造 HybridRetriever 时从不传 `bm25`，检索的词法腿恒为空索引——"BM25+向量 RRF 融合"名存实亡、精确词（订单号/型号/错误码）无法命中、"异维块降级 BM25"实为彻底丢失。现在单库检索传每 KB 索引、跨库检索传全库合并视图（新增 `_ensure_all_index`，入库/删除同步维护）；顺带修复首次入库把新块 df 翻倍的双重 add。回归测试：异维块经词法腿召回、跨库合并视图、同标题替换与删除后的索引一致性。
 - 循环层三项修复真正落地（list.md 高-1：todo.md 原勾选引用的 e1544b5 并不包含 loops.py，属虚假勾选）：ReAct 的记忆/知识召回提升到循环外——每 run 一次替代每步重复检索，citations 不再逐步重复追加；memory/knowledge 裸 except 补 WARNING 日志（检索故障留痕，"严格引用"代理静默无知识作答可排查）；plan_execute 步骤提示词的 `"（无）"` 空进度兜底修复运算符优先级（原 f-string 前缀恒非空，兜底永不触发）。回归测试：召回次数、故障日志、空进度占位符三例。
 - 客服退款链路加固（live-approval-259 事故复盘）：`process_refund` 新增必填 `confirmed_item` 参数（用户明确选定要退的商品名，不得代推断），与订单商品不符时确定性拒绝——「商品不一致」从提示词软约束升级为工具硬防线（通俗叫法按包含关系归一，兼容离线演示模型）；工具描述改为「调用即完成退款，不是提交申请」消除"调用后另有审批"的误读；客服 persona（agents.yaml 与内置默认）补商品不一致拒绝规则、确认语义与 confirmed_item 要求；评测集新增商品不一致拒绝用例；离线演示模型退款 intent 同步传商品词。真实模型回归实测：事故原话两轮均拒绝且不发起退款，商品一致后正常走审批。

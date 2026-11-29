@@ -48,8 +48,9 @@ def make_kernel(
     knowledge: Any | None = None,
     extra_tools: tuple = (),
     max_cost: float = 5.0,
+    pricing: Any | None = None,
 ) -> tuple[AgentRunner, ScriptedLLM]:
-    llm = ScriptedLLM(script, pricing=None)
+    llm = ScriptedLLM(script, pricing=pricing)
     settings.agent.max_cost_per_run = max_cost
 
     def factory(spec, fallbacks, **kwargs):
@@ -448,6 +449,24 @@ async def test_plan_execute_empty_progress_shows_placeholder(settings):
     # 非空进度时正常拼接（兜底不误伤）
     step2_prompt = "\n".join(m["content"] for m in llm.calls[3] if m["role"] == "user")
     assert "步骤1结果：订单已发货。" in step2_prompt and "（无）" not in step2_prompt
+
+
+async def test_usage_estimate_carries_cost(settings):
+    """Provider 不回报 usage 时估算兜底也要计价，成本预算不至于恒 0（list.md 高-6 伴生）。"""
+    from myagent.core.llm.pricing import lookup_pricing
+    from myagent.core.types import Usage
+
+    runner, llm = make_kernel(
+        [turn(content="这是一段足够长的回答，保证估算出的输出 token 大于零。", usage=Usage())],
+        settings,
+        specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=2)],
+        pricing=lookup_pricing("gpt-4o-mini"),
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "你好", wait=True)
+    assert run.status is RunStatus.COMPLETED
+    assert run.usage["cost"] > 0
+    assert run.usage["input_tokens"] > 0 and run.usage["output_tokens"] > 0
 
 
 # ───────────────────────── plan-and-execute ─────────────────────────

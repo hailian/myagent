@@ -166,8 +166,10 @@ class BaseLoop:
         message = accumulator.message(agent=agent_name or self.spec.name)
         message.metadata["usage"] = accumulator_usage
         if accumulator_usage.is_empty():
-            # stream without usage → estimate so budgets still bind
+            # stream without usage → estimate so budgets still bind（含计价：Provider
+            # 不回报 usage 时成本预算也不至于恒 0；pricing 未配置时 cost 为 0）
             estimated = Usage(input_tokens=sum(len(m.content) for m in messages) // 3, output_tokens=len(message.content) // 3)
+            estimated.cost = llm.cost(estimated)
             message.metadata["usage"] = estimated
             budget.add(estimated)
         await self.events.emit(

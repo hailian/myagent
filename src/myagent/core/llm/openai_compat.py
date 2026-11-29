@@ -210,10 +210,16 @@ class OpenAICompatLLM(BaseLLM):
         splitter = ThinkTagSplitter() if self._parse_think_tags else None
         try:
             async for chunk in source:
+                chunk_usage = None
+                if chunk.usage:
+                    # 流式同样计价（list.md 高-6：Usage.from_openai 只填 token 不填 cost，
+                    # 原实现成本预算对真实流式路径恒为 0）
+                    chunk_usage = Usage.from_openai(chunk.usage)
+                    chunk_usage.cost = self.cost(chunk_usage)
                 if not chunk.choices:
                     # Trailing chunk that only carries usage.
-                    if chunk.usage:
-                        yield LLMChunk(usage=Usage.from_openai(chunk.usage), model=chunk.model)
+                    if chunk_usage is not None:
+                        yield LLMChunk(usage=chunk_usage, model=chunk.model)
                     continue
                 choice = chunk.choices[0]
                 delta = choice.delta
@@ -228,7 +234,7 @@ class OpenAICompatLLM(BaseLLM):
                     delta_reasoning=reasoning,
                     tool_calls=tool_deltas,
                     finish_reason=choice.finish_reason,
-                    usage=Usage.from_openai(chunk.usage) if chunk.usage else None,
+                    usage=chunk_usage,
                     model=chunk.model,
                 )
             if splitter:

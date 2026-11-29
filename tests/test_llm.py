@@ -75,6 +75,9 @@ async def test_stream_text_usage_and_cost(mock_llm):
     assert accumulator.finish_reason == "stop"
     assert accumulator.usage.input_tokens == 1000 and accumulator.usage.output_tokens == 500
     assert llm.cost(accumulator.usage) == pytest.approx((1000 * 0.15 + 500 * 0.6) / 1e6)
+    # 流式 usage 自带计价（list.md 高-6：原实现 from_openai 只填 token，成本预算对
+    # 真实流式路径恒 0——旧测试只断言外部计算，测不出该缺陷）
+    assert accumulator.usage.cost == pytest.approx((1000 * 0.15 + 500 * 0.6) / 1e6)
     sent = app.requests[0]
     assert sent["stream"] is True and sent["temperature"] == 0.2 and sent["stream_options"] == {"include_usage": True}
     assert sent["messages"] == [{"role": "user", "content": "hi"}]
