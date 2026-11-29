@@ -21,7 +21,10 @@ services:
         INSTALL_EXTRAS: "rag,data,postgres,redis"
     image: myagent:latest
     ports:
-      - "8000:8000"
+      # 默认只映射到宿主回环（与上方/README 的 127.0.0.1 声明一致）；确需局域网
+      # 访问改回 "8000:8000"，并显式配置强随机 MYAGENT_AUTH__API_KEYS（否则
+      # 启动时会收到弱凭据告警）
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./data:/app/data
     restart: unless-stopped

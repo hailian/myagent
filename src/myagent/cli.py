@@ -120,6 +120,15 @@ async def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
             if spec.key.startswith("dev-"):
                 print(f"[dev] API key '{name}': {spec.key}")
                 print("[dev] 该 key 重启后会变；生产部署请显式配置 MYAGENT_AUTH__API_KEYS")
+    # --host 命令行覆盖后 Settings.host 仍是回环，配置期告警不触发——用生效地址复查
+    # （list.md 高-4：Dockerfile 的 --host 0.0.0.0 路径此前静默）
+    effective_host = args.host or settings.host
+    if weak := settings.weak_admin_key_names(effective_host):
+        print(
+            f"[warn] 监听 {effective_host}（非回环）且使用开发/默认凭据（{', '.join(weak)}）——"
+            "任何能访问该地址的人都可获得这些角色；对外部署请显式配置强随机 MYAGENT_AUTH__API_KEYS",
+            file=sys.stderr,
+        )
     config = uvicorn.Config(
         app, host=args.host or settings.host, port=args.port or settings.port, log_level=settings.log_level.lower()
     )

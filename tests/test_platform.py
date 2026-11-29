@@ -347,6 +347,32 @@ def test_dev_admin_key_is_random_and_host_defaults_loopback(tmp_path: Path):
     assert s1.host == "127.0.0.1"
 
 
+def test_weak_admin_key_warning_covers_fixed_key_and_effective_host(tmp_path: Path):
+    """非回环监听下的弱凭据告警：覆盖 dev- 前缀、固定默认 key 与生效地址（list.md 高-4）。
+
+    原实现只匹配 dev- 前缀且只看 Settings.host——照抄 .env.example 固定 key 或
+    `--host 0.0.0.0`（Settings.host 不变）两种路径都静默。
+    """
+    from myagent.config import Settings
+
+    fixed = {"api_keys": {"admin": {"key": "change-me-admin-key", "subject": "admin", "roles": ["admin"]}}}
+    s = Settings(_env_file=None, data_dir=tmp_path / "w", auth=fixed)
+    assert s.weak_admin_key_names() == []  # 默认回环不告警
+    assert s.weak_admin_key_names("0.0.0.0") == ["admin"]  # 固定 key + 非回环 → 命中
+
+    dev = Settings(_env_file=None, data_dir=tmp_path / "w2")  # admin key 为 dev- 随机
+    assert dev.weak_admin_key_names("0.0.0.0") == ["admin"]
+    assert dev.weak_admin_key_names("127.0.0.1") == []
+    assert dev.weak_admin_key_names("localhost") == []
+
+    strong = {"api_keys": {"prod": {"key": "x" * 32, "subject": "prod", "roles": ["admin"]}}}
+    prod = Settings(_env_file=None, data_dir=tmp_path / "w3", auth=strong)
+    assert prod.weak_admin_key_names("0.0.0.0") == []  # 显式强随机 key 不算弱凭据
+
+    auth_off = Settings(_env_file=None, data_dir=tmp_path / "w4", auth={"enabled": False})
+    assert auth_off.weak_admin_key_names("0.0.0.0") == []  # 网关后部署（认证关闭）不告警
+
+
 def test_fallback_key_pairs_with_vendor_endpoint(monkeypatch, tmp_path: Path):
     """环境变量兜底 key 必须配对厂商端点，不得把 key 发往别的厂商（审计 P1-6）。"""
     from myagent.config import Settings

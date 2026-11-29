@@ -5,6 +5,10 @@
 
 ## [Unreleased]
 
+### Security
+
+- 部署默认值收口（list.md 高-4）：`.env.example` 的固定 admin key 示例改为注释并给出强随机指引——照抄示例即得"读过仓库的人都是 admin"的凭据；compose 端口映射改 `127.0.0.1:8000:8000`（README/注释一直声称回环，映射却绑全部网卡）；弱凭据 + 非回环监听的告警补两个盲区——`--host 0.0.0.0` 命令行覆盖（Settings.host 不感知 CLI 参数，Dockerfile 恰用此路径）与固定弱 key `change-me-admin-key`（原仅匹配 `dev-` 前缀），`Settings.weak_admin_key_names(host)` 供配置期与 CLI 生效地址两处复查（070a76d 之后的 list.md 修复批）。
+
 ### Fixed
 
 - 客服退款链路加固（live-approval-259 事故复盘）：`process_refund` 新增必填 `confirmed_item` 参数（用户明确选定要退的商品名，不得代推断），与订单商品不符时确定性拒绝——「商品不一致」从提示词软约束升级为工具硬防线（通俗叫法按包含关系归一，兼容离线演示模型）；工具描述改为「调用即完成退款，不是提交申请」消除"调用后另有审批"的误读；客服 persona（agents.yaml 与内置默认）补商品不一致拒绝规则、确认语义与 confirmed_item 要求；评测集新增商品不一致拒绝用例；离线演示模型退款 intent 同步传商品词。真实模型回归实测：事故原话两轮均拒绝且不发起退款，商品一致后正常走审批。

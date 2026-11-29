@@ -35,6 +35,12 @@ _KEY_FALLBACKS: dict[str, str | None] = {
     "DASHSCOPE_API_KEY": "https://dashscope.aliyuncs.com/compatible-mode/v1",
 }
 _DEV_ADMIN_KEY = "change-me-admin-key"
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _is_dev_key(key: str) -> bool:
+    """开发/默认凭据：随机 dev key，或源码/.env.example 里可读到的固定弱值。"""
+    return key.startswith("dev-") or key == _DEV_ADMIN_KEY
 
 
 def _default_admin_key() -> str:
@@ -380,17 +386,28 @@ class Settings(BaseSettings):
                     "refusing to start in production with the default sandbox directory; "
                     "set MYAGENT_SANDBOX_DIR to a dedicated volume path"
                 )
-        elif self.auth.enabled and self.host not in ("127.0.0.1", "localhost", "::1"):
-            # 非 production + 自动生成的 dev key + 非回环监听：明确告警（审计 P1-1）
-            auto_keys = [name for name, spec in self.auth.api_keys.items() if spec.key.startswith("dev-")]
-            if auto_keys:
-                logger.warning(
-                    "development 模式监听 %s 且使用自动生成的 dev API key（%s）——仅限本机演示；"
-                    "对外暴露请显式配置 MYAGENT_AUTH__API_KEYS 与监听地址",
-                    self.host,
-                    ", ".join(auto_keys),
-                )
+        elif weak := self.weak_admin_key_names():
+            # 非 production + 开发/默认凭据 + 非回环监听：明确告警（审计 P1-1；
+            # --host 命令行覆盖改由 cli.cmd_serve 用生效地址再查一次——Settings.host
+            # 不感知 CLI 参数，Dockerfile 的 --host 0.0.0.0 路径曾因此不告警）
+            logger.warning(
+                "development 模式监听 %s 且使用开发/默认凭据（%s）——仅限本机演示；"
+                "对外暴露请显式配置强随机 MYAGENT_AUTH__API_KEYS 与监听地址",
+                self.host,
+                ", ".join(weak),
+            )
         return self
+
+    def weak_admin_key_names(self, host: str | None = None) -> list[str]:
+        """绑定到非回环地址时视为"开发凭据"的 API key 名（空列表 = 不告警）。
+
+        host 缺省用 Settings.host；CLI 的 --host 覆盖生效地址后应显式传入，
+        否则 Settings.host 仍是回环、告警不触发（list.md 高-4）。
+        """
+        effective = self.host if host is None else host
+        if not self.auth.enabled or effective in _LOOPBACK_HOSTS:
+            return []
+        return [name for name, spec in self.auth.api_keys.items() if _is_dev_key(spec.key)]
 
     # ───────────────────────── derived values ─────────────────────────
     @property
