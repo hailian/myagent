@@ -480,7 +480,7 @@ def test_prompt_assets_hot_reload(tmp_path: Path):
     """agents.yaml 资产覆盖 spec；refresh_assets 重读文件内容。"""
     import yaml
 
-    from myagent.core.agents.spec import PromptAssets, build_registry
+    from myagent.core.agents.spec import build_registry
 
     asset_path = tmp_path / "agents.yaml"
     asset_path.write_text(yaml.safe_dump({"agents": {"kb_qa": {"system_prompt": "V1 提示词"}}}), encoding="utf-8")
