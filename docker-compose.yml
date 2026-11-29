@@ -1,0 +1,48 @@
+# 零配置一键启动（离线演示模型，无需任何 Key）：
+#   docker compose up -d --build          # http://127.0.0.1:8000
+# 配置注入：把 MYAGENT_* 环境变量写进 .env 后取消 app.env_file 注释，
+# 或 docker compose --env-file .env up -d --build。
+#
+# 可选共享组件按 profile 启动（不会随默认 up 拉起）：
+#   docker compose --profile redis up -d --build     # 共享限流/应答缓存
+#     → app 环境加: MYAGENT_RATE_LIMIT__REDIS_URL=redis://redis:6379/0
+#                   MYAGENT_CACHE__REDIS_URL=redis://redis:6379/0
+#   docker compose --profile postgres up -d --build  # 生产数据库
+#     → app 环境加: MYAGENT_DATABASE_URL=postgresql+asyncpg://myagent:change-me@postgres:5432/myagent
+services:
+  app:
+    build:
+      context: .
+      args:
+        INSTALL_EXTRAS: "rag,data" # 需要扫描件 OCR 改为 "rag,data,ocr"
+    image: myagent:latest
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    # env_file:
+    #   - path: .env
+    #     required: false # compose v2.24+；老版本请用 --env-file .env
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    volumes:
+      - redis-data:/data
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_DB: myagent
+      POSTGRES_USER: myagent
+      POSTGRES_PASSWORD: change-me
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+volumes:
+  redis-data:
+  pg-data:

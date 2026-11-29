@@ -44,7 +44,7 @@
 
 ## P3 锦上添花
 
-- [ ] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）
+- [x] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）—— 已完成：CI 三作业（ruff / 离线测试+覆盖率 / npm ci+tsc 构建，OCR 缺权重自动跳过）；镜像多阶段构建（node→python:3.11-slim，可编辑安装保持 src/+prompts/+web/dist/ 布局，非 root，/health 健康检查），compose 零配置离线演示一键启动，redis/postgres 走 profile
 - [x] 覆盖率接入 —— 已完成：`make coverage`（pytest-cov term-missing），基线 **83%**（7195 语句 / 1189 未覆盖）；低点 tools/business.py 46%、utils.py 54%、server/routers.py 73%，补测优先从这三处开始
 - [x] Redis 二级缓存 —— 已完成：SemanticCache 两级（内存 LRU → RedisCacheBackend，命中回填内存层，不可达静默降级内存；双副本共享往返 + 故障降级测试）（d903914）
 - [x] OTel 导出实测 —— 已完成：OTelBridge 注入式 exporter + 回溯时间戳导出；runner 终态事件流→span 导出接线（内存 exporter 端到端测试；f94de19）。真实 collector 对接仅差配置 endpoint

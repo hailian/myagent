@@ -116,6 +116,17 @@ make coverage    # 测试 + 覆盖率报告（当前基线 83%）
 
 7 个测试文件、140+ 用例，全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量；评测通过率。
 
+## Docker 部署
+
+```bash
+docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示模式）
+```
+
+- 多阶段构建：Node 构建 `web/dist` → Python 3.11-slim 运行时，可编辑安装保持 `src/ + prompts/ + web/dist/` 布局（控制台资源与 agents.yaml 按此解析），非 root 运行、仅 `data/` 可写，`/health` 健康检查。
+- 注入配置：`MYAGENT_*` 写入 `.env` 后启用 compose 里 `app.env_file`（或 `--env-file .env`）。
+- 可选组件按 profile 拉起：`--profile redis`（共享限流/应答缓存）、`--profile postgres`（生产库），接法见 docker-compose.yml 注释。
+- 需要扫描件 OCR 时把构建参数 `INSTALL_EXTRAS` 改为 `rag,data,ocr`（OCR 权重首次使用按需下载）。
+
 ## 配置速查
 
 | 变量 | 说明 |
