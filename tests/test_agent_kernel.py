@@ -696,6 +696,39 @@ async def test_plan_execute_runs_steps_and_synthesizes(settings):
     assert any(e.type == EventType.PLAN_UPDATED.value for e in run.events)
 
 
+async def test_plan_loop_respects_max_steps_budget(settings):
+    """计划循环消费步数预算（list.md 中-21）：max_steps 必须约束 plan_execute。
+
+    原实现从不调用 budget.next_step，budget.steps 恒 0——计划循环的步数只受
+    提示词约束，最多 12 步 × 每步迭代全部跑完。
+    """
+    plan3 = json.dumps(
+        {"steps": [{"id": i, "title": f"步骤{i}", "detail": ""} for i in (1, 2, 3)], "final_answer": "汇总"},
+        ensure_ascii=False,
+    )
+    runner, llm = make_kernel(
+        [turn(content=plan3), turn(content="步骤1结果。"), turn(content="步骤2结果。"), turn(content="步骤3结果。"), turn(content="汇总。")],
+        settings,
+        specs=[AgentSpec(name="analyst", mode="plan_execute", max_steps=2)],
+    )
+    session = await runner.create_session("alice", "analyst")
+    run = await runner.start_run(session.id, "做多步分析", wait=True)
+    assert run.status.value == "failed"
+    assert "2-step budget" in (run.error or ""), f"步数预算应生效：{run.error}"
+
+
+def test_parse_plan_tolerates_non_numeric_ids():
+    """计划步骤 id 为非数字值（弱模型输出 "step1"）时回退序号，不让整个 run 失败。"""
+    from myagent.core.agents.loops import PlanExecuteLoop
+
+    content = json.dumps(
+        {"steps": [{"id": "step1", "title": "查数据"}, {"title": "算环比"}], "final_answer": "x"}, ensure_ascii=False
+    )
+    steps = PlanExecuteLoop._parse_plan(content)
+    assert [s["id"] for s in steps] == [1, 2]
+    assert [s["title"] for s in steps] == ["查数据", "算环比"]
+
+
 async def test_plan_execute_replans_after_step_failure(settings):
     runner, llm = make_kernel(
         [

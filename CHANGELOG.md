@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- plan_execute 的步数预算接线（list.md 中-21）：计划循环从不调用 `budget.next_step`，`budget.steps` 恒 0——`max_steps` 对计划循环完全不生效（最多 12 步计划全跑完）。现在每个计划步骤消耗一步预算；步骤内模型迭代上限接通 `config.agent.step_max_iterations`（原硬编码 3）；计划步骤 id 为非数字值（弱模型输出 "step1"）时回退序号，不再让整个 run 失败。回归测试：3 步计划在 max_steps=2 下按预算失败、非数字 id 容错解析。
 - 滚动摘要按压缩窗口缓存复用（list.md 中-14）：`ContextBuilder.build` 每次调用都重新生成摘要，而 ReAct 循环每步 build——长会话里摘要 LLM 调用翻倍且不计入任何预算。`build` 现返回被压缩消息的 id 序列，调用方缓存 (窗口 id, 摘要) 并经新 `prior` 参数传回——窗口未变化直接复用（notes 记 "summary reused"），变化才重新生成；ReAct 循环接线每 run 缓存。回归测试：同窗口复用零调用、窗口变化重新生成。
 - 输出护栏的截断/PII 脱敏不再短路 block 规则（list.md 中-13）：`check_output` 的超长截断与 PII 脱敏两处提前 return，让命中 block 规则的内容以 `allowed=True` 放行。现在软修复照做、block 规则照查——命中规则的输出仍被拦截，仅 PII/超长的正常输出行为不变。回归测试：PII+规则→block、超长+规则→block、仅 PII→脱敏放行。
 - 停车取消的终态事件推送给在等 SSE 的订阅者（list.md 中-12）：`_cancel_parked` 的新 emitter 无任何 sink——用户取消停车 run 后，控制台/SSE 流只能等 600s 空闲超时才断。现在 fanout 接线到取消 emitter（与高-5 的"先落库后通知"一致）。回归测试：订阅者能在取消后收到 `run.cancelled`。

@@ -368,6 +368,10 @@ class PlanExecuteLoop(BaseLoop):
     def __init__(self, services: LoopServices, spec: AgentSpec, events: EventEmitter, *, max_steps: int = 6) -> None:
         super().__init__(services, spec, events)
         self.max_plan_steps = max_steps
+        # 步骤内模型调用上限：config.agent.step_max_iterations（原硬编码 3 未接配置）
+        agent_settings = getattr(services, "settings", None)
+        agent = getattr(agent_settings, "agent", None) if agent_settings is not None else None
+        self.step_max_iterations = max(1, int(getattr(agent, "step_max_iterations", 3) or 3))
 
     async def run(self, state: ConversationState, ctx: Any, budget: LoopBudget, *, subject: str = "anonymous") -> LoopResult:
         goal = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
@@ -380,6 +384,9 @@ class PlanExecuteLoop(BaseLoop):
         index = 0
         while index < len(plan):
             budget.check()
+            # 计划循环的每个步骤消耗步数预算（list.md 中-21：原实现从不调用
+            # next_step，budget.steps 恒 0，max_steps 对计划循环完全不生效）
+            budget.next_step()
             step = plan[index]
             await self.events.emit(EventType.STEP_STARTED, {"step": step["id"], "title": step["title"], "mode": "plan_execute"})
             step_messages = [
@@ -452,9 +459,15 @@ class PlanExecuteLoop(BaseLoop):
                 step = {"id": index, "title": step}
             if not isinstance(step, dict) or not str(step.get("title", "")).strip():
                 return []
+            raw_id = step.get("id", index)
+            try:
+                step_id = int(raw_id)
+            except (TypeError, ValueError):
+                # 弱模型可能给 "step1" 这类非数字 id——回退序号而非让整个 run 失败
+                step_id = index
             parsed.append(
                 {
-                    "id": int(step.get("id", index) or index),
+                    "id": step_id or index,
                     "title": str(step["title"]).strip()[:200],
                     "detail": str(step.get("detail", "")).strip()[:1000],
                 }
@@ -465,7 +478,7 @@ class PlanExecuteLoop(BaseLoop):
         """A bounded ReAct mini-loop for one plan step."""
         tool_schemas = self.services.registry.to_openai(ctx.principal, self.spec.tools)
         messages = [Message(role=Role.SYSTEM, content=self.spec.system_prompt or PERSONA_FALLBACK), *step_messages]
-        for _iteration in range(3):
+        for _iteration in range(self.step_max_iterations):
             budget.check()
             message = await self.call_model(messages=messages, tool_schemas=tool_schemas, budget=budget)
             if not message.tool_calls:
