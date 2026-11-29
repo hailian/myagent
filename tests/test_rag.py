@@ -279,6 +279,40 @@ def test_retriever_filters_dimension_mismatch(embedder):
     assert [h.chunk_id for h in hits] == ["new"]  # 维度不匹配的块被跳过
 
 
+async def test_dim_mismatched_chunk_reachable_via_bm25_leg(kb: KnowledgeService):
+    """BM25 腿接线回归（list.md 高-8）：异维块从向量腿掉出后仍应经词法腿召回。
+
+    原实现 KnowledgeService 构造 HybridRetriever 时从不传 bm25，检索的词法腿
+    恒为空索引——"维度不匹配降级 BM25"实际是彻底丢失，精确词（订单号/型号/
+    错误码）也无法命中。
+    """
+    import numpy as np
+
+    # 短文本 → 单块；其中一块（唯一的块）被改成异维度 = 向量腿必然丢弃它
+    await kb.ingest_text("XX3000 型号网关的默认管理地址是 192.168.1.254，端口 8443。", title="网关手册", kb="gk")
+    chunk = (await kb.list_chunks("gk"))[0]
+    kb.store.update_embedding(chunk.id, np.zeros((128,), dtype=np.float32))  # sync SQLite store
+
+    hits = await kb.search("8443", kb="gk", top_k=5)
+    assert [h.chunk_id for h in hits] == [chunk.id]  # 词法腿命中异维块
+
+    # 跨库（kb=None）路径走全库合并视图，同样接通
+    hits_all = await kb.search("192.168.1.254", top_k=5)
+    assert any(h.chunk_id == chunk.id for h in hits_all)
+
+
+async def test_bm25_index_survives_replace_and_delete(kb: KnowledgeService):
+    """索引维护回归：同标题替换不重复计 df（首次入库不双重 add），删除后不再命中。"""
+    await kb.ingest_text("退货政策：七天无理由退货。", title="政策", kb="p")
+    # 同标题再次入库（replace_existing=True 删旧建新）——首次已建索引，增量路径生效
+    await kb.ingest_text("退货政策：签收后十五天内可退货。", title="政策", kb="p")
+    hits = await kb.search("十五天", kb="p", top_k=5)
+    assert hits and all("十五天" in h.text for h in hits)  # 旧版本内容不再命中
+    doc_id = (await kb.list_documents("p"))[0].id
+    assert await kb.delete_document(doc_id)
+    assert await kb.search("十五天", kb="p", top_k=5) == []  # 删除后索引同步移除
+
+
 @pytest.mark.skipif(not _cv2_available(), reason="未安装 OpenCV（ocr extra）")
 async def test_ocr_batch_rec_multiline_order(tmp_path: Path):
     """批量 rec：多行文本按阅读序输出，pad 不产生幻影文本。"""

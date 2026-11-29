@@ -43,6 +43,9 @@ class KnowledgeService:
         self.metrics = metrics
         self._index_by_kb: dict[str, BM25Index] = {}
         self._indexed: set[str] = set()
+        # 全库合并视图（kb=None 的检索用；与每 KB 索引同步维护）
+        self._all_index: BM25Index | None = None
+        self._all_indexed = False
 
     # ───────────────────────── index management ─────────────────────────
     def _kb_index(self, kb: str) -> BM25Index:
@@ -61,6 +64,33 @@ class KnowledgeService:
                 index.add(chunk.id, chunk.text)
             self._indexed.add(kb)
         return index
+
+    async def _ensure_all_index(self) -> BM25Index:
+        """全库合并 BM25 视图（kb=None 的跨库检索用），首次使用时全量构建。"""
+        if self._all_index is None:
+            self._all_index = BM25Index()
+        if not self._all_indexed:
+            for name in await self._all_kbs():
+                for chunk in await _to_thread(self.store.all_chunks, name):
+                    self._all_index.add(chunk.id, chunk.text)
+            self._all_indexed = True
+        return self._all_index
+
+    async def _index_new_chunks(self, kb: str, stored: list[StoredChunk]) -> None:
+        """入库后维护 BM25 索引（每 KB 一份 + 全库合并视图）。
+
+        只有索引先前已建立时才增量 add——首次建索引走 _ensure_* 的全量加载
+        （此时新块已入库、随构建一起进来），无条件 add 会把新块的 df 翻倍
+        （list.md 高-8 伴生缺陷）。
+        """
+        already_kb = kb in self._indexed
+        index = await self._ensure_index(kb)
+        if already_kb:
+            for chunk in stored:
+                index.add(chunk.id, chunk.text)
+        if self._all_indexed and self._all_index is not None:
+            for chunk in stored:
+                self._all_index.add(chunk.id, chunk.text)
 
     # ───────────────────────── ingestion ─────────────────────────
     async def ingest_text(
@@ -109,9 +139,7 @@ class KnowledgeService:
         )
         await _to_thread(self.store.add_document, document)
         await _to_thread(self.store.add_chunks, stored)
-        index = await self._ensure_index(kb)
-        for chunk in stored:
-            index.add(chunk.id, chunk.text)
+        await self._index_new_chunks(kb, stored)
         if self.metrics is not None:
             self.metrics.incr("kb_documents_total", {"kb": kb, "event": "ingested"})
         return document
@@ -161,9 +189,7 @@ class KnowledgeService:
         )
         await _to_thread(self.store.add_document, document)
         await _to_thread(self.store.add_chunks, stored)
-        index = await self._ensure_index(kb)
-        for chunk in stored:
-            index.add(chunk.id, chunk.text)
+        await self._index_new_chunks(kb, stored)
         return document
 
     async def ingest_bytes(
@@ -197,10 +223,11 @@ class KnowledgeService:
         if document is None:
             return False
         await _to_thread(self.store.delete_document, document_id)
-        index = self._index_by_kb.get(document.kb)
-        if index is not None:
-            for chunk_id in [cid for cid in index.ids() if cid.startswith(f"{document_id}:")]:
-                index.remove(chunk_id)
+        # 从每 KB 索引与全库合并视图中同步移除（列表原样，避免跨索引陈旧命中）
+        for target in (self._index_by_kb.get(document.kb), self._all_index if self._all_indexed else None):
+            if target is not None:
+                for chunk_id in [cid for cid in target.ids() if cid.startswith(f"{document_id}:")]:
+                    target.remove(chunk_id)
         if self.metrics is not None:
             self.metrics.incr("kb_documents_total", {"kb": document.kb, "event": "deleted"})
         return True
@@ -233,7 +260,9 @@ class KnowledgeService:
         if not query.strip():
             return []
         started = time.perf_counter()
-        await self._ensure_index(kb) if kb else None
+        # 词法腿用与检索范围一致的 BM25 索引（list.md 高-8：原实现从不传入，
+        # retriever 落到空索引，BM25+向量融合的词法腿恒为空）
+        bm25_index = await self._ensure_index(kb) if kb else await self._ensure_all_index()
         kbs = [kb] if kb else await self._all_kbs()
         chunks: list[StoredChunk] = []
         for name in kbs:
@@ -241,7 +270,7 @@ class KnowledgeService:
         if not chunks:
             return []
         query_vec = await self.embedder.embed_one(query)
-        hits = self.retriever.search(query, chunks, query_vec, top_k=max(top_k, 8))
+        hits = self.retriever.search(query, chunks, query_vec, top_k=max(top_k, 8), bm25=bm25_index)
         # resolve document titles/sources
         documents: dict[str, Document] = {}
         for hit in hits:

@@ -165,12 +165,17 @@ class HybridRetriever:
         *,
         top_k: int = 8,
         candidate_k: int = 30,
+        bm25: BM25Index | None = None,
     ) -> list[RetrievedChunk]:
-        """Return fused candidates as :class:`RetrievedChunk` (documents resolved by caller)."""
+        """Return fused candidates as :class:`RetrievedChunk` (documents resolved by caller).
+
+        ``bm25``：与本次检索范围一致的词法索引（单 KB 或全库合并视图）；
+        缺省回落到构造时传入的索引。调用方不传且构造时也无索引时词法腿为空。
+        """
         if not chunks:
             return []
         # lexical leg
-        lexical = self.bm25.search(query, top_k=candidate_k)
+        lexical = (bm25 or self.bm25).search(query, top_k=candidate_k)
         # semantic leg — chunks embedded with a *different* model (dimension
         # mismatch) must not poison the stack; they simply drop out of the
         # vector leg and remain reachable through the BM25 leg.
