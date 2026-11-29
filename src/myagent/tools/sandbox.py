@@ -44,6 +44,89 @@ resource.setrlimit(resource.RLIMIT_FSIZE, ({fsize}, {fsize}))
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 """
 
+# 杀掉任何比沙箱进程活得久的后代进程（含 setsid() 脱离进程组的"孤儿"）。
+# 沙箱承诺墙钟内终止：模型代码不允许留下后台进程（审计 P1-3）。不经过
+# .format（避免与 rlimits 模板的占位符互相转义花括号）。
+_SURVIVOR_GUARD = '''
+import atexit as _atexit, os as _os, signal as _signal
+
+def _myagent_kill_survivors():
+    try:
+        candidates = [int(e) for e in _os.listdir("/proc") if e.isdigit()]
+    except OSError:
+        return
+    ppids = {}
+    for pid in candidates:
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as fh:
+                stat = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        close = stat.rfind(")")
+        if close < 0:
+            continue
+        fields = stat[close + 2:].split()
+        try:
+            ppids[pid] = int(fields[1])
+        except (IndexError, ValueError):
+            continue
+    parent = _os.getpid()
+    frontier = [parent]
+    while frontier:
+        current = frontier.pop()
+        for pid, ppid in ppids.items():
+            if ppid == current:
+                frontier.append(pid)
+                try:
+                    _os.kill(pid, _signal.SIGKILL)
+                except OSError:
+                    pass
+
+_atexit.register(_myagent_kill_survivors)
+'''
+
+
+def _descendant_pids(root: int) -> list[int]:
+    """Collect all descendant pids of ``root`` by walking /proc PPID chains."""
+    try:
+        entries = [e for e in os.listdir("/proc") if e.isdigit()]
+    except OSError:
+        return []
+    ppid_of: dict[int, int] = {}
+    for entry in entries:
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as fh:
+                stat = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        close = stat.rfind(")")
+        if close < 0:
+            continue
+        fields = stat[close + 2 :].split()
+        try:
+            ppid_of[int(entry)] = int(fields[1])
+        except (IndexError, ValueError):
+            continue
+    descendants: list[int] = []
+    frontier = [root]
+    while frontier:
+        current = frontier.pop()
+        for pid, ppid in ppid_of.items():
+            if ppid == current:
+                descendants.append(pid)
+                frontier.append(pid)
+    return descendants
+
+
+def _kill_tree(process: subprocess.Popen) -> None:
+    """SIGKILL every descendant first (setsid() escapes the process group),
+    then the process group itself."""
+    for pid in _descendant_pids(process.pid):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+
 
 def _limits_script(cpu: int, mem: int, fsize: int) -> str:
     return _LIMITS.format(cpu=cpu, mem=mem, fsize=fsize)
@@ -71,6 +154,7 @@ def run_python(code: str, cwd: Path, *, timeout: float = 60.0, memory_mb: int = 
     script = Path(tempfile.mkstemp(prefix="run_", suffix=".py", dir=cwd)[1])
     script.write_text(
         _limits_script(cpu=max(1, int(timeout)), mem=memory_mb * 1024 * 1024, fsize=50 * 1024 * 1024)
+        + _SURVIVOR_GUARD
         + "\nimport sys\nsys.argv = ['sandbox']\n"
         + code,
         encoding="utf-8",
@@ -93,9 +177,19 @@ def run_python(code: str, cwd: Path, *, timeout: float = 60.0, memory_mb: int = 
     try:
         out, err = process.communicate(timeout=timeout + 5)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        out, err = process.communicate()
+        _kill_tree(process)
+        try:
+            out, err = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # setsid 孙进程仍持有管道（继承 fd）：关闭本端读端并放弃读取，
+            # 保证 run_python 有界返回（审计 P1-3：原第二次 communicate()
+            # 无超时，会被拖到孙进程自愿退出）。
+            for stream in (process.stdout, process.stderr):
+                with contextlib.suppress(Exception):
+                    stream.close()
+            out, err = "", ""
+            with contextlib.suppress(Exception):
+                process.wait(timeout=5)
         err += f"\n[myagent] execution timed out after {timeout}s"
     finally:
         script.unlink(missing_ok=True)

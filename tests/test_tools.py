@@ -295,6 +295,69 @@ async def test_python_sandbox_output_files_and_limits(settings):
     assert "none" in hostile.output  # the child does not inherit the parent's secrets
 
 
+# ───────────────────────── sandbox stragglers (审计 P1-3) ─────────────────────────
+_MARKER = "sbx-straggler-probe"
+
+
+def _marker_pids() -> list[int]:
+    hits = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if _MARKER in raw:
+            hits.append(int(entry.name))
+    return hits
+
+
+def _wait_marker_gone(deadline_s: float = 8.0) -> bool:
+    deadline = time.monotonic() + deadline_s
+    while time.monotonic() < deadline:
+        if not _marker_pids():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+async def test_sandbox_timeout_kills_setsid_pipe_holders(settings):
+    """setsid+继承管道的孙进程：击杀必须命中它，且 run_python 有界返回（审计 P1-3）。
+
+    子进程自身存活超过墙钟（触发父侧超时路径），孙进程 setsid 脱离进程组并
+    继承管道。修复前：孙进程躲过 killpg、第二次 communicate() 无超时，被拖到
+    孙进程自愿退出（timeout=2 实测被拖 15s+）。
+    """
+    ctx = _ctx(settings, session_id="straggler")
+    code = (
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', \"import os, time; os.setsid(); time.sleep(20)  # {_MARKER}\"])\n"
+        "print('spawned', flush=True)\n"
+        "time.sleep(60)\n"  # 子进程存活超过墙钟 → 父侧超时击杀路径
+    )
+    started = time.monotonic()
+    result = sandbox.run_python(code, ctx.services.workspace_for("straggler"), timeout=2)
+    wall = time.monotonic() - started
+    assert result["timed_out"] is True
+    assert wall < 15, f"run_python 被管道孙进程拖住 {wall:.1f}s（应有界返回）"
+    assert _wait_marker_gone(), f"setsid 孙进程未被击杀：{_marker_pids()}"
+
+
+async def test_sandbox_normal_exit_leaves_no_straggler(settings):
+    """正常退出路径同样不留后台进程——子侧 atexit 清理 setsid 孤儿（审计 P1-3）。"""
+    ctx = _ctx(settings, session_id="straggler2")
+    code = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', \"import os, time; os.setsid(); time.sleep(20)  # {_MARKER}\"], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "print('spawned', flush=True)\n"
+    )
+    result = sandbox.run_python(code, ctx.services.workspace_for("straggler2"), timeout=10)
+    assert result["exit_code"] == 0
+    assert _wait_marker_gone(), f"setsid 孤儿进程未被清理：{_marker_pids()}"
+
+
 # ───────────────────────── read-only SQL ─────────────────────────
 @pytest.fixture
 def sales_db(tmp_path: Path) -> Path:
