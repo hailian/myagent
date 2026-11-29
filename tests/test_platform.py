@@ -256,6 +256,14 @@ def test_production_config_guardrails(tmp_path: Path):
     with pytest.raises(ValueError, match="CORS"):
         build(cors_origins=["*"], **base)
     compliant_cors = {"cors_origins": ["https://console.example.com"]}
+    # auth 关闭（网关后部署）时，与认证无关的护栏仍然生效（审计 P1-5）
+    with pytest.raises(ValueError, match="debug=true"):
+        build(auth={"enabled": False}, debug=True)
+    with pytest.raises(ValueError, match="CORS"):
+        build(auth={"enabled": False}, cors_origins=["*"])
+    with pytest.raises(ValueError, match="rate limiting"):
+        build(auth={"enabled": False}, rate_limit={"enabled": False}, **compliant_cors)
+    build(auth={"enabled": False}, **compliant_cors)  # auth 关 + 其余合规 → 可启动
     # 审计关闭拒绝
     with pytest.raises(ValueError, match="audit disabled"):
         build(audit={"enabled": False}, **compliant_cors, **base)
@@ -268,6 +276,29 @@ def test_production_config_guardrails(tmp_path: Path):
     # 合规配置通过
     ok = build(cors_origins=["https://console.example.com"], sandbox_dir=tmp_path / "sandbox", **base)
     assert ok.environment == "production"
+
+
+def test_fallback_key_pairs_with_vendor_endpoint(monkeypatch, tmp_path: Path):
+    """环境变量兜底 key 必须配对厂商端点，不得把 key 发往别的厂商（审计 P1-6）。"""
+    from myagent.config import Settings
+
+    # OPENAI_API_KEY 兜底 → base_url 切到 OpenAI 官方端点（而非默认智谱）
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-fallback")
+    cfg = Settings(_env_file=None, data_dir=tmp_path / "d")
+    assert cfg.llm.api_key == "sk-test-fallback"
+    assert cfg.llm.base_url == "https://api.openai.com/v1"
+    monkeypatch.delenv("OPENAI_API_KEY")
+
+    # 显式配置过 base_url 时永远尊重用户选择
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek")
+    cfg2 = Settings(_env_file=None, data_dir=tmp_path / "d2", llm={"base_url": "https://my-proxy.example.com/v1"})
+    assert cfg2.llm.api_key == "sk-deepseek"
+    assert cfg2.llm.base_url == "https://my-proxy.example.com/v1"
+    monkeypatch.delenv("DEEPSEEK_API_KEY")
+
+    # 无任何兜底 key → 离线模式，base_url 保持默认
+    cfg3 = Settings(_env_file=None, data_dir=tmp_path / "d3")
+    assert cfg3.offline and cfg3.llm.base_url == "https://open.bigmodel.cn/api/paas/v4"
 
 
 async def test_database_store_sessions_runs_and_events(settings, tmp_path):

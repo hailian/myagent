@@ -18,15 +18,18 @@ from .core.llm.pricing import Pricing
 Tier = Literal["small", "medium", "large"]
 
 # Environment variables checked (in order) when no API key is configured
-# explicitly, so `OPENAI_API_KEY=... myagent serve` works in shells.
-_KEY_FALLBACKS = (
-    "MYAGENT_LLM__API_KEY",
-    "OPENAI_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "ZHIPUAI_API_KEY",
-    "GLM_API_KEY",
-    "DASHSCOPE_API_KEY",
-)
+# explicitly, so `OPENAI_API_KEY=... myagent serve` works in shells. Each
+# fallback key is paired with its vendor's canonical endpoint: picking up a
+# vendor key must not silently send it to a *different* vendor's base_url
+# (审计 P1-6：否则 OPENAI_API_KEY 会被发往默认的智谱端点).
+_KEY_FALLBACKS: dict[str, str | None] = {
+    "MYAGENT_LLM__API_KEY": None,  # explicit platform config: keep base_url as-is
+    "OPENAI_API_KEY": "https://api.openai.com/v1",
+    "DEEPSEEK_API_KEY": "https://api.deepseek.com",
+    "ZHIPUAI_API_KEY": "https://open.bigmodel.cn/api/paas/v4",
+    "GLM_API_KEY": "https://open.bigmodel.cn/api/paas/v4",
+    "DASHSCOPE_API_KEY": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+}
 _DEV_ADMIN_KEY = "change-me-admin-key"
 
 
@@ -65,10 +68,14 @@ class LLMSettings(BaseModel):
     @model_validator(mode="after")
     def _fallback_key(self) -> LLMSettings:
         if not self.api_key:
-            for var in _KEY_FALLBACKS:
+            for var, vendor_url in _KEY_FALLBACKS.items():
                 value = os.environ.get(var, "").strip()
                 if value:
                     self.api_key = value
+                    # 仅当用户未显式配置 base_url 时才切到该 key 的厂商端点；
+                    # 显式配置过的 base_url 永远尊重用户选择。
+                    if vendor_url and "base_url" not in self.model_fields_set:
+                        self.base_url = vendor_url
                     break
         return self
 
@@ -304,23 +311,27 @@ class Settings(BaseSettings):
             spec.base_url = spec.base_url or self.llm.base_url
             if spec.pricing is None:
                 spec.pricing = _lookup_pricing(spec.model)
-        if self.environment == "production" and self.auth.enabled:
-            if not self.auth.api_keys:
-                raise ValueError("production requires at least one API key in MYAGENT_AUTH__API_KEYS")
-            for name, spec in self.auth.api_keys.items():
-                if spec.key == _DEV_ADMIN_KEY:
+        if self.environment == "production":
+            if self.auth.enabled:
+                # auth 专属核查：显式、非默认、足够强的 API key
+                if not self.auth.api_keys:
+                    raise ValueError("production requires at least one API key in MYAGENT_AUTH__API_KEYS")
+                for name, spec in self.auth.api_keys.items():
+                    if spec.key == _DEV_ADMIN_KEY:
+                        raise ValueError(
+                            f"refusing to start in production with the default API key '{name}'; set MYAGENT_AUTH__API_KEYS"
+                        )
+                weak = [
+                    name
+                    for name, spec in self.auth.api_keys.items()
+                    if len(spec.key) < 16 or spec.key.lower().startswith(("test", "change", "dev", "secret"))
+                ]
+                if weak:
                     raise ValueError(
-                        f"refusing to start in production with the default API key '{name}'; set MYAGENT_AUTH__API_KEYS"
+                        f"production API keys too weak（需 ≥16 字符且不以 test/change/dev/secret 开头）: {', '.join(weak)}"
                     )
-            weak = [
-                name
-                for name, spec in self.auth.api_keys.items()
-                if len(spec.key) < 16 or spec.key.lower().startswith(("test", "change", "dev", "secret"))
-            ]
-            if weak:
-                raise ValueError(
-                    f"production API keys too weak（需 ≥16 字符且不以 test/change/dev/secret 开头）: {', '.join(weak)}"
-                )
+            # 与认证无关的护栏：auth.enabled=False（如网关后部署）同样必须满足
+            # （审计 P1-5：原实现整体被 and self.auth.enabled 短路）
             if self.debug:
                 raise ValueError("refusing to start in production with debug=true")
             if "*" in self.cors_origins:
