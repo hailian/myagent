@@ -88,3 +88,9 @@ ignore = [
 
 [tool.coverage.run]
 source = ["src/myagent"]
+
+[tool.coverage.report]
+precision = 1
+# 门槛按 CI 口径定：无 OCR 权重环境约 80%，本机含权重约 84%（OCR 模块 268 语句参与测量）；
+# 取 78 留出依赖版本漂移缓冲，仍能拦住成片删测试/跳测试导致的 gross regression
+fail_under = 78

@@ -12,8 +12,8 @@ dev: ## 安装（含全部可选依赖）
 test: ## 全量测试（离线）
 	$(PYTHON) -m pytest tests/ -q
 
-coverage: ## 测试 + 覆盖率报告（基线见 todo.md 技术债备忘）
-	$(PYTHON) -m pytest tests/ --cov=myagent --cov-report=term-missing -q
+coverage: ## 测试 + 覆盖率报告（来源统一由 pyproject [tool.coverage.run] 提供）
+	$(PYTHON) -m pytest tests/ --cov --cov-report=term-missing -q
 
 lint: ## 代码检查
 	$(PYTHON) -m ruff check src tests

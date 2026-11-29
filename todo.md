@@ -45,7 +45,7 @@
 ## P3 锦上添花
 
 - [x] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）—— 已完成：CI 三作业（ruff / 离线测试+覆盖率 / npm ci+tsc 构建，OCR 缺权重自动跳过）（9ab87de）；镜像多阶段构建（node→python:3.11-slim，可编辑安装保持 src/+prompts/+web/dist/ 布局，非 root，/health 健康检查），compose 零配置离线演示一键启动，redis/postgres 走 profile，镜像实机构建并验证（3306acc）
-- [x] 覆盖率接入 —— 已完成：`make coverage`（pytest-cov term-missing），基线 **83%**（7195 语句 / 1189 未覆盖）；低点 tools/business.py 46%、utils.py 54%、server/routers.py 73%，补测优先从这三处开始（0293de7）
+- [x] 覆盖率接入 —— 已完成并修正口径：`make coverage`（pytest-cov term-missing），`--cov` 来源统一由 pyproject `[tool.coverage.run]` 提供（原先 CLI 包名与配置路径双处指定会漂移），`fail_under=78` 门槛 + precision=1（0293de7、修正见随后的 fix 提交）。基线为**双口径**：CI 无 OCR 权重约 **80%**（权重缺失时 ocr_ppocrv6 268 语句计 0%）、本机含权重约 **84%**，单一"83%"数字不可复现；低点 tools/business.py 46%、utils.py 54%、server/routers.py 73%，补测优先从这三处开始
 - [x] Redis 二级缓存 —— 已完成：SemanticCache 两级（内存 LRU → RedisCacheBackend，命中回填内存层，不可达静默降级内存；双副本共享往返 + 故障降级测试）（d903914）
 - [x] OTel 导出实测 —— 已完成：OTelBridge 注入式 exporter + 回溯时间戳导出；runner 终态事件流→span 导出接线（内存 exporter 端到端测试；f94de19）。真实 collector 对接仅差配置 endpoint
 - [x] Qdrant / pgvector 向量库后端 —— 已完成：QdrantVectorStore（local/remote 双模式，接口与 SQLite 版对齐）+ build_vector_store 工厂按 vector_store.backend 切换（905d6f4）；pgvector 待需要时扩展 —— 后续 pgvector 实现与验证需 PostgreSQL 实例

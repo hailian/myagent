@@ -28,7 +28,7 @@ jobs:
           cache: pip
       # 不装 [ocr]：PP-OCRv6 权重只在本地，OCR 测试按 _ocr_model_available 自动跳过
       - run: pip install -e ".[dev,rag,data]"
-      - run: pytest tests/ --cov=myagent --cov-report=term -q
+      - run: pytest tests/ --cov --cov-report=term -q
 
   web:
     name: Web console build
