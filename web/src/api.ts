@@ -114,8 +114,14 @@ export interface EvalReport {
   }[];
 }
 
+/** 读取 API key：默认存 sessionStorage（关标签页即清除，list.md 中-24），
+ * 勾选"记住"才落 localStorage。两处都读以兼容旧数据。 */
+export function readApiKey(): string {
+  return sessionStorage.getItem("myagent.apiKey") || localStorage.getItem("myagent.apiKey") || "";
+}
+
 const headers = (): HeadersInit => {
-  const key = localStorage.getItem("myagent.apiKey") || "";
+  const key = readApiKey();
   return key ? { "X-API-Key": key, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
 };
 
@@ -137,7 +143,7 @@ function requestFormWithProgress<T>(
   return new Promise<T>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", path);
-    const key = localStorage.getItem("myagent.apiKey") || "";
+    const key = readApiKey();
     if (key) xhr.setRequestHeader("X-API-Key", key);
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));

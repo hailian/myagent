@@ -1,7 +1,7 @@
 /** Console entry: dashboard-style shell — left sidebar nav + top bar (API key / theme toggle). */
 
 import { useEffect, useState, type SVGProps } from "react";
-import { api, type AgentInfo, type ToolInfo } from "./api";
+import { api, readApiKey, type AgentInfo, type ToolInfo } from "./api";
 import { ChatView } from "./components/ChatView";
 import { KBView } from "./components/KBView";
 import { EvalsView } from "./components/EvalsView";
@@ -80,7 +80,8 @@ export function App() {
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [offline, setOffline] = useState(true);
-  const [apiKey, setApiKey] = useState(localStorage.getItem("myagent.apiKey") || "");
+  const [apiKey, setApiKey] = useState(readApiKey());
+  const [rememberKey, setRememberKey] = useState(() => localStorage.getItem("myagent.apiKey") !== null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [error, setError] = useState("");
   const [dark, setDark] = useState(() => localStorage.getItem("myagent.theme") === "dark");
@@ -101,8 +102,12 @@ export function App() {
     api.tools().then((r) => setTools(r.tools)).catch(() => undefined);
   }, [apiKey]);
 
-  const saveKey = (value: string) => {
-    localStorage.setItem("myagent.apiKey", value);
+  const saveKey = (value: string, remember: boolean) => {
+    // 默认 sessionStorage（关标签页即清除）；勾选"记住"才落 localStorage（list.md 中-24）
+    sessionStorage.removeItem("myagent.apiKey");
+    localStorage.removeItem("myagent.apiKey");
+    (remember ? localStorage : sessionStorage).setItem("myagent.apiKey", value);
+    setRememberKey(remember);
     setApiKey(value);
   };
 
@@ -150,8 +155,19 @@ export function App() {
             autoComplete="off"
             placeholder="X-API-Key（本地开发用 myagent serve 打印的 dev key）"
             value={apiKey}
-            onChange={(event) => saveKey(event.target.value)}
+            onChange={(event) => saveKey(event.target.value, rememberKey)}
           />
+          <label className="remember-key" title="勾选后密钥存 localStorage（持久），默认仅存 sessionStorage（关标签页即清除）">
+            <input
+              type="checkbox"
+              checked={rememberKey}
+              onChange={(event) => {
+                if (apiKey) saveKey(apiKey, event.target.checked);
+                else setRememberKey(event.target.checked);
+              }}
+            />
+            记住
+          </label>
           <button
             className="icon-btn"
             title={dark ? "切换到浅色" : "切换到深色"}

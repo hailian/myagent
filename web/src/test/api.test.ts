@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api } from "../api";
+import { api, readApiKey } from "../api";
 
 describe("api 客户端", () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -50,5 +50,18 @@ describe("api 客户端", () => {
     const url = fetchMock.mock.calls[0][0] as string;
     expect(url).toContain(encodeURIComponent("eval a/b"));
     expect(url).not.toContain("eval a/b");
+  });
+});
+
+// list.md 中-24：默认 sessionStorage、勾选"记住"才落 localStorage——readApiKey 两处都读
+describe("readApiKey storage priority", () => {
+  it("prefers sessionStorage over localStorage", () => {
+    sessionStorage.setItem("myagent.apiKey", "session-key");
+    localStorage.setItem("myagent.apiKey", "persisted-key");
+    expect(readApiKey()).toBe("session-key");
+  });
+  it("falls back to localStorage when only there", () => {
+    sessionStorage.clear();
+    expect(readApiKey()).toBe("persisted-key");
   });
 });
