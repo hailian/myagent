@@ -24,12 +24,13 @@ EDITOR_KEY = "test-editor-key"
 VIEWER_KEY = "test-viewer-key"
 
 
-def make_settings(tmp_path: Path, *, auth: bool = True) -> Settings:
+def make_settings(tmp_path: Path, *, auth: bool = True, ops_public: bool = False) -> Settings:
     settings = Settings(
         environment="test",
         data_dir=tmp_path / "data",
         database_url=f"sqlite+aiosqlite:///{tmp_path / 'api.db'}",
         examples_dir=tmp_path / "datasets",
+        ops_public=ops_public,
         _env_file=None,
     )
     settings.auth.enabled = auth
@@ -90,6 +91,13 @@ async def open_client(tmp_path: Path):
         yield bundle
 
 
+@pytest.fixture
+async def public_ops_client(tmp_path: Path):
+    """auth 开启但 ops_public=true：模拟网关后可信网络里的无凭据指标抓取。"""
+    async with _live_server(make_settings(tmp_path, ops_public=True)) as bundle:
+        yield bundle
+
+
 def auth_headers(key: str = ADMIN_KEY) -> dict[str, str]:
     return {"X-API-Key": key}
 
@@ -122,6 +130,25 @@ async def test_health_and_metrics(client):
     assert "customer_service" in body["agents"]
     metrics = await http.get("/metrics", headers=auth_headers())
     assert metrics.status_code == 200 and "myagent_app_started_total" in metrics.text
+
+
+async def test_ops_endpoints_require_auth(client):
+    """运维端点默认不对外暴露；/health 仍保持公开（容器健康检查依赖）。"""
+    http, _state = client
+    for path in ("/metrics", "/docs", "/redoc", "/openapi.json"):
+        response = await http.get(path)
+        assert response.status_code == 401, path
+        assert response.json()["error"]["code"] == "unauthenticated", path
+    assert (await http.get("/health")).status_code == 200
+    # 任意合法凭据（viewer 亦可读）即可访问
+    assert (await http.get("/metrics", headers=auth_headers(VIEWER_KEY))).status_code == 200
+
+
+async def test_ops_endpoints_public_override(public_ops_client):
+    """MYAGENT_OPS_PUBLIC=true 豁免：可信网络内无凭据抓取指标。"""
+    http, _state = public_ops_client
+    assert (await http.get("/metrics")).status_code == 200
+    assert (await http.get("/openapi.json")).status_code == 200
 
 
 async def test_auth_enforced(client):

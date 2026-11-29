@@ -81,10 +81,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     state.rate_limiter = RateLimiter(settings.rate_limit)
     app.state.platform = state
-    # 注册顺序＝执行顺序的逆序（后注册先执行）。限流先注册 → CORS 在最外层：
-    # 预检 OPTIONS 不消耗限流预算，且 429 响应也带 CORS 头（审计 P2）。
-    # 限流为纯 ASGI 中间件：BaseHTTPMiddleware 会取消流式下游（SSE 被杀）。
+    # 注册顺序＝执行顺序的逆序（后注册先执行）。限流先注册 → ops 门卫居中 →
+    # CORS 在最外层：预检 OPTIONS 不消耗限流预算，401/429 响应也都带 CORS 头
+    #（审计 P2）。ops 门卫在限流外侧：/metrics 等先鉴权再谈预算。
+    # 两者均为纯 ASGI 中间件：BaseHTTPMiddleware 会取消流式下游（SSE 被杀）。
+    from .ops_gate import OpsAuthGateMiddleware
+
     app.add_middleware(RateLimitASGIMiddleware, limiter=state.rate_limiter, auth=state.auth, api_prefix=settings.api_prefix)
+    app.add_middleware(
+        OpsAuthGateMiddleware,
+        auth=state.auth,
+        # auth 关闭（零配置演示模式）时无从认证，保持放行；ops_public=true 显式豁免
+        enabled=state.auth.enabled and not settings.ops_public,
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,

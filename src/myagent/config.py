@@ -305,6 +305,9 @@ class Settings(BaseSettings):
     port: int = 8000
     api_prefix: str = "/api/v1"
     cors_origins: list[str] = Field(default_factory=lambda: ["*"])
+    # /metrics /docs /redoc /openapi.json 默认要求认证；部署在网关/网络隔离的可信
+    # 边界内（如 Prometheus 无凭据抓取）时显式置 true 豁免（ops_gate.py）
+    ops_public: bool = False
     database_url: str = "sqlite+aiosqlite:///./data/myagent.db"
     data_dir: Path = Path("data")
     examples_dir: Path | None = None
