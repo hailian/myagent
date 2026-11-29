@@ -18,13 +18,12 @@ from dataclasses import asdict, is_dataclass
 from typing import Annotated, Any, TypedDict
 
 from ..core.agents.loops import LoopServices
-from ..core.llm.base import ChatParams
-from ..utils import extract_json, truncate_text
 from ..core.agents.spec import AgentSpec
-from ..core.llm.base import StreamAccumulator
+from ..core.llm.base import ChatParams, StreamAccumulator
 from ..core.tools.base import ToolContext
 from ..core.types import Message, Role, Usage, tool_message
 from ..security.permissions import Principal
+from ..utils import extract_json, truncate_text
 
 
 class AgentState(TypedDict, total=False):

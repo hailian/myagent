@@ -143,12 +143,12 @@ async def test_langgraph_supervisor_topology(tmp_path: Path):
     import json as jsonlib
     from types import SimpleNamespace as NS
 
+    from myagent.config import AgentSettings
     from myagent.core.agents.loops import LoopServices
     from myagent.core.agents.spec import AgentSpec
     from myagent.core.context_engineering import ContextBuilder
     from myagent.core.llm.fake import ScriptedLLM, turn
     from myagent.core.tools.base import ToolRegistry
-    from myagent.config import AgentSettings
     from myagent.integrations.langgraph_adapter import LangGraphSupervisorAgent
     from myagent.security.permissions import Principal
 
