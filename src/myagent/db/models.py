@@ -9,6 +9,7 @@ server's default) plus the audit sink. PostgreSQL works unchanged via
 from __future__ import annotations
 
 import time
+from typing import Any
 
 from sqlalchemy import Boolean, Float, Index, Integer, String, Text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
@@ -137,7 +138,31 @@ class EvalResultRow(Base):
 
 
 def make_engine(database_url: str, *, echo: bool = False) -> AsyncEngine:
-    return create_async_engine(database_url, echo=echo, pool_pre_ping=True)
+    """Create the async engine with SQLite concurrency safeguards.
+
+    WAL + busy_timeout 让读写在同一进程/多 worker 下不再互相阻塞成
+    "database is locked"（表现为列表/检索接口瞬时 500）；synchronous=OFF
+    换取写入吞吐（WAL 下掉电最多丢最后一次事务，不损坏库文件）。
+    PostgreSQL 的连接串不走这些 PRAGMA。
+    """
+    connect_args: dict[str, Any] = {}
+    if database_url.startswith("sqlite"):
+        connect_args = {
+            "timeout": 30,  # aiosqlite -> sqlite3 busy 等待秒数
+        }
+    engine = create_async_engine(database_url, echo=echo, pool_pre_ping=True, connect_args=connect_args)
+    if database_url.startswith("sqlite"):
+        from sqlalchemy import event
+
+        @event.listens_for(engine.sync_engine, "connect")
+        def _sqlite_pragmas(dbapi_connection, _record):  # pragma: no cover - exercised via runtime
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA synchronous=OFF")
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+    return engine
 
 
 def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
