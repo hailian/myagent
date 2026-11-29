@@ -113,23 +113,24 @@ class PromptAssets:
 
     def __init__(self, path: Path | str | None) -> None:
         self.path = Path(path) if path else None
-        self._mtime: float | None = None
+        self._fingerprint: tuple[int, int] | None = None  # (st_mtime_ns, st_size)
         self._data: dict[str, dict[str, Any]] | None = None
 
     def load(self) -> dict[str, dict[str, Any]]:
         if self.path is None or not self.path.exists():
             return {}
         try:
-            mtime = self.path.stat().st_mtime
+            stat = self.path.stat()
+            fingerprint = (stat.st_mtime_ns, stat.st_size)
         except OSError:
             return {}
-        if self._data is None or self._mtime != mtime:
+        if self._data is None or self._fingerprint != fingerprint:
             import yaml
 
             data = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
             agents = data.get("agents", {})
             self._data = {name: spec for name, spec in agents.items() if isinstance(spec, dict)}
-            self._mtime = mtime
+            self._fingerprint = fingerprint
             logger.info("loaded prompt assets: %s (%d agents)", self.path, len(self._data))
         return self._data
 
