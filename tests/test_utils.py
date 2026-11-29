@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -145,3 +146,23 @@ def test_get_tiktoken_encoding_caches_fallback(monkeypatch: pytest.MonkeyPatch):
     assert utils._TIKTOKEN_TRIED is True  # noqa: SLF001
     # 再次调用不再尝试（tried 标记短路）
     assert utils._get_tiktoken_encoding() is None  # noqa: SLF001
+
+
+def test_resolve_asset_prefers_local_then_packaged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """CWD 相对优先（可写/可热加载），包内副本兜底，双缺时原样返回让上层报错。"""
+    local = tmp_path / "datasets" / "smoke.json"
+    local.parent.mkdir()
+    local.write_text("{}", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    assert utils.resolve_asset("datasets/smoke.json") == Path("datasets/smoke.json")  # 原样返回（相对）且存在
+
+    packaged_root = tmp_path / "site-packages" / "myagent" / "assets"
+    packaged = packaged_root / "datasets" / "other.json"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(utils, "_BUNDLED_ASSETS_DIR", packaged_root)
+    assert utils.resolve_asset("datasets/other.json") == packaged
+    assert utils.resolve_asset("datasets/gone.json") == Path("datasets/gone.json")
+
+    absolute = tmp_path / "elsewhere" / "x.json"  # 绝对路径不参与包内兜底
+    assert utils.resolve_asset(absolute) == absolute

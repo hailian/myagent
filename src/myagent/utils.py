@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, TypeVar
 
 T = TypeVar("T")
@@ -228,3 +229,25 @@ async def run_sync(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
 
 def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
+
+
+# 随包分发的运行时资产（wheel 经 hatch force-include 落在 myagent/assets/，
+# 见 pyproject [tool.hatch.build.targets.wheel.force-include]）
+_BUNDLED_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+
+
+def resolve_asset(relative: str | Path) -> Path:
+    """运行时资产（prompts/agents.yaml、评测数据集）的解析：CWD 相对优先 → 包内副本兜底。
+
+    仓库/可编辑安装走 CWD 相对路径（用户可改、热加载可写，行为不变）；wheel 安装
+    没有 CWD 资产目录，落到包内只读副本。绝对路径不参与包内兜底（pathlib 拼接会
+    丢弃前缀，语义上也无从兜底）；两者都缺失时返回原路径——让上层按惯有方式报错
+    （"file not found: <path>"），而不是在这里吞掉问题。
+    """
+    local = Path(relative)
+    if local.exists() or local.is_absolute():
+        return local
+    packaged = _BUNDLED_ASSETS_DIR / local
+    if packaged.exists():
+        return packaged
+    return local

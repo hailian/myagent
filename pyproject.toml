@@ -57,9 +57,14 @@ myagent = "myagent.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/myagent"]
+# 运行时资产随包分发（utils.resolve_asset 兜底解析；仓库/可编辑安装仍走 CWD 相对路径）：
+# wheel 里落在 myagent/assets/{prompts,datasets}
+[tool.hatch.build.targets.wheel.force-include]
+"prompts" = "myagent/assets/prompts"
+"datasets" = "myagent/assets/datasets"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "README.md"]
+include = ["src", "README.md", "prompts", "datasets"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

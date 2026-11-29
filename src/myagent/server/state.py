@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from ..config import Settings
@@ -22,6 +21,7 @@ from ..rag.service import build_knowledge
 from ..runtime.services import AppServices, build_memory
 from ..security.auth import Authenticator
 from ..tools import builtin, sandbox, sql
+from ..utils import resolve_asset
 
 
 def build_tool_registry(settings: Settings, metrics: Any | None = None) -> ToolRegistry:
@@ -111,7 +111,8 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
         settings=settings,
         router=router,
         registry=registry,
-        agents=build_registry(assets_path=Path("prompts") / "agents.yaml"),
+        # prompts/agents.yaml：CWD 相对（仓库布局，可热加载）优先，包内副本兜底（wheel 安装）
+        agents=build_registry(assets_path=resolve_asset("prompts/agents.yaml")),
         authenticator=Authenticator(settings.auth),
         embedder=embedder,
         memory=memory,

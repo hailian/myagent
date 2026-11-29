@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
@@ -12,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from ..errors import AppError, ConflictError, PermissionDeniedError
 from ..security.permissions import can_access_session, require
-from ..utils import new_id
+from ..utils import new_id, resolve_asset
 from .deps import PrincipalDep, StateDep
 
 
@@ -472,7 +471,7 @@ admin_router = APIRouter(tags=["admin"])
 @admin_router.post("/evals/run")
 async def evals_run(body: EvalRunRequest, state: StateDep, principal: PrincipalDep):
     require(principal, "eval:run")
-    dataset_path = Path(state.settings.examples_dir or "datasets") / f"{body.dataset}.json"
+    dataset_path = resolve_asset((state.settings.examples_dir or "datasets") / f"{body.dataset}.json")
     if not dataset_path.exists():
         raise HTTPException(404, detail=f"dataset '{body.dataset}' not found under {dataset_path.parent}")
     from ..evals.dataset import EvalDataset

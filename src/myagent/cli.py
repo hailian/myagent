@@ -208,9 +208,10 @@ async def cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
     from .evals.metrics import LLMJudge
     from .evals.runner import EvalRunner
     from .security.permissions import Principal
+    from .utils import resolve_asset
 
     state = _build_state(settings)
-    dataset = EvalDataset.load(Path(args.dataset))
+    dataset = EvalDataset.load(resolve_asset(args.dataset))
     judge = LLMJudge(state.services.router.llm()) if args.judge and not settings.offline else None
     evaluator = EvalRunner(state.runner, judge=judge, principal=Principal.from_roles("cli", ["editor"]))
     report = await evaluator.run(dataset, agent=args.agent, tags=args.tags, use_judge=bool(judge))
