@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -145,12 +145,14 @@ def _sse_frame(event) -> str:  # AgentEvent
 
 
 @chat_router.post("/chat")
-async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep, request: Request):
+async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     """Stream one agent turn as Server-Sent Events.
 
     The stream stays open across a human-approval pause: approve via
     ``POST /runs/{id}/approval`` and the remaining events arrive on the same
-    connection. Reconnect with ``Last-Event-ID: run_id:seq`` to replay.
+    connection (single replica, connection intact). After a disconnect the
+    client cannot re-subscribe to the live stream — recover via
+    ``GET /runs/{id}/events?after_seq=N``（run_events 持久化重放）。
     """
     if body.session_id:
         session = await state.runner.get_session(body.session_id)
@@ -173,23 +175,11 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep, requ
             status_code=429,
         )
     queue = state.runner.subscribe(run_id)
-    last_seq = 0
-    header = request.headers.get("last-event-id")
-    replay_from = 0
-    if header and header.startswith(f"{run_id}:"):
-        replay_from = int(header.split(":", 1)[1])
 
     async def event_stream():
-        nonlocal last_seq
         try:
             # Subscribe already done; now start the run (events flow into `queue`).
             asyncio.create_task(state.runner.start_run(session.id, body.content, principal=principal, agent=agent, run_id=run_id))
-            if replay_from:
-                run = await state.runner.get_run(run_id)
-                if run:
-                    for event in run.events:
-                        if event.seq <= replay_from:
-                            yield _sse_frame(event)
             idle = 0.0
             while True:
                 try:
@@ -201,13 +191,12 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep, requ
                     yield ": keepalive\n\n"
                     continue
                 idle = 0.0
-                last_seq = max(last_seq, event.seq)
                 yield _sse_frame(event)
                 if event.type in ("run.completed", "run.failed", "run.cancelled"):
                     # Persistence barrier: the runner persists the event list right
-                    # after the terminal fan-out; wait briefly so a client that
-                    # reconnects with Last-Event-ID immediately after this stream
-                    # closes already sees the full history.
+                    # after the terminal fan-out; wait briefly so a client polling
+                    # GET /runs/{id}/events immediately after this stream closes
+                    # already sees the full history.
                     for _ in range(100):
                         stored = await state.runner.get_run(run_id)
                         if stored is not None and stored.events and stored.events[-1].seq >= event.seq:

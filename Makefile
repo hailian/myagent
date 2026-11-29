@@ -6,8 +6,8 @@ install: ## 创建 venv 并安装依赖
 	python3 -m venv .venv && .venv/bin/pip install -U pip -i https://pypi.tuna.tsinghua.edu.cn/simple
 	.venv/bin/pip install -e ".[dev,rag,data]" -i https://pypi.tuna.tsinghua.edu.cn/simple
 
-dev: ## 安装（含全部可选依赖）
-	.venv/bin/pip install -e ".[dev,rag,data,postgres,otel]" -i https://pypi.tuna.tsinghua.edu.cn/simple
+dev: ## 安装全部可选依赖（ocr 需另装：权重较大且仅本地可用）
+	.venv/bin/pip install -e ".[dev,rag,data,postgres,otel,qdrant,redis,langgraph]" -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 test: ## 全量测试（离线）
 	$(PYTHON) -m pytest tests/ -q

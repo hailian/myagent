@@ -10,7 +10,7 @@ cp .env.example .env          # 填入 GLM/DeepSeek key（可留空体验离线�
 
 myagent serve                 # API + Web 控制台 http://127.0.0.1:8000
 myagent chat --agent customer_service   # 终端 REPL
-myagent demo                  # 离线一键演示（5 个场景）
+myagent demo                  # 离线一键演示（4 个场景）
 make test                     # 全量测试（离线，无需网络）
 ```
 
@@ -26,7 +26,7 @@ make test                     # 全量测试（离线，无需网络）
 | 工具调用 | Function Calling 全链路：schema 生成、流式参数分片重组、失败回传模型自纠错（`core/tools/`） |
 | 记忆管理 | 用户级长期记忆：小模型自动抽取 → 嵌入去重合并 → 相关性×重要性×时新性召回（`core/memory.py`） |
 | 上下文工程 | Token 预算分配、工具结果裁剪、历史滑窗（工具对不拆散）、LLM 滚动摘要压缩（`core/context_engineering.py`） |
-| 多轮对话 | 会话持久化（SQLite/PostgreSQL）、SSE 流式、断线按 seq 重放（`core/runtime/runner.py`、`server/routers.py`） |
+| 多轮对话 | 会话持久化（SQLite/PostgreSQL）、SSE 流式；事件持久化到 run_events，断线经 `GET /runs/{id}/events?after_seq=N` 重放（直播流不可重连——同副本重发消息即可） |
 | 多智能体 | Supervisor 编排 + Handoff：分类转交专家子代理 → 汇总整合（`SupervisorLoop`）；另有 LangGraph 对照实现（`integrations/langgraph_adapter.py`） |
 
 ### 业务场景落地
@@ -45,7 +45,7 @@ make test                     # 全量测试（离线，无需网络）
 
 ### 后端工程化
 
-- **接口设计**：REST + SSE（`POST /api/v1/chat`），审批暂停恢复在同一条流上完成
+- **接口设计**：REST + SSE（`POST /api/v1/chat`），审批暂停恢复在同一条流上完成（单副本、连接不断时；跨副本/断线经持久化事件重放恢复）
 - **异步任务**：每会话并发运行、协作式取消、预算（步数/成本/墙钟）硬约束
 - **流式输出**：token 级 delta 事件 → SSE，含推理通道（`reasoning_content`/`<think>` 解析）
 - **会话管理**：属主隔离（viewer 不能读他人会话）、归档、消息级存储
@@ -55,9 +55,9 @@ make test                     # 全量测试（离线，无需网络）
 
 ### 评测与可观测
 
-- **评测**：YAML/JSON 评测集（内容断言/工具召回/引用义务/延迟成本预算）+ LLM 评审员；运行器走与生产同一条 Runner 路径；报告持久化 + 控制台可视化（`evals/`、`datasets/`）
+- **评测**：JSON 评测集（内容断言/工具召回/引用义务/延迟成本预算）+ LLM 评审员；运行器走与生产同一条 Runner 路径；报告持久化 + 控制台可视化（`evals/`、`datasets/`）
 - **指标**：Prometheus 文本端点 `/metrics`（LLM 延迟/Token/成本、工具成功率、检索延迟、缓存命中）
-- **追踪**：运行级 span 树（LLM/工具/检索分项耗时）持久化在 run 记录，控制台时间线可视化；OTLP 桥接可导出 OpenTelemetry
+- **追踪**：run/tool span 经 OTLP 桥接导出 OpenTelemetry（可配 endpoint）；控制台时间线为运行事件时间轴（LLM/工具分项耗时；trace_json 持久化未启用）
 
 ### 效果/稳定性/成本优化
 
@@ -92,7 +92,7 @@ src/myagent/
 ├── server/                # FastAPI 组装 + 路由（SSE chat）
 ├── tools/                 # 内置工具（HTTP/文件/沙箱/SQL）+ 业务工具
 ├── integrations/          # LangGraph 适配层
-└── cli.py                 # chat/serve/ingest/eval/mcp/demo
+└── cli.py                 # chat/serve/ingest/eval/eval-compare/audit-purge/kb-reembed/mcp/demo
 ```
 
 **请求路径**（一次对话）：
@@ -105,7 +105,7 @@ src/myagent/
 - HTTP 工具：私网/链路本地/元数据地址拦截（防 SSRF），重定向逐跳复检
 - 文件工具：路径规范化 + 越界拒绝（防穿越）
 - 提示注入护栏：正则规则 + warn/block 两种模式
-- 日志/审计：密钥按字段名脱敏、PII 模式脱敏
+- 日志/审计：密钥按字段名与密钥前缀脱敏；PII 正则脱敏用于模型输出护栏
 
 ## 测试
 
@@ -114,7 +114,7 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 make coverage    # 测试 + 覆盖率报告（门槛 78%；基线双口径：CI 无 OCR 权重约 82.8%，本机含权重约 86.2%）
 ```
 
-7 个测试文件、140+ 用例，全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量；评测通过率。
+12 个测试文件、200+ 用例，全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量；评测通过率。
 
 ## Docker 部署
 

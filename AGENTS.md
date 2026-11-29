@@ -9,7 +9,7 @@
 ## 黄金法则
 
 1. **测试必须离线**：`make test` 不允许任何真实网络调用。代理循环用 `ScriptedLLM`（`tests/test_agent_kernel.py::make_kernel`），Provider 路径用进程内 ASGI 假服务（`tests/mock_openai.py`），嵌入用 `FakeEmbedder`，OCR 模型权重缺失时测试要 `skipif` 跳过（参照 `tests/test_rag.py::_ocr_model_available`）。
-2. **改完必跑**：`make lint && make test`。当前基线 159 个测试全绿——新增功能必须带测试，不允许让基线倒退。
+2. **改完必跑**：`make lint && make test`。当前基线 201 个测试全绿——新增功能必须带测试，不允许让基线倒退。
 3. **core 层不 import fastapi**：`src/myagent/core/` 是纯领域层；HTTP 语义只属于 `server/`。错误用 `errors.py` 的领域异常体系（对外统一序列化为 `{"error": {code, message, details, retryable}}`）。
 4. **事件协议是唯一出口**：运行期事件一律通过 `core/events.py` 的 `EventEmitter` 发出，SSE 推送、run_events 持久化、评测回放三处共用；新增事件类型要三处消费者都能处理。
 5. **弱模型不信任裸 JSON**：所有解析模型 JSON 输出的地方走 `utils.extract_json`（含修复），并设计好解析失败的降级路径（参照 `SupervisorLoop._decide` 的重试 + 原文兜底）。
@@ -62,7 +62,7 @@ data/                    # 运行时状态（数据库/模型权重/上传文件
 
 - **配置**：新功能开关加到 `config.py` 对应 Settings 类，给安全默认值，env 形如 `MYAGENT_OCR__DESKEW=false`（嵌套用 `__`）。跨层透传可选设置时用 `getattr(settings, "field", default)` 保持鸭子类型兼容。
 - **样式**：注释/文档字符串中英混用（工程说明用中文，公开 API docstring 可英文）；ruff 行宽 130（`tests/*` 豁免 E501，长中文断言不换行）。
-- **pytest**：`asyncio_mode = "auto"`，async 测试**不需要** `@pytest.mark.asyncio`（`test_rate_limit.py` 里的旧标记是历史遗留，警告可忽略）。
+- **pytest**：`asyncio_mode = "auto"`，async 测试**不需要** `@pytest.mark.asyncio`；可选依赖（otel/langgraph/cv2/OCR 权重）缺失时测试必须 skipif 跳过而不是 ImportError（参照 `tests/test_rag.py::_cv2_available`）。
 - **CPU 密集活**（OCR、嵌入、重排）不得阻塞事件循环——走 `utils.run_sync`。
 - **缓存失效用内容哈希**，不要依赖 mtime/size（文件时间戳粒度粗，同时钟粒度重写检测不到，`spec.py` 踩过坑）。
 - **OpenCV 跨版本语义**：`minAreaRect` 角度约定 <4.5 与 ≥4.5 不同，几何估计用二阶矩/PCA 等约定固定的方法（`rag/ocr_ppocrv6.py` 已是范例）。
