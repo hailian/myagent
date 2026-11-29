@@ -232,6 +232,9 @@ class AuditSettings(BaseModel):
     enabled: bool = True
     log_prompts: bool = False  # include full prompts/outputs in audit records
     retention_days: int = 90
+    purge_on_startup: bool = False  # true 时启动即清理一次（生产建议配合 cron/系统定时）
+    purge_events: bool = True
+    event_retention_days: int = 14
 
 
 class ObservabilitySettings(BaseModel):

@@ -497,6 +497,21 @@ async def audit_list(
     return {"records": await state.store.list_audit(limit=min(limit, 500), action=action, outcome=outcome)}
 
 
+@admin_router.post("/audit/purge")
+async def audit_purge(state: StateDep, principal: PrincipalDep):
+    """清理超过保留期的审计与运行事件（admin，仅 DB 后端）。"""
+    require(principal, "audit:read")
+    if state.store is None:
+        raise HTTPException(404, detail="persistence disabled")
+    report = await state.store.purge_expired(
+        retention_days=state.settings.audit.retention_days,
+        purge_events=state.settings.audit.purge_events,
+        event_retention_days=state.settings.audit.event_retention_days,
+    )
+    await state.store.audit(actor=principal.subject, action="audit.purge", outcome="ok", detail=report)
+    return {"report": report}
+
+
 @admin_router.get("/mcp")
 async def mcp_status(state: StateDep, principal: PrincipalDep):
     require(principal, "mcp:use")

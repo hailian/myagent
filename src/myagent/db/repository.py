@@ -213,6 +213,31 @@ class DatabaseStore(SessionStore):
             )
             await session.commit()
 
+    async def purge_expired(
+        self, *, retention_days: int, purge_events: bool = True, event_retention_days: int = 14
+    ) -> dict[str, int]:
+        """删除超过保留期的审计与（可选）运行事件记录。
+
+        审计按 audit.retention_days（合规口径，默认 90 天）；run_events 是
+        重放用的操作遥测，体量大、价值随时间衰减快，单独用更短保留期。
+        返回各类删除行数。
+        """
+        import time as _time
+
+        audit_cutoff = _time.time() - retention_days * 86400
+        event_cutoff = _time.time() - event_retention_days * 86400
+        async with self.factory() as session:
+            audit_count = (
+                await session.execute(delete(AuditRow).where(AuditRow.created_at < audit_cutoff))
+            ).rowcount
+            event_count = 0
+            if purge_events:
+                event_count = (
+                    await session.execute(delete(RunEventRow).where(RunEventRow.created_at < event_cutoff))
+                ).rowcount
+            await session.commit()
+        return {"audit": audit_count or 0, "run_events": event_count or 0}
+
     async def list_audit(
         self, *, limit: int = 100, action: str | None = None, outcome: str | None = None
     ) -> list[dict[str, Any]]:

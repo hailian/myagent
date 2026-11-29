@@ -95,7 +95,21 @@ async def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
 async def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
     import uvicorn
 
+    from .db import DatabaseStore, init_db, make_engine, make_session_factory
     from .server.app import create_app
+
+    if settings.audit.enabled and settings.audit.purge_on_startup:
+        engine = make_engine(settings.database_url)
+        await init_db(engine)
+        store = DatabaseStore(make_session_factory(engine), audit_enabled=True)
+        report = await store.purge_expired(
+            retention_days=settings.audit.retention_days,
+            purge_events=settings.audit.purge_events,
+            event_retention_days=settings.audit.event_retention_days,
+        )
+        if report["audit"] or report["run_events"]:
+            print(f"[audit-purge] 清理：审计 {report['audit']} 条、运行事件 {report['run_events']} 条")
+        await engine.dispose()
 
     app = create_app(settings)
     config = uvicorn.Config(
@@ -147,6 +161,24 @@ async def cmd_reembed(args: argparse.Namespace, settings: Settings) -> int:
         return 0
     print(f"已重嵌入 {report['re_embedded']}/{report['mismatched']} 个块（知识库: {', '.join(report['kbs'])}）")
     await state.services.aclose()
+    return 0
+
+
+async def cmd_audit_purge(args: argparse.Namespace, settings: Settings) -> int:
+    """清理超过保留期的审计与运行事件记录（需要数据库，不支持离线模式）。"""
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine), audit_enabled=settings.audit.enabled)
+    retention_days = args.days if args.days is not None else settings.audit.retention_days
+    report = await store.purge_expired(
+        retention_days=retention_days,
+        purge_events=not args.keep_events,
+        event_retention_days=args.event_days,
+    )
+    print(f"已清理：审计 {report['audit']} 条（>{args.days} 天）、运行事件 {report['run_events']} 条（>{args.event_days} 天）")
+    await engine.dispose()
     return 0
 
 
@@ -267,6 +299,12 @@ def build_parser() -> argparse.ArgumentParser:
     eval_cmd.add_argument("--output", default=None, help="report JSON output path")
     eval_cmd.set_defaults(func=cmd_eval)
 
+    purge = sub.add_parser("audit-purge", help="清理超过保留期的审计与运行事件记录")
+    purge.add_argument("--days", type=int, default=None, help="审计保留天数（默认取配置 audit.retention_days）")
+    purge.add_argument("--event-days", type=int, default=14, help="运行事件保留天数")
+    purge.add_argument("--keep-events", action="store_true", help="不清理运行事件")
+    purge.set_defaults(func=cmd_audit_purge)
+
     reembed = sub.add_parser("kb-reembed", help="按当前 embedding 模型重嵌入维度不匹配的知识块")
     reembed.add_argument("--kb", default="all", help="仅处理指定知识库（默认全部）")
     reembed.set_defaults(func=cmd_reembed)
@@ -294,6 +332,9 @@ def main(argv: list[str] | None = None) -> int:
     # args.env=None must not disable the default ".env" lookup (pydantic-settings
     # treats an explicit None as "no file"), so only override when the user asked.
     settings = Settings(_env_file=args.env) if args.env else Settings()
+    if getattr(args, "command", None) == "serve" and settings.audit.purge_on_startup:
+        # serve 命令下启动即清理一次（生产建议再配 cron/系统定时任务）
+        pass  # 实际清理在 cmd_serve 的 lifespan 前执行（见 cmd_serve）
     setup_logging(settings.log_level, "text")
     func = args.func
     return asyncio.run(func(args, settings))

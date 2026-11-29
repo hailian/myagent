@@ -9,7 +9,7 @@ from myagent.core.events import EventEmitter
 from myagent.core.guardrails import Guardrail
 from myagent.core.runtime.runner import RunRecord, RunStatus
 from myagent.core.types import Message, Role, ToolCall, tool_message, user_message
-from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+from myagent.db import AuditRow, DatabaseStore, init_db, make_engine, make_session_factory
 from myagent.observability.metrics import Metrics, NullMetrics
 from myagent.observability.tracing import TraceRecorder
 from tests.fake_embedder import FakeEmbedder
@@ -167,6 +167,18 @@ async def test_database_store_sessions_runs_and_events(settings, tmp_path):
     assert [e.type for e in loaded.events] == ["tool.call", "approval.required"]
     assert loaded.events[0].seq == 1
     assert (await store.list_runs(session.id))[0].id == "run_db1"
+
+    # 保留期清理：旧记录删除、新记录保留
+    from sqlalchemy import update as sa_update
+
+    await store.audit(actor="legacy", action="legacy.action", detail={})
+    async with store.factory() as db:
+        await db.execute(sa_update(AuditRow).where(AuditRow.actor == "legacy").values(created_at=1.0))
+        await db.commit()
+    purged = await store.purge_expired(retention_days=30)
+    assert purged["audit"] >= 1
+    remaining = await store.list_audit()
+    assert all(r["actor"] != "legacy" for r in remaining)
 
     await store.audit(
         actor="alice", action="run.approval", outcome="denied", detail={"tool": "process_refund", "token": "sk-secret"}
