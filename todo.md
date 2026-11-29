@@ -48,7 +48,7 @@
 - [ ] OTel 导出实测（桥接代码已就位，未对接真实 collector 验证）
 - [ ] Qdrant / pgvector 向量库后端（VectorStore 接口已预留，换实现即可）
 - [ ] Reranker 接入真实 cross-encoder 服务（当前为 LLM 清单式重排）
-- [ ] 知识库文档更新去重策略（同 title 再入库当前是新增文档）
+- [x] 知识库文档更新去重策略 —— 已完成：同 kb+title 入库即更新（replace_existing 默认 True，False 恢复追加；全链路 CLI/API 透传）（aa45961）
 - [ ] 多模态：图片理解入口（图片作为会话附件）
 - [ ] 管理台：用户/Key 管理界面（当前靠环境变量配置）
 
