@@ -145,8 +145,16 @@ class DatabaseStore(SessionStore):
     async def update_run(self, run: RunRecord) -> None:
         async with self.factory() as session:
             await session.merge(_run_to_row(run))
-            await session.execute(delete(RunEventRow).where(RunEventRow.run_id == run.id))
+            # 事件增量写：只插入尚未持久化的 seq（一次 run 内 update_run 会被
+            # 多次调用——停车/终态各一次，逐 token 事件×全量删插是写放大，
+            # 且 keep=1000 环形截断会把早期 tool.call 从内存挤掉，全量重写
+            # 会把它们从 DB 也删掉——审计 P2）。DB 侧不做环形截断。
+            stored_max = (
+                await session.execute(select(func.max(RunEventRow.seq)).where(RunEventRow.run_id == run.id))
+            ).scalar() or 0
             for event in run.events:
+                if event.seq <= stored_max:
+                    continue
                 session.add(
                     RunEventRow(
                         run_id=event.run_id,

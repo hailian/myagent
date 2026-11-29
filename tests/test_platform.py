@@ -386,6 +386,32 @@ async def test_reconcile_orphan_runs(settings, tmp_path):
     assert (await store.get_run("run-completed")).status is RunStatus.COMPLETED
 
 
+async def test_update_run_appends_events_incrementally(settings, tmp_path):
+    """update_run 增量写事件：内存环形截断挤掉的早期事件在 DB 里仍完整（审计 P2）。
+
+    原实现每次 update_run 全量删插 run_events——长回答丢 tool.call 后，
+    终态写入会把这个缺口永久写进 DB（重放/评测 tool_recall 双双受损）。
+    """
+    from myagent.core.events import AgentEvent
+
+    settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'events.db'}"
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    session = await store.create_session("alice", "general")
+    run = RunRecord(id="run-events", session_id=session.id, agent="general")
+    await store.create_run(run)
+    run.events = [AgentEvent(type="tool.call", seq=i, run_id=run.id) for i in (1, 2)]
+    await store.update_run(run)
+    # 模拟内存环形截断：调用方只带着尾部事件再次 update（修复前会全量删插，
+    # 把 DB 里的 1、2 一并抹掉）
+    run.events = [AgentEvent(type="tool.result", seq=3, run_id=run.id)]
+    await store.update_run(run)
+    stored = await store.get_run("run-events")
+    assert [e.seq for e in stored.events] == [1, 2, 3], [e.seq for e in stored.events]
+    assert [e.type for e in stored.events] == ["tool.call", "tool.call", "tool.result"]
+
+
 async def test_database_store_sessions_runs_and_events(settings, tmp_path):
     settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'api.db'}"
     engine = make_engine(settings.database_url)
