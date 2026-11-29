@@ -47,17 +47,28 @@ class RetryPolicy:
         return max(0.0, backoff * spread)
 
 
-_RETRYABLE_TRANSPORT_ERRORS = {
-    "ConnectError",
-    "ReadTimeout",
-    "WriteTimeout",
-    "PoolTimeout",
-    "ConnectTimeout",
-    "RemoteProtocolError",
-    "ReadError",
-    "WriteError",
-    "TransportError",
-}
+def _transport_error_types() -> tuple[type[BaseException], ...]:
+    """从真实模块解析传输层异常类——按类型匹配而非类名字符串，SDK/HTTP 库重命名不再脆弱。"""
+    try:
+        import httpx2
+    except ImportError:  # pragma: no cover - httpx2 是一等依赖，此处仅防御
+        return (ConnectionError, TimeoutError)
+    names = (
+        "ConnectError",
+        "ReadTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+        "ConnectTimeout",
+        "RemoteProtocolError",
+        "ReadError",
+        "WriteError",
+        "TransportError",
+    )
+    candidates = (getattr(httpx2, name, None) for name in names)
+    return tuple(t for t in candidates if isinstance(t, type) and issubclass(t, BaseException))
+
+
+_TRANSPORT_ERRORS = _transport_error_types()
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -67,12 +78,13 @@ def is_retryable(exc: BaseException) -> bool:
         return exc.retryable
     if isinstance(exc, asyncio.TimeoutError | TimeoutError | ConnectionError):
         return True
-    return type(exc).__name__ in _RETRYABLE_TRANSPORT_ERRORS
+    return isinstance(exc, _TRANSPORT_ERRORS)
 
 
 class CircuitBreaker:
     """Closed → open (``failure_threshold`` consecutive failures) → half-open
-    (one probe after ``reset_timeout``) → closed/open."""
+    (a single probe after ``reset_timeout``; concurrent callers wait for the
+    next window) → closed/open."""
 
     def __init__(self, name: str, *, failure_threshold: int = 5, reset_timeout: float = 60.0) -> None:
         self.name = name
@@ -81,12 +93,14 @@ class CircuitBreaker:
         self._state = "closed"
         self._failures = 0
         self._opened_at = 0.0
+        self._probing = False  # half-open 单探针闸门：探针在途时其余调用不放行
         self.opened_count = 0
 
     @property
     def state(self) -> str:
         if self._state == "open" and time.monotonic() - self._opened_at >= self.reset_timeout:
             self._state = "half_open"
+            self._probing = False
         return self._state
 
     @property
@@ -94,11 +108,19 @@ class CircuitBreaker:
         return self._failures
 
     def allow(self) -> bool:
-        return self.state != "open"
+        state = self.state
+        if state == "open":
+            return False
+        if state == "half_open":
+            if self._probing:  # 已有探针在途——等下一次窗口，避免并发全量涌入
+                return False
+            self._probing = True
+        return True
 
     def record_success(self) -> None:
         self._failures = 0
         self._state = "closed"
+        self._probing = False
 
     def record_failure(self) -> None:
         self._failures += 1
@@ -107,6 +129,8 @@ class CircuitBreaker:
                 self.opened_count += 1
             self._state = "open"
             self._opened_at = time.monotonic()
+        # 探针结束（成功或失败都会离开 half_open），下一个窗口重新放行单探针
+        self._probing = False
 
 
 def _breaker_for(llm: BaseLLM) -> CircuitBreaker:
@@ -191,7 +215,7 @@ class ResilientLLM(BaseLLM):
                 if not breaker.allow():
                     await self._notify(
                         str(EventType.LOG),
-                        {"level": "warning", "message": f"circuit open for {llm.model}; skipping"},
+                        {"level": "warning", "message": f"circuit {breaker.state} for {llm.model}; skipping"},
                     )
                     break
                 started = time.perf_counter()
@@ -254,6 +278,11 @@ class ResilientLLM(BaseLLM):
             first: LLMChunk | None = None
             for attempt in range(1, attempts + 1):
                 if not breaker.allow():
+                    # 与 chat 路径一致：跳过打开的熔断器也要留痕（外审：stream 缺日志）
+                    await self._notify(
+                        str(EventType.LOG),
+                        {"level": "warning", "message": f"circuit {breaker.state} for {llm.model}; skipping"},
+                    )
                     break
                 agen = llm.stream(messages, params)
                 started = time.perf_counter()

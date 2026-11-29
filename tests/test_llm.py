@@ -298,6 +298,58 @@ async def test_circuit_breaker_opens_and_half_opens():
     assert breaker.state == "closed"
 
 
+async def test_half_open_admits_a_single_probe():
+    """half-open 单探针：探针在途时并发调用不再全部放行（与 docstring "one probe" 对齐）。"""
+    import time
+
+    breaker = CircuitBreaker("m", failure_threshold=1, reset_timeout=0.05)
+    breaker.record_failure()
+    assert breaker.state == "open" and not breaker.allow()
+    time.sleep(0.12)
+    assert breaker.allow() is True  # 第一只探针放行
+    assert breaker.allow() is False  # 其余并发调用等下一窗口
+    breaker.record_success()
+    assert breaker.state == "closed" and breaker.allow()
+    time.sleep(0.12)
+    breaker.record_failure()  # 重开后再进 half_open，闸门要复位可再次放行
+    time.sleep(0.12)
+    assert breaker.allow() is True and breaker.allow() is False
+
+
+def test_is_retryable_matches_real_transport_types():
+    """传输层异常按真实类型匹配——同名异类不再误判（外审：类名字符串匹配脆弱）。"""
+    import httpx2
+
+    assert is_retryable(httpx2.ReadTimeout("t")) is True
+    assert is_retryable(httpx2.ConnectError("c")) is True
+
+    class ConnectError(Exception):  # 与传输异常同名但毫无关系的业务异常
+        pass
+
+    assert is_retryable(ConnectError("x")) is False
+    assert is_retryable(KeyError("x")) is False
+    assert is_retryable(LLMError("x", retryable=True)) is True
+    assert is_retryable(LLMError("x", retryable=False)) is False
+    assert is_retryable(asyncio.CancelledError()) is False
+
+
+async def test_stream_skips_open_breaker_with_log():
+    """stream 与 chat 一致：跳过打开的熔断器留 LOG 事件（外审：此前仅 chat 有）。"""
+    events: list[tuple[str, dict]] = []
+
+    async def on_event(type_: str, data: dict) -> None:
+        events.append((type_, data))
+
+    primary = ScriptedLLM([turn("x")])
+    primary.circuit_breaker = CircuitBreaker("p", failure_threshold=1)
+    primary.circuit_breaker.record_failure()
+    llm = ResilientLLM(primary, retry=_fast_retry(), on_event=on_event)
+    with pytest.raises(LLMError, match="no model available"):
+        [c async for c in llm.stream([user_message("q")])]
+    assert primary.calls == []  # 从未真正调用
+    assert any("circuit open" in d["message"] for _, d in events)
+
+
 async def test_breaker_skips_open_model():
     primary = ScriptedLLM([turn(error="down")] * 3)
     primary.circuit_breaker = CircuitBreaker("p", failure_threshold=1)
