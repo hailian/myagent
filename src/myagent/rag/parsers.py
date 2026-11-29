@@ -114,6 +114,7 @@ def _parse_pdf_with_ocr(path: Path, ocr: Any) -> tuple[str, list[tuple[int, int,
         model_dir,
         dpi=getattr(ocr, "dpi", 200),
         max_pages=getattr(ocr, "max_pages", 50),
+        deskew=getattr(ocr, "deskew", True),
     )
     logger.info("PDF '%s' has no usable text layer; running PP-OCRv6 small OCR", path.name)
     return pipeline.recognize_pdf(path)

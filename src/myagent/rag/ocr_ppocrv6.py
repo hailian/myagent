@@ -18,6 +18,7 @@ dependency-free (no shapely/clipper).
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 from pathlib import Path
@@ -37,12 +38,16 @@ _PREPROC_URL = "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_small_rec_safetensor
 _REC_YML_URL = "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.yml"
 
 _DET_LIMIT_SIDE = 736  # official preprocessor: limit_type=min
+_DET_LIMIT_SIDE_MAX = 1280  # 密集小字页的自适应上限（同样 /32 对齐）
+_DET_SCALE_MAX = 2.0  # 自适应放大档的上限，防病态放大
 _DET_MEAN = np.array([0.406, 0.456, 0.485], dtype=np.float32)  # BGR order (official)
 _DET_STD = np.array([0.225, 0.224, 0.229], dtype=np.float32)
 _DET_THRESH = 0.3
 _REC_HEIGHT = 48
 _REC_MAX_WIDTH = 3200
 _UNCLIP_MARGIN = 4  # px expansion around detected text boxes (input scale)
+_DESKEW_MIN_ANGLE = 0.3  # 小于此角度不旋转（双三次插值引入的模糊大于收益）
+_DESKEW_MAX_ANGLE = 15.0  # 大于此视为非扫描件（照片/海报），不做激进校正
 
 
 def _download(url: str, target: Path) -> None:
@@ -67,11 +72,13 @@ class PPocrv6OCR:
         dpi: int = 200,
         max_pages: int = 50,
         det_thresh: float = _DET_THRESH,
+        deskew: bool = True,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.dpi = dpi
         self.max_pages = max_pages
         self.det_thresh = det_thresh
+        self.deskew = deskew
         self._lock = threading.Lock()
         self._det: Any | None = None
         self._rec: Any | None = None
@@ -119,11 +126,43 @@ class PPocrv6OCR:
 
     # ───────────────────────── preprocessing ─────────────────────────
     @staticmethod
-    def _det_prep(image_bgr: np.ndarray) -> tuple[np.ndarray, float]:
-        """Resize so the short side ≤ 736 (keep ratio), pad to /32; returns (tensor, scale)."""
+    def _ink_ratio(image_bgr: np.ndarray, *, thumb_side: int = 240) -> float:
+        """缩略图上的前景（墨迹）占比——页面文字密度的廉价代理。
+
+        Otsu 自动适应正/负片（白底黑字或黑底白字都取文字为前景）。
+        """
         h, w = image_bgr.shape[:2]
-        scale = min(1.0, _DET_LIMIT_SIDE / min(h, w))
-        resized = cv2.resize(image_bgr, (int(w * scale), int(h * scale))) if scale < 1.0 else image_bgr.copy()
+        scale = thumb_side / max(1, min(h, w))
+        thumb = cv2.resize(image_bgr, (max(1, int(w * scale)), max(1, int(h * scale)))) if scale < 1.0 else image_bgr
+        gray = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
+        binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+        return float(np.count_nonzero(binary)) / binary.size
+
+    @classmethod
+    def _det_limit_side_for(cls, image_bgr: np.ndarray) -> int:
+        """按文字密度自适应 det 短边：稀疏页保持 736（快），密集小字页放大到 1280。
+
+        固定 736 时 200 DPI 的 A4 被缩到 ~0.44x，合同条款类小字号会低于 DB
+        检出的有效分辨率而漏检；稀疏大字页放大只是浪费算力。用缩略图墨迹
+        占比线性插值档位，向上取整到 /32。
+        """
+        ratio = cls._ink_ratio(image_bgr)
+        lo, hi = 0.02, 0.14  # 经验区间：普通文档页 ~0.03-0.10
+        t = min(1.0, max(0.0, (ratio - lo) / (hi - lo)))
+        side = _DET_LIMIT_SIDE + t * (_DET_LIMIT_SIDE_MAX - _DET_LIMIT_SIDE)
+        return ((int(side) + 31) // 32) * 32
+
+    @staticmethod
+    def _det_prep(image_bgr: np.ndarray, limit_side: int = _DET_LIMIT_SIDE) -> tuple[np.ndarray, float]:
+        """Resize so the short side ≈ limit_side (keep ratio), pad to /32; returns (tensor, scale).
+
+        基础档（≤736）遵循官方 limit_type=min 语义：只缩小不放大；自适应档
+        允许温和放大（≤_DET_SCALE_MAX），让密集小字回到可检出尺寸。
+        """
+        h, w = image_bgr.shape[:2]
+        scale = limit_side / max(1, min(h, w))
+        scale = min(1.0 if limit_side <= _DET_LIMIT_SIDE else _DET_SCALE_MAX, scale)
+        resized = cv2.resize(image_bgr, (int(w * scale), int(h * scale))) if scale != 1.0 else image_bgr.copy()
         rh, rw = resized.shape[:2]
         ph = ((rh + 31) // 32) * 32
         pw = ((rw + 31) // 32) * 32
@@ -132,6 +171,57 @@ class PPocrv6OCR:
         x = (padded / 255.0 - _DET_MEAN) / _DET_STD
         tensor = x.transpose(2, 0, 1)[np.newaxis]  # [1,3,H,W]
         return tensor, scale
+
+    @staticmethod
+    def _estimate_skew(image_bgr: np.ndarray) -> float:
+        """墨迹主轴方向估计页面倾斜角（度）。
+
+        用二阶中心矩求墨迹像素分布的主轴角 θ = ½·atan2(2μ11, μ20−μ02)：
+        文字行是强各向异性分布，主轴即行方向。约定固定（图像坐标系 y 向
+        下），返回值可直接作为 warpAffine 的校正角；不像 minAreaRect 的角
+        度语义跨 OpenCV 版本漂移（<4.5 为 (−90,0]，之后为 [0,90)）。退化
+        输入（空白/纯色块/竖排）返回 0 或超出 ±15 被跳过。
+        """
+        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+        binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)[1]
+        ys, xs = np.nonzero(binary)
+        if len(xs) < 100:
+            return 0.0
+        if len(xs) > 60000:  # 降采样保性能（角度估计不需要全量点）
+            step = len(xs) // 60000 + 1
+            xs, ys = xs[::step], ys[::step]
+        mx, my = xs.mean(), ys.mean()
+        u20 = float(((xs - mx) ** 2).mean())
+        u02 = float(((ys - my) ** 2).mean())
+        u11 = float(((xs - mx) * (ys - my)).mean())
+        if u20 + u02 < 1e-6:
+            return 0.0
+        angle = math.degrees(0.5 * math.atan2(2.0 * u11, u20 - u02))
+        # 主轴方向有 180° 对称，且整页文本的主轴可能落在竖直附近（行距张量
+        # 占优）——按 90° 归一到 (-45, 45]，既保留倾斜量也不误伤竖排/近竖排页
+        return angle - 90.0 * round(angle / 90.0)
+
+    @classmethod
+    def deskew_image(cls, image_bgr: np.ndarray) -> tuple[np.ndarray, float]:
+        """倾斜校正：|角度|∈[0.3°, 15°] 时旋回水平，白底填充避免暗角干扰 det。
+
+        返回 (校正后图像, 实际应用的角度)；角度过小（收益不抵插值模糊）或
+        过大（疑似非扫描件）时原样返回。
+        """
+        angle = cls._estimate_skew(image_bgr)
+        if abs(angle) < _DESKEW_MIN_ANGLE or abs(angle) > _DESKEW_MAX_ANGLE:
+            return image_bgr, 0.0
+        h, w = image_bgr.shape[:2]
+        matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+        corrected = cv2.warpAffine(
+            image_bgr,
+            matrix,
+            (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+        return corrected, angle
 
     @staticmethod
     def _det_boxes(prob_map: np.ndarray, thresh: float, scale: float) -> list[tuple[int, int, int, int]]:
@@ -217,10 +307,14 @@ class PPocrv6OCR:
         """Full det+rec on one BGR image; returns reading-order text.
 
         识别阶段整页一次性批量推理（pad 对齐宽度后单次 run），替代逐行
-        调用——20 行的页面从 ~15s 降到 ~1s。
+        调用——20 行的页面从 ~15s 降到 ~1s。倾斜页先 deskew（可关），
+        det 短边按页面文字密度在 736-1280 间自适应。
         """
         det, rec, table = self._ensure_loaded()
-        tensor, scale = self._det_prep(image_bgr)
+        working, skew = self.deskew_image(image_bgr) if self.deskew else (image_bgr, 0.0)
+        if skew:
+            logger.info("deskew applied: %.2f°", skew)
+        tensor, scale = self._det_prep(working, self._det_limit_side_for(working))
         prob_map = det.run(None, {det.get_inputs()[0].name: tensor})[0]
         boxes = self._det_boxes(prob_map, self.det_thresh, scale)
         if not boxes:
@@ -231,7 +325,7 @@ class PPocrv6OCR:
         tensors: list[np.ndarray] = []
         for row_idx, row in enumerate(rows):
             for col_idx, (x0, y0, x1, y1) in enumerate(row):
-                rec_input = self._rec_prep(image_bgr[y0:y1, x0:x1])
+                rec_input = self._rec_prep(working[y0:y1, x0:x1])
                 if rec_input is None:
                     continue
                 order.append((row_idx, col_idx))

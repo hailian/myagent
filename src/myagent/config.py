@@ -124,6 +124,7 @@ class OCRSettings(BaseModel):
     min_text_chars: int = 30
     dpi: int = 200
     max_pages: int = 50
+    deskew: bool = True  # 扫描件倾斜校正（minAreaRect 估计角度，>15° 不校正）
     model_dir: Path | None = None  # 默认 <data_dir>/models/ppocrv6
 
 

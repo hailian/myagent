@@ -288,6 +288,90 @@ async def test_ocr_batch_rec_multiline_order(tmp_path: Path):
     assert "二十四" in lines[0] and "第二行" in lines[1] and "第三行" in lines[2]
 
 
+def test_ocr_deskew_correction():
+    """deskew：倾斜页被旋回水平；水平页/空白页/极端倾斜（>15°）不误旋转。"""
+    import cv2
+    import numpy as np
+
+    from myagent.rag.ocr_ppocrv6 import PPocrv6OCR
+
+    img = np.full((900, 700, 3), 255, np.uint8)
+    for y in range(120, 820, 70):
+        cv2.putText(img, "The quick brown fox jumps over the lazy dog", (50, y), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
+
+    matrix = cv2.getRotationMatrix2D((350, 450), 3.0, 1.0)
+    tilted = cv2.warpAffine(img, matrix, (700, 900), flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255))
+    corrected, applied = PPocrv6OCR.deskew_image(tilted)
+    assert abs(applied) > 1.0, "3° 倾斜应触发校正"
+    assert abs(PPocrv6OCR._estimate_skew(corrected)) < 1.5, "校正后残差应接近 0"
+
+    _, applied_flat = PPocrv6OCR.deskew_image(img)
+    assert applied_flat == 0.0, "水平页不应旋转"
+    blank = np.full((900, 700, 3), 255, np.uint8)
+    assert PPocrv6OCR._estimate_skew(blank) == 0.0, "空白页退化为 0"
+    matrix45 = cv2.getRotationMatrix2D((350, 450), 45.0, 1.0)
+    rotated45 = cv2.warpAffine(img, matrix45, (700, 900), flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255))
+    _, applied_45 = PPocrv6OCR.deskew_image(rotated45)
+    assert applied_45 == 0.0, "极端倾斜（疑似非扫描件）不做激进校正"
+
+
+def test_ocr_adaptive_det_side():
+    """det 短边自适应：稀疏大字页保持 736（快），密集小字页升档提升检出率。"""
+    import cv2
+    import numpy as np
+
+    from myagent.rag.ocr_ppocrv6 import PPocrv6OCR
+
+    sparse = np.full((1600, 1200, 3), 255, np.uint8)
+    for y in (400, 800, 1200):
+        cv2.putText(sparse, "Important Heading Line Here", (80, y), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 0, 0), 4, cv2.LINE_AA)
+    dense = np.full((1600, 1200, 3), 255, np.uint8)
+    for i in range(40):
+        cv2.putText(
+            dense,
+            "contract clause 7.3 the party shall notify within thirty days in writing",
+            (40, 60 + i * 38),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 0, 0),
+            1,
+            cv2.LINE_AA,
+        )
+
+    assert PPocrv6OCR._det_limit_side_for(sparse) == 736
+    assert PPocrv6OCR._det_limit_side_for(dense) > 736
+    assert PPocrv6OCR._det_limit_side_for(dense) % 32 == 0, "det 输入按 /32 对齐"
+
+
+@pytest.mark.skipif(not _ocr_model_available(), reason="PP-OCRv6 small ONNX 模型未下载（data/models/ppocrv6）")
+def test_ocr_tilted_page_deskew_end_to_end(tmp_path: Path):
+    """倾斜扫描页端到端：deskew 后 det/rec 仍按阅读序输出完整三行。"""
+    import cv2
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams["font.family"] = "Noto Serif CJK SC"
+    fig = plt.figure(figsize=(6, 4), dpi=150)
+    fig.text(0.08, 0.85, "第一行保修二十四个月", fontsize=13)
+    fig.text(0.08, 0.65, "第二行长按复位键八秒", fontsize=13)
+    fig.text(0.08, 0.45, "第三行整机功耗一点二瓦", fontsize=13)
+    fig.savefig(tmp_path / "page.png")
+    plt.close(fig)
+    img = cv2.imread(str(tmp_path / "page.png"))
+    matrix = cv2.getRotationMatrix2D((img.shape[1] / 2, img.shape[0] / 2), 3.0, 1.0)
+    tilted = cv2.warpAffine(img, matrix, (img.shape[1], img.shape[0]), flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255))
+
+    from myagent.rag.ocr_ppocrv6 import PPocrv6OCR
+
+    ocr = PPocrv6OCR(Path("data") / "models" / "ppocrv6", dpi=150)
+    text = ocr.recognize_image(tilted)
+    lines = [line for line in text.splitlines() if line.strip()]
+    assert len(lines) == 3, f"倾斜页应识别出 3 行：{text!r}"
+    assert "二十四" in lines[0] and "第二行" in lines[1] and "第三行" in lines[2]
+
+
 # ───────────────────────── BM25 / fusion ─────────────────────────
 def test_bm25_exact_identifier_match():
     index = BM25Index()
@@ -399,7 +483,7 @@ async def test_qdrant_store_interface_parity(tmp_path: Path):
     from myagent.rag.qdrant_store import QdrantVectorStore
 
     store = QdrantVectorStore(":memory:", dim=128)  # 与测试 FakeEmbedder 维度对齐
-    document = await _sync(
+    await _sync(
         store.add_document,
         __import__("myagent.rag.store", fromlist=["Document"]).Document(
             id="qd-doc1",
