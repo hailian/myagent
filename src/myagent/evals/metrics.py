@@ -95,13 +95,15 @@ def score_case(case: Any, run: Any) -> CaseResult:
 
 JUDGE_PASS_THRESHOLD = 0.6  # LLM 评审的及格线（CLI/HTTP/控制台共用）
 
-JUDGE_PROMPT = """你是评估员。根据评分细则为下面的回答打分（0 到 1 的小数）。
-只输出 JSON：{{"score": 0.8, "rationale": "一句话理由"}}。
+# 评审消息拆成 system（规则）+ user（待评内容）：部分 provider（如实测的 GLM）
+# 拒绝只含 system 的消息数组——judge 此前单条 system 在真实模型下 100% 400
+JUDGE_SYSTEM_PROMPT = """你是评估员。根据评分细则为用户给出的回答打分（0 到 1 的小数）。
+只输出 JSON：{{"score": 0.8, "rationale": "一句话理由"}}，不要输出其他内容。
 
 评分细则：
-{rubric}
+{rubric}"""
 
-问题：{query}
+JUDGE_USER_TEMPLATE = """问题：{query}
 
 回答：{answer}"""
 
@@ -119,10 +121,13 @@ class LLMJudge:
     async def judge(self, query: str, answer: str) -> dict[str, Any]:
         from ..utils import extract_json
 
+        # system 携带规则、user 携带待评内容——只含 system 的消息数组会被部分
+        # provider 拒绝（实测 GLM 400 "messages 参数非法"），且 user 置于末尾
         messages = [
+            Message(role=Role.SYSTEM, content=JUDGE_SYSTEM_PROMPT.format(rubric=self.rubric)),
             Message(
-                role=Role.SYSTEM,
-                content=JUDGE_PROMPT.format(rubric=self.rubric, query=query, answer=truncate_text(answer, self.max_chars)),
+                role=Role.USER,
+                content=JUDGE_USER_TEMPLATE.format(query=query, answer=truncate_text(answer, self.max_chars)),
             ),
         ]
         try:

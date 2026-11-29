@@ -138,6 +138,17 @@ async def test_llm_judge_scores_via_scripted_model():
     assert verdict2["score"] is None
 
 
+async def test_llm_judge_messages_end_with_user():
+    """judge 消息必须是 system+user 且 user 收尾——只含 system 的数组被部分
+    provider 拒绝（实测 GLM 400 "messages 参数非法"），真实模型下 judge 曾 100% 失败。"""
+    llm = ScriptedLLM([turn(json.dumps({"score": 0.9, "rationale": "ok"}))])
+    await LLMJudge(llm).judge("怎么退货", "7 天无理由。")
+    sent = llm.calls[-1]  # ScriptedLLM 记录 OpenAI 格式消息
+    assert len(sent) == 2
+    assert sent[0]["role"] == "system" and "评分细则" in (sent[0]["content"] or "")
+    assert sent[-1]["role"] == "user" and "怎么退货" in (sent[-1]["content"] or "") and "7 天无理由" in (sent[-1]["content"] or "")
+
+
 # ───────────────────────── LangGraph adapter ─────────────────────────
 def test_compare_reports_transitions_and_verdict():
     from myagent.evals.metrics import compare_reports
