@@ -1,18 +1,26 @@
 # Changelog
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式；条目中的 hash 对应 git 提交。
+同一类型内的多个批次按时间正序排列，批次用四级子标题标注。
 
 ## [Unreleased]
 
-### Security（2026-11-29 全库审计修复）
+### Added
 
-- 沙箱网络隔离：`python_execute` 默认经 `unshare -r -n` 在独立网络命名空间运行（`MYAGENT_TOOLS__SANDBOX_ISOLATE_NET=auto/on/off`）——沙箱代码无法再绕过 SSRF 防护外联/访问云元数据；unshare 不可用降级告警（009119f）。
-- 沙箱进程治理：子进程退出时 atexit 清理 setsid 孤儿；超时路径先杀 /proc 后代再杀进程组、二次 `communicate` 加超时并兜底关闭管道——`timeout=3` 被拖到 15s+ 的组合攻击不再成立，且不留后台进程（138dae9）。
-- RBAC 收紧：editor 不再借 `session:*` 跨属主读/改/删他人会话或审批他人 run；`GET /runs` 不带 session_id 时按 subject 过滤；feedback 校验属主；`GET /agents` 需登录；`audit/purge` 与 `cache/invalidate` 改独立写权限（69762d9）。
-- 开发默认凭据：dev admin key 每进程随机生成（`myagent serve` 打印到 stdout），默认监听收紧为 127.0.0.1；production 强制显式 `MYAGENT_AUTH__API_KEYS`；非回环监听 + dev key 组合启动告警（bddf35d）。
-- 密钥外发：环境变量兜底 key 与厂商端点配对——`OPENAI_API_KEY` 不再被发往默认智谱端点；显式配置过的 base_url 永远尊重用户（aaeba99）。
-- 应答缓存隔离：exact key 含 subject、语义层按 subject+agent 过滤——A 用户/其他 agent 的答案不再外借；`invalidate` 透传 Redis 共享层（f125c81）。
-- production 配置核查不再被 `auth.enabled` 短路：debug/CORS `*`/审计关/限流关/默认沙箱检查对网关后部署同样生效（aaeba99）。
+- AGENTS.md：AI 编码代理工作指南（离线测试纪律、架构约定、已知坑）。
+- OCR 增强：det 短边按页面文字密度自适应（736→1280）；扫描件倾斜校正 deskew（二阶矩主轴估计角度，0.3°–15° 旋回水平，`MYAGENT_OCR__DESKEW` 可关）（b0222b6）。
+- 控制台：历史消息渲染工具调用卡片——tool 成功状态随消息 metadata 持久化，前端把 assistant 的 `tool_calls` 与结果按 `call_id` 合并成卡（b6236a7）。
+- 控制台：评测报告持久化——上次报告落 localStorage 刷新不丢，点击历史行可回看任意一次报告；PDF 上传改 XHR 带进度条（6002e56）。
+- Supervisor 弱模型兜底：handoff 决策 JSON 两次解析失败后从原文中捞子代理名转交（单一命中标记 `salvaged`，多/零命中保守降级 `final:true`）（ffd4999）。
+
+#### 2026-11-29 第二轮
+
+- 审计链闭环：agent 循环内的工具调用（含审批后执行的 dangerous 调用）经事件 sink 落审计表（参数仓储侧脱敏）；对话发起审计 `chat.send`；周期审计清理任务 `MYAGENT_AUDIT__PURGE_INTERVAL_HOURS`（cab0967）。
+- 测试禁网机制：`make test-offline`（`MYAGENT_TEST_NET_BLOCK=1` 阻断非本机连接，下载尝试大声失败走离线回退）——黄金法则 1 由纪律变机制（e3f96e8）。
+
+#### 2026-11-29 外审②
+
+- 控制台测试与 lint：vitest + jsdom 11 用例（markdown XSS/外域 img 过滤、ErrorBoundary 白屏兜底与恢复、api 客户端错误信封/请求头/URL 编码）+ eslint 9 平面配置（react-hooks/react-refresh/typescript-eslint）；`renderMarkdown` 抽为纯模块 `web/src/lib/markdown.ts`（构建产物 hash 不变）；Makefile 增 `web-test`/`web-lint`（d5ab1b6）。
 
 ### Changed
 
@@ -25,6 +33,13 @@
 
 ### Fixed
 
+- PromptAssets 热加载指纹由 `mtime_ns+size` 改为文件内容 blake2b——同一时钟粒度内的同长度重写此前检测不到，热加载静默失效（46a4fb2）。
+- lint 残留清理（E501/I001/F401/F841/B018，11 处）（77e37e0）。
+- 测试警告清零：移除 `test_rate_limit.py` 误标同步测试的模块级 `pytest.mark.asyncio`；显式设置 `asyncio_default_fixture_loop_scope` 消除 pytest-asyncio 弃用告警；OCR 的 PyMuPDF 导入优先用 `pymupdf` 模块名（≥2 的 `fitz` 别名触发 FutureWarning）。
+- 补上 pyproject 的 `ocr` extra 定义（onnxruntime/pymupdf/opencv-python-headless）——README 与 parsers.py 报错文案引用的 `pip install 'myagent[ocr]'` 此前实际不可用。
+
+#### 2026-11-29 全库审计批次
+
 - 消费者提前放弃流（用户"停止"/SSE 断开）不再计入熔断失败——CancelledError/GeneratorExit 与上游故障区分，避免 5 次取消误开 60s 熔断（b6b94b0）。
 - `registry.metrics` 接线：`/metrics` 的工具调用指标真实产生（原恒为 None 永不产生）；LangGraph 未安装时报可操作错误而非裸 ModuleNotFoundError（3f1762d）。
 - 离线环境知识库链路报错可操作：嵌入模型加载失败抛 `EmbeddingError`(503) 含预下载/配置指引，CLI ingest/kb-reembed 不再裸 traceback；tiktoken 编码加载移入后台线程——慢网首次请求不再冻结事件循环（3b0540a）。
@@ -33,25 +48,7 @@
 - pyproject 显式声明 `httpx2`（MCP Streamable HTTP 传输与测试直用，此前仅为传递依赖）（82002c3）。
 - 可选依赖测试补 skipif：cv2×4 / opentelemetry-sdk / langgraph 未安装时跳过而非 ImportError——CI 不装 extras 也能全绿（0fd62d1）。
 
-### Added（2026-11-29 第二轮）
-
-- 审计链闭环：agent 循环内的工具调用（含审批后执行的 dangerous 调用）经事件 sink 落审计表（参数仓储侧脱敏）；对话发起审计 `chat.send`；周期审计清理任务 `MYAGENT_AUDIT__PURGE_INTERVAL_HOURS`（cab0967）。
-- 测试禁网机制：`make test-offline`（`MYAGENT_TEST_NET_BLOCK=1` 阻断非本机连接，下载尝试大声失败走离线回退）——黄金法则 1 由纪律变机制（e3f96e8）。
-
-### Fixed（2026-11-29 外审②）
-
-- LLM 流式 idle 超时：`asyncio.timeout` 此前只护首 chunk，provider 首包后挂起会无限悬挂 run（loop 预算只在步骤间检查）。逐 chunk 设 idle 超时（`MYAGENT_LLM__STREAM_IDLE_TIMEOUT` / `MYAGENT_MODELS.*.stream_idle_timeout`，默认 120s，`None` 关闭恢复旧行为）；挂起按提供方故障计入熔断、`mid_stream` 标记上抛（fc97138）。
-- 运维端点收口：`/metrics` `/docs` `/redoc` `/openapi.json` 默认需认证（此前仅 /agents 收口，三个端点对匿名暴露模型清单/成本指标/schema/拓扑）。OpsAuthGateMiddleware 纯 ASGI 门卫居 CORS 内侧、限流外侧，401 统一信封；auth 关闭的零配置演示放行；可信边界 `MYAGENT_OPS_PUBLIC=true` 豁免；`/health` 保持公开（0196e64）。
-- 韧性层：熔断 half-open 改单探针闸门（docstring 声称 one probe 但 `allow()` 曾并发全放行）；`is_retryable` 传输异常改真实类型匹配（类名字符串匹配对 SDK 重命名脆弱、同名业务异常曾误判可重试）；stream 跳过打开的熔断器补 LOG 事件并与 chat 措辞统一（4fa77d7）。
-- HTTP 栈统一：builtin HTTP 工具与 OCR 权重下载改用 httpx2（与 openai/mcp SDK 同款，API 兼容 fork）；httpx 移出一等依赖（退为 RAG 传递依赖：qdrant-client/huggingface_hub）（ee6a960）。
-- evals 事件类型比较改用 `EventType.TOOL_CALL` 枚举——与 loops/runner 发射点同源（字符串字面量此前仅因 str-Enum 相等性碰巧成立）（52a46ef）。
-- 运行时资产随包分发：`prompts/agents.yaml` 与评测数据集进 wheel（hatch force-include 至 `myagent/assets/`）与 sdist；`utils.resolve_asset` 按 CWD 相对优先 → 包内副本兜底接线 state/routers/cli——此前 wheel 安装缺热加载资产与数据集，且 prompts 为纯 CWD 相对路径、非仓库根启动即静默缺失；临时 venv 实装验证（75bba97）。
-
-### Added（2026-11-29 外审②）
-
-- 控制台测试与 lint：vitest + jsdom 11 用例（markdown XSS/外域 img 过滤、ErrorBoundary 白屏兜底与恢复、api 客户端错误信封/请求头/URL 编码）+ eslint 9 平面配置（react-hooks/react-refresh/typescript-eslint）；`renderMarkdown` 抽为纯模块 `web/src/lib/markdown.ts`（构建产物 hash 不变）；Makefile 增 `web-test`/`web-lint`（d5ab1b6）。
-
-### Fixed（2026-11-29 第二轮）
+#### 2026-11-29 第二轮
 
 - 审批恢复分支与首轮对齐：提取 `_finalize_success` 共享收尾——恢复路径此前缺输出护栏/PII 脱敏/记忆抽取/应答缓存/OTel；并行工具批内 safe 结果先落历史再停车并持久化会话，恢复不再丢结果（40b5f02）。
 - 限流与应答缓存的 Redis 调用经 `asyncio.to_thread` 离载，socket 往返不再阻塞事件循环；`SemanticCache.invalidate`/`check_general`/`check_chat` 改 async（49d1948）。
@@ -61,25 +58,30 @@
 - 测试套件卫生：熔断测试余量放大、matplotlib rcParams 自恢复 fixture、MCP clash 连接回收、`pass_rate >= 0.5` 收紧为 `== 1.0`（e1544b5）。
 - examples：五脚本轮询加 180s 上限；`.env.example` 嵌入 provider 改 auto（openai 直填绕过离线回退）（e1544b5）。
 
+#### 2026-11-29 外审②
+
+- LLM 流式 idle 超时：`asyncio.timeout` 此前只护首 chunk，provider 首包后挂起会无限悬挂 run（loop 预算只在步骤间检查）。逐 chunk 设 idle 超时（`MYAGENT_LLM__STREAM_IDLE_TIMEOUT` / `MYAGENT_MODELS.*.stream_idle_timeout`，默认 120s，`None` 关闭恢复旧行为）；挂起按提供方故障计入熔断、`mid_stream` 标记上抛（fc97138）。
+- 运维端点收口：`/metrics` `/docs` `/redoc` `/openapi.json` 默认需认证（此前仅 /agents 收口，三个端点对匿名暴露模型清单/成本指标/schema/拓扑）。OpsAuthGateMiddleware 纯 ASGI 门卫居 CORS 内侧、限流外侧，401 统一信封；auth 关闭的零配置演示放行；可信边界 `MYAGENT_OPS_PUBLIC=true` 豁免；`/health` 保持公开（0196e64）。
+- 韧性层：熔断 half-open 改单探针闸门（docstring 声称 one probe 但 `allow()` 曾并发全放行）；`is_retryable` 传输异常改真实类型匹配（类名字符串匹配对 SDK 重命名脆弱、同名业务异常曾误判可重试）；stream 跳过打开的熔断器补 LOG 事件并与 chat 措辞统一（4fa77d7）。
+- HTTP 栈统一：builtin HTTP 工具与 OCR 权重下载改用 httpx2（与 openai/mcp SDK 同款，API 兼容 fork）；httpx 移出一等依赖（退为 RAG 传递依赖：qdrant-client/huggingface_hub）（ee6a960）。
+- evals 事件类型比较改用 `EventType.TOOL_CALL` 枚举——与 loops/runner 发射点同源（字符串字面量此前仅因 str-Enum 相等性碰巧成立）（52a46ef）。
+- 运行时资产随包分发：`prompts/agents.yaml` 与评测数据集进 wheel（hatch force-include 至 `myagent/assets/`）与 sdist；`utils.resolve_asset` 按 CWD 相对优先 → 包内副本兜底接线 state/routers/cli——此前 wheel 安装缺热加载资产与数据集，且 prompts 为纯 CWD 相对路径、非仓库根启动即静默缺失；临时 venv 实装验证（75bba97）。
+
+### Security（2026-11-29 全库审计修复）
+
+- 沙箱网络隔离：`python_execute` 默认经 `unshare -r -n` 在独立网络命名空间运行（`MYAGENT_TOOLS__SANDBOX_ISOLATE_NET=auto/on/off`）——沙箱代码无法再绕过 SSRF 防护外联/访问云元数据；unshare 不可用降级告警（009119f）。
+- 沙箱进程治理：子进程退出时 atexit 清理 setsid 孤儿；超时路径先杀 /proc 后代再杀进程组、二次 `communicate` 加超时并兜底关闭管道——`timeout=3` 被拖到 15s+ 的组合攻击不再成立，且不留后台进程（138dae9）。
+- RBAC 收紧：editor 不再借 `session:*` 跨属主读/改/删他人会话或审批他人 run；`GET /runs` 不带 session_id 时按 subject 过滤；feedback 校验属主；`GET /agents` 需登录；`audit/purge` 与 `cache/invalidate` 改独立写权限（69762d9）。
+- 开发默认凭据：dev admin key 每进程随机生成（`myagent serve` 打印到 stdout），默认监听收紧为 127.0.0.1；production 强制显式 `MYAGENT_AUTH__API_KEYS`；非回环监听 + dev key 组合启动告警（bddf35d）。
+- 密钥外发：环境变量兜底 key 与厂商端点配对——`OPENAI_API_KEY` 不再被发往默认智谱端点；显式配置过的 base_url 永远尊重用户（aaeba99）。
+- 应答缓存隔离：exact key 含 subject、语义层按 subject+agent 过滤——A 用户/其他 agent 的答案不再外借；`invalidate` 透传 Redis 共享层（f125c81）。
+- production 配置核查不再被 `auth.enabled` 短路：debug/CORS `*`/审计关/限流关/默认沙箱检查对网关后部署同样生效（aaeba99）。
+
 ### Docs
 
 - todo.md 整合全库审计发现 29 条（P1 安全 11 / P2 质量 12 / P3 1 / 技术债 5，条目附 文件:行 证据并标【实测】/【读码】）（84804a4），修复后逐条回勾（fd8b466、ba40916）。
 - README/AGENTS 与实现对齐：断线重放改为 `GET /runs/{id}/events?after_seq=N` 真实语义并删除 chat 不可达的 Last-Event-ID 分支；评测集如实为 JSON；追踪描述按实际（OTel run/tool span）；CLI 9 个子命令；demo 4 个场景；测试 12 文件 200+；PII 脱敏范围收窄；`make dev` 补齐全部 extras（05dbb8d）。
-
-### Added
-
-- AGENTS.md：AI 编码代理工作指南（离线测试纪律、架构约定、已知坑）。
-- OCR 增强：det 短边按页面文字密度自适应（736→1280）；扫描件倾斜校正 deskew（二阶矩主轴估计角度，0.3°–15° 旋回水平，`MYAGENT_OCR__DESKEW` 可关）（b0222b6）。
-- 控制台：历史消息渲染工具调用卡片——tool 成功状态随消息 metadata 持久化，前端把 assistant 的 `tool_calls` 与结果按 `call_id` 合并成卡（b6236a7）。
-- 控制台：评测报告持久化——上次报告落 localStorage 刷新不丢，点击历史行可回看任意一次报告；PDF 上传改 XHR 带进度条（6002e56）。
-- Supervisor 弱模型兜底：handoff 决策 JSON 两次解析失败后从原文中捞子代理名转交（单一命中标记 `salvaged`，多/零命中保守降级 `final:true`）（ffd4999）。
-
-### Fixed
-
-- PromptAssets 热加载指纹由 `mtime_ns+size` 改为文件内容 blake2b——同一时钟粒度内的同长度重写此前检测不到，热加载静默失效（46a4fb2）。
-- lint 残留清理（E501/I001/F401/F841/B018，11 处）（77e37e0）。
-- 测试警告清零：移除 `test_rate_limit.py` 误标同步测试的模块级 `pytest.mark.asyncio`；显式设置 `asyncio_default_fixture_loop_scope` 消除 pytest-asyncio 弃用告警；OCR 的 PyMuPDF 导入优先用 `pymupdf` 模块名（≥2 的 `fitz` 别名触发 FutureWarning）。
-- 补上 pyproject 的 `ocr` extra 定义（onnxruntime/pymupdf/opencv-python-headless）——README 与 parsers.py 报错文案引用的 `pip install 'myagent[ocr]'` 此前实际不可用。
+- 外审②收尾：todo.md 增外审②区块 8 条（7 修 1 评估不改）、勾选修复后漏回勾的注释漂移条、发布完整性条残余收窄为仅 git tag；README 补 `MYAGENT_LLM__STREAM_IDLE_TIMEOUT`/`MYAGENT_OPS_PUBLIC` 配置速查、运维端点认证与资产随包分发说明，测试基线更新为 216 + 控制台 11；AGENTS 增 `web-test`/`web-lint` 命令与基线同步（12aa7e4）。
 
 ## [0.1.0] - 2026-11-29
 
