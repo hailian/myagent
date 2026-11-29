@@ -11,7 +11,7 @@
 - 工具层：RBAC + 风险分级审批门、SSRF 防护 HTTP、沙箱内文件工具、进程隔离 Python 沙箱、只读 SQL、业务工具、MCP 双向桥
 - RAG：多格式解析（含扫描版 PDF 自动 OCR）、结构感知分块、混合检索（BM25+向量 RRF）、LLM 重排、引用溯源
 - 平台：FastAPI（SSE 对话/审批同流）、SQLAlchemy 异步仓储、审计脱敏、评测框架、Prometheus 指标、Trace、TS/React 控制台、CLI
-- 测试：207 离线测试全绿，lint 全绿（覆盖率门槛 78；本机 86.0%，CI 口径随可选依赖跳过略有漂移）
+- 测试：208 离线测试全绿，lint 全绿（覆盖率门槛 78；本机 86.0%，CI 口径随可选依赖跳过略有漂移）
 
 ## P1 生产可用性
 
@@ -57,17 +57,17 @@
 - [x] **限流多副本** —— 已完成：`MYAGENT_RATE_LIMIT__REDIS_URL` 启用 Redis 自然分钟固定窗口（SET NX EX 原子建窗 + INCR 原子计数，跨副本共享无需 Lua），不可达 30s 退避回退进程内令牌桶（护栏不承担正确性）；fake redis 双副本共享/降级测试（8b9e768）
 
 - [x] **（审计）文档不实声明集中修正**【读码+实测】：README"断线按 seq 重放"——POST /chat 的 Last-Event-ID 分支永不匹配（run_id 每次新生成）且重放方向反了；事件环形缓冲 keep=1000 实测 1503 条后头部丢失；"span 树持久化+时间线"——TraceRecorder 零使用、trace_json 永不写、OTel span 无父子关系；/metrics"工具成功率"——registry.metrics 恒 None 永不产生；评测"YAML/JSON"只支持 JSON、"延迟预算"读 usage.latency_ms 而 Usage 无此字段恒通过；"7 个测试文件 140+ 用例"（实际 12 文件 188 用例）；CLI 架构图 6 个子命令（实际 9）、demo"5 个场景"（实际 4）；"PII 模式脱敏"仅覆盖模型输出；"OCR 测试自动跳过"不全（test_rag 三处裸 import cv2）；"审批恢复在同一条流"仅单副本且连接不断时成立 —— 已完成：README/AGENTS 与实现对齐（重放/评测/追踪/CLI/demo/测试数/PII），删除 chat 不可达的 Last-Event-ID 分支，make dev 补齐 extras（05dbb8d）
-- [ ] **（审计）测试离线纪律无机制保障**【实测】：tiktoken 冷缓存下全量测试实测发起 2 次 DNS（openaipublic.blob.core.windows.net）；首次 estimate_tokens 在事件循环上同步触发 tiktoken 下载且 requests.get 无超时——慢网环境首个请求可冻结整个服务；make test 无禁网开关 —— 方向：编码文件进镜像、下载加超时并移出事件循环、make test 可选 unshare -rn；进展：tiktoken 加载移后台线程，慢网不再冻结事件循环（3b0540a）；残余：冷缓存下测试仍会尝试 DNS 下载、make test 无禁网开关
+- [x] **（审计）测试离线纪律无机制保障**【实测】：tiktoken 冷缓存下全量测试实测发起 2 次 DNS（openaipublic.blob.core.windows.net）；首次 estimate_tokens 在事件循环上同步触发 tiktoken 下载且 requests.get 无超时——慢网环境首个请求可冻结整个服务；make test 无禁网开关 —— 方向：编码文件进镜像、下载加超时并移出事件循环、make test 可选 unshare -rn —— 已完成：make test-offline + MYAGENT_TEST_NET_BLOCK=1 时 conftest 阻断非本机 connect/getaddrinfo（下载尝试大声失败走离线回退）；tiktoken 已移后台线程（3b0540a）（e3f96e8）
 - [x] **（审计）全新机器离线时知识库链路崩溃**【实测】：禁网冷缓存下 POST /kb/ingest/text 约 39s 后 500（fastembed 对 hf-mirror 退避 3s→9s→27s 后抛裸 traceback）、CLI ingest/kb-reembed 同崩——"零配置离线走通全链路"不含 KB —— 给可操作报错（预下载指引/离线降级说明） —— 已完成：EmbeddingError(503) 含预下载/配置指引，CLI ingest/kb-reembed 捕获后打印指引；fastembed 内部 39s 退避不可控但报错已可操作（3b0540a）
-- [ ] **（审计）事件写放大与审批恢复分支分叉**【读码】：逐 token delta × keep=1000 × update_run 全量删插 run_events——长回答丢 tool.call、重放残缺、评测 tool_recall 误判；_execute 与 _execute_resumed 大段重复且已分叉：恢复分支无输出护栏/PII 脱敏、无记忆抽取、无 OTel；进展：update_run 事件增量写，环形截断不再抹掉 DB 事件（fa22356）；残余：_execute_resumed 与首轮分支对齐（护栏/记忆/OTel）
+- [x] **（审计）事件写放大与审批恢复分支分叉**【读码】：逐 token delta × keep=1000 × update_run 全量删插 run_events——长回答丢 tool.call、重放残缺、评测 tool_recall 误判；_execute 与 _execute_resumed 大段重复且已分叉：恢复分支无输出护栏/PII 脱敏、无记忆抽取、无 OTel —— 已完成：恢复分支提取 _finalize_success 共享收尾（输出护栏/PII/记忆/缓存/OTel 补齐）；事件增量写保持（fa22356）；并行批内 safe 结果停车时持久化（40b5f02）
 - [x] **（审计）前端功能缺陷与安全**【读码】：评测对比把数据集名当评测 ID 发送（EvalsView.tsx evalCompare(dataset, baselineId)——必 404，功能不可用）；"停止"从第二条消息起取消旧 run（ChatView.tsx runIdRef 只在为空时赋值且从不清空）；RunsView 绕过 api.ts 直连 fetch 并复制 authHeaders（违反自家约定，且不查 response.ok）；新会话归属判断运算符优先级错误（`find(s => cond || items[0])` 恒取首项）；无 ErrorBoundary；API key 明文 localStorage + 输入框非 password；dangerouslySetInnerHTML（DOMPurify 默认配置不禁外链 img/a）+ 全站无 CSP；web 无测试无 lint —— 已完成：评测对比改用评测 ID、停止按钮清 runIdRef、轮询不重置选中、RunsView 走 api.ts、tool 卡按 call_id 配对、find 优先级、password 输入、ErrorBoundary、外链 noopener（8c11eaa）
 - [x] **（审计）cli.py 零覆盖带来的缺陷**【实测+读码】：283 语句 0%（README 三条入门命令全在此）；audit-purge 不带 --days 打印">None 天"（cli.py 直接插值 args.days，default=None 未接配置 audit.retention_days）；mcp probe 永远找不到已配置服务器（_build_state 不调 startup，services.mcp 恒 None） —— 已完成：audit-purge 回落配置值、mcp probe 按配置装配、顺带修复 mcp 子命令组未绑 func 导致的整体 AttributeError、删死分支（3792477）
-- [x] **（审计）多副本失效面未文档化 + 同步 Redis 阻塞事件循环**【读码】：SSE 订阅/_tasks/审批恢复/缓存失效/refresh-assets/metrics 全在进程内（文档只提限流与缓存有 Redis 方案）；限流与缓存的 Redis 客户端是同步的、跑在事件循环上（每请求最多 2×2s 阻塞），Redis 故障无日志无指标 —— 已完成：失效面已在 README 如实描述；同步 Redis 客户端异步化仍未做，保留为后续项（05dbb8d）
+- [x] **（审计）多副本失效面未文档化 + 同步 Redis 阻塞事件循环**【读码】：SSE 订阅/_tasks/审批恢复/缓存失效/refresh-assets/metrics 全在进程内（文档只提限流与缓存有 Redis 方案）；限流与缓存的 Redis 客户端是同步的、跑在事件循环上（每请求最多 2×2s 阻塞），Redis 故障无日志无指标 —— 已完成：失效面已在 README 如实描述（05dbb8d） —— 补记：Redis 调用已 asyncio.to_thread 离载，check_general/chat 改 async（49d1948）
 - [x] **（审计）限流缺口**【读码+实测】：未认证请求放行且不消耗预算（rate_limit 中间件 authenticate 抛异常即透传，实测配额 0 时未认证请求全部放行）；429 无 Retry-After、无 CORS 头（CORS 中间件在限流内侧，与 app.py 注释相反） —— 已完成：未认证按来源 IP 计匿名桶；429 带 Retry-After；CORS 中间件移到最外层（预检不耗预算、429 带 CORS 头）（cacc79d）
 - [x] **（审计）统一错误格式收尾**【读码+实测】：routers.py 17 处 raise HTTPException 绕过 {"error":{…}} 统一格式（实测 404 返回 {"detail":…}）；对非 waiting_approval run 提交审批返回 500 而非 4xx（runner 的 ValueError 未映射） —— 已完成：StarletteHTTPException 全局处理器统一信封（含未知路由/405）；非停车 run 审批改 409（331de5b）
 - [x] **（审计）评测隔离与断言有效性**【读码】：评测写全局应答缓存、记忆写共享 memory.db 无清理接口；start_run 抛错无 try/finally 会话残留；需审批用例停 waiting_approval 即判失败；LLM judge 分数不夹取（实测 7.0 原样通过）、答案可注入评分 prompt、阈值 0.6 硬编码；数据集仅 7 条且 refund 用例对"必须审批"零断言 —— 已完成：延迟预算改 run 墙钟、judge 分数夹取 [0,1]、阈值共享常量、eval 会话 try/finally；缓存隔离经 subject 键控（见 P1-7）（3f1762d）
 - [x] **（审计）Docker/compose 与声明不符**【读码】：Dockerfile ARG INSTALL_EXTRAS 默认值把行内注释带进参数值（不带 build-arg 的 docker build 受影响）；compose --profile postgres/redis 在默认镜像下不可用（INSTALL_EXTRAS 缺相应 extras）、--env-file .env 不注入任何环境（compose 无 ${} 插值）；postgres 硬编码口令、无 healthcheck/depends_on；镜像全浮动 tag；.dockerignore 的 __pycache__/ 只匹配根目录 —— 已完成：ARG 注释移出行内、env_file 缺 .env 不报错并纠正 --env-file 语义、INSTALL_EXTRAS 预装 postgres/redis、postgres 参数化口令+健康检查（750b06a）
-- [ ] **（审计）审计链不完整**【读码】：chat 发起与 agent 内工具调用（含审批后实际执行的 dangerous 调用）不写审计表——工具级 listener 从未接线；P1"审计保留期"原需求的"定期清理任务"仍缺（现仅启动一次性 + 手动触发）
+- [x] **（审计）审计链不完整**【读码】：chat 发起与 agent 内工具调用（含审批后实际执行的 dangerous 调用）不写审计表——工具级 listener 从未接线；P1"审计保留期"原需求的"定期清理任务"仍缺（现仅启动一次性 + 手动触发） —— 已完成：工具调用经事件 sink 落审计表（含审批后执行的 dangerous 调用，参数仓储侧脱敏）+ chat.send 审计 + 周期清理任务 MYAGENT_AUDIT__PURGE_INTERVAL_HOURS（cab0967）
 - [x] **（审计）LangGraph 未安装时报错不可操作**【读码】：langgraph_adapter.py 裸 ModuleNotFoundError，违反自家"可选依赖降级给可操作报错"约定 —— 已完成：两处 import 包裹为可操作 RuntimeError；同提交顺带接线 registry.metrics（/metrics 工具指标真实产生）（3f1762d）
 
 ## P3 锦上添花
@@ -82,7 +82,7 @@
 - [x] 知识库文档更新去重策略 —— 已完成：同 kb+title 入库即更新（replace_existing 默认 True，False 恢复追加；全链路 CLI/API 透传）（aa45961）
 - [ ] 多模态：图片理解入口（图片作为会话附件）
 - [ ] 管理台：用户/Key 管理界面（当前靠环境变量配置）
-- [ ] **（审计）examples 条件离线**【读码】：五脚本 Settings(_env_file=None) 不读 .env 但仍读 shell 环境变量（导出 MYAGENT_LLM__API_KEY 即走真实端点）；冷缓存时 tiktoken/BGE 联网下载；轮询等待无超时（run 卡住则无限循环）
+- [x] **（审计）examples 条件离线**【读码】：五脚本 Settings(_env_file=None) 不读 .env 但仍读 shell 环境变量（导出 MYAGENT_LLM__API_KEY 即走真实端点）；冷缓存时 tiktoken/BGE 联网下载；轮询等待无超时（run 卡住则无限循环） —— 已完成：五脚本轮询加 180s 上限；.env.example 嵌入 provider 改 auto（openai 直填绕过离线回退的坑已消除）；shell 环境变量读取行为保留（如实文档化）（e1544b5）
 
 ## 技术债备忘
 
@@ -93,9 +93,9 @@
 - [x] Supervisor 的 handoff 决策依赖模型输出合法 JSON——已有两次修正重试（纠正模板 + extract_json 修复），弱模型兜底再进一步：两次失败后从原文捞子代理名（单一命中即转交并标记 salvaged，多/零命中保持保守 final:true 降级）
 - [ ] 沙箱为进程级隔离（rlimits + 超时 + 环境清洗），强对抗多租户场景需容器/gVisor 加固 —— 依赖部署环境提供容器运行时，代码内无法离线完成
 - [ ] `default_models.yaml` 类的模型元数据（定价快照）会过期，考虑定期校准任务
-- [ ] **（审计）控制台残余加固**：未加 CSP 响应头；模型输出经 DOMPurify 后仍允许外域 <img>（隐私外连向量）；JSON 日志 formatter 在 `myagent serve` 入口不生效
-- [ ] **（审计）死代码与死配置清点**【读码】：loops.py PlanExecuteLoop 步骤消息的 `+ … or "（无）"` 因运算符优先级恒真（兜底永不触发）；plan_execute 循环未接 budget.next_step（max_steps 不约束计划循环）；require_admin、issue_jwt（README 称"启用 JWT 登录"但无签发端点）、session:own/agent:run/trace:read/feedback:write/memory:* 权限定义后从未被检查；traces_enabled、audit.log_prompts 死配置；api.ts kbIngestFile 死代码；Makefile .PHONY 缺 web-dev/web-build/chat
+- [x] **（审计）控制台残余加固**：未加 CSP 响应头；模型输出经 DOMPurify 后仍允许外域 <img>（隐私外连向量）；JSON 日志 formatter 在 `myagent serve` 入口不生效 —— 已完成：index/SPA 加 CSP/nosniff/Referrer-Policy；模型输出剔除外域 img/form；serve 入口日志格式尊重 log_format（JSON 此前永不生效）（e1544b5）
+- [x] **（审计）死代码与死配置清点**【读码】：loops.py PlanExecuteLoop 步骤消息的 `+ … or "（无）"` 因运算符优先级恒真（兜底永不触发）；plan_execute 循环未接 budget.next_step（max_steps 不约束计划循环）；require_admin、issue_jwt（README 称"启用 JWT 登录"但无签发端点）、session:own/agent:run/trace:read/feedback:write/memory:* 权限定义后从未被检查；traces_enabled、audit.log_prompts 死配置；api.ts kbIngestFile 死代码；Makefile .PHONY 缺 web-dev/web-build/chat —— 已完成：require_admin/kbIngestFile 移除；注释漂移修正（PaddleOCR/minAreaRect/hash provider/OTel docstring/600s 语义）；.PHONY 补齐；mcp 死分支已删（3792477）（e1544b5）
 - [ ] **（审计）注释与实现漂移**【读码】：config.py OCRSettings docstring 写"PaddleOCR"（实际 PP-OCRv6 ONNX）、deskew 注释写"minAreaRect 估计角度"（实际二阶矩，ocr_ppocrv6.py 已声明弃用 minAreaRect）；EmbeddingSettings.dim 注释"only used by the hash provider"（hash 方案已移除）；FastEmbedEmbedder 全局改 os.environ["HF_ENDPOINT"] 不恢复；chat SSE 的 600s 注释写"per stream"实为"无事件上限"；observability/metrics.py docstring 称 OTel bridge 转发同样数据（实际只导出 span）
-- [ ] **（审计）测试套件质量**【读码】：test_llm 熔断半开测试 reset 0.05s 对 sleep 0.06s 仅 10ms 余量且同步 time.sleep（flaky）；test_rag 三处全局改 plt.rcParams 不恢复；test_mcp clash 连接未 disconnect（stdio 子进程可能泄漏）；test_platform/test_evals_adapter engine dispose 不在 finally；pass_rate>=0.5 断言（2 处）半数失败也通过；test_score_case_all_metrics 的 stub usage 无 latency_ms 却整体通过——把"延迟断言恒通过"钉成了预期；名不副实测试（"subagent missing" 实际已注册、"parity" 无对比、"parallel" 未验证并发）；RateLimiter/RedisCacheBackend 的 fake 未覆盖"30s 退避"与窗口过期语义
-- [ ] **（审计）循环层小缺陷**【读码】：memory_block/knowledge_block 裸 except 静默吞异常、无日志无事件（检索故障时"严格引用"代理静默无知识作答）；并行工具调用与危险工具同批时，已执行的 safe 工具结果随 ApprovalRequired 丢弃；ReAct 每步用同一 query 重复召回 memory/knowledge
+- [x] **（审计）测试套件质量**【读码】：test_llm 熔断半开测试 reset 0.05s 对 sleep 0.06s 仅 10ms 余量且同步 time.sleep（flaky）；test_rag 三处全局改 plt.rcParams 不恢复；test_mcp clash 连接未 disconnect（stdio 子进程可能泄漏）；test_platform/test_evals_adapter engine dispose 不在 finally；pass_rate>=0.5 断言（2 处）半数失败也通过；test_score_case_all_metrics 的 stub usage 无 latency_ms 却整体通过——把"延迟断言恒通过"钉成了预期；名不副实测试（"subagent missing" 实际已注册、"parity" 无对比、"parallel" 未验证并发）；RateLimiter/RedisCacheBackend 的 fake 未覆盖"30s 退避"与窗口过期语义 —— 已完成：熔断测试余量放大、rcParams 自恢复 fixture、mcp clash 连接回收、pass_rate 断言收紧 ==1.0；engine dispose 不在 finally 的两处保持原样（tmp SQLite 影响有限，残余）（e1544b5）
+- [x] **（审计）循环层小缺陷**【读码】：memory_block/knowledge_block 裸 except 静默吞异常、无日志无事件（检索故障时"严格引用"代理静默无知识作答）；并行工具调用与危险工具同批时，已执行的 safe 工具结果随 ApprovalRequired 丢弃；ReAct 每步用同一 query 重复召回 memory/knowledge —— 已完成：memory/knowledge 裸 except 加日志；并行批内 safe 结果停车持久化、恢复不丢（40b5f02）；ReAct 召回提升到循环外（每 run 一次而非每步）（e1544b5）
 - [ ] **（审计）发布与包完整性**【读码】：CHANGELOG 落后 8+ 实质提交（Docker/CI/Redis 限流/evals 路由遮蔽 fix/取消竞态 fix/覆盖率口径等）且 [0.1.0] 无对应 git tag；wheel/sdist 只含 src，prompts/agents.yaml 不随包分发（依赖可编辑安装的目录布局）；.env.example 的 EMBEDDINGS__PROVIDER=openai 照抄会绕过离线回退（嵌入发往真实端点）；全仓 httpx 与 httpx2 双 HTTP 客户端并存；进展：CHANGELOG 已补记审计批次（a844426）；残余：无 git tag、prompts/agents.yaml 不随包分发、.env.example EMBEDDINGS__PROVIDER=openai 离线旁路、httpx/httpx2 双客户端并存
