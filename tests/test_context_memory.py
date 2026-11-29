@@ -69,7 +69,7 @@ async def test_builder_assembles_fixed_recall_and_history():
     builder = ContextBuilder(max_input_tokens=2_000, keep_last=4, summarizer=summarizer)
     system = [Message(role=Role.SYSTEM, content="你是客服助手。")]
     history = _history(10, filler=30)
-    messages, budget, new_summary = await builder.build(
+    messages, budget, new_summary, _ids = await builder.build(
         system=system,
         history=history,
         tool_schemas=[{"type": "function", "function": {"name": "t", "parameters": {}}}],
@@ -87,7 +87,7 @@ async def test_builder_assembles_fixed_recall_and_history():
 
 async def test_builder_without_summarizer_drops_overflow():
     builder = ContextBuilder(max_input_tokens=800, keep_last=100)
-    messages, budget, new_summary = await builder.build(
+    messages, budget, new_summary, _ids = await builder.build(
         system=[Message(role=Role.SYSTEM, content="sys")], history=_history(10), tool_schemas=[]
     )
     assert new_summary is None
@@ -99,7 +99,7 @@ async def test_builder_without_summarizer_drops_overflow():
 async def test_builder_clips_tool_results():
     builder = ContextBuilder(max_input_tokens=20_000, keep_last=10, tool_result_max_tokens=50)
     big = tool_message("c1", "数据" * 5_000)
-    messages, _budget, _s = await builder.build(system=[], history=[big, user_message("总结一下")], tool_schemas=[])
+    messages, _budget, _s, _ids = await builder.build(system=[], history=[big, user_message("总结一下")], tool_schemas=[])
     clipped = next(m for m in messages if m.role is Role.TOOL)
     assert count_tokens([clipped]) <= 50 + 16 and "truncated" in clipped.content  # 预算 50 + 协议开销
 

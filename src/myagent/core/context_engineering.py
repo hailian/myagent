@@ -140,11 +140,15 @@ class ContextBuilder:
         memory_block: str = "",
         knowledge_block: str = "",
         rolling_summary: str | None = None,
-    ) -> tuple[list[Message], ContextBudget, str | None]:
-        """Return ``(messages, budget, new_rolling_summary)``.
+        prior: tuple[tuple[str, ...], str] | None = None,
+    ) -> tuple[list[Message], ContextBudget, str | None, tuple[str, ...]]:
+        """Return ``(messages, budget, new_rolling_summary, summarized_ids)``.
 
         ``new_rolling_summary`` differs from the input when compaction ran this
-        call; the caller persists it on the session.
+        call; the caller persists it on the session. ``summarized_ids`` 是本次
+        被压缩消息的 id 序列——调用方与摘要一起缓存并在下一次 build 传入
+        ``prior``，窗口未变化时直接复用摘要、不再调用 LLM（list.md 中-14：
+        ReAct 每步都 build，原实现每次都重新生成摘要，长会话模型调用翻倍）。
         """
         budget = ContextBudget(max_input_tokens=self.max_input_tokens)
         # 1. clip tool outputs so one huge result cannot eat the window
@@ -183,13 +187,20 @@ class ContextBuilder:
         if window.summarized and self.summarizer is not None:
             needed = count_tokens(window.summarized)
             budget.notes.append(f"compacting {len(window.summarized)} older messages (~{needed} tokens)")
-            summary = await self.summarizer.summarize_history(window.summarized)
+            basis = tuple(m.id for m in window.summarized)
+            if prior is not None and prior[0] == basis:
+                # 窗口未变化：复用上一次的摘要，不再调用 summarizer（list.md 中-14）
+                summary = prior[1]
+                budget.notes.append("summary reused (window unchanged)")
+            else:
+                summary = await self.summarizer.summarize_history(window.summarized)
             summary_message = Message(
                 role=Role.SYSTEM, content=f"Earlier conversation summary:\n{summary}", metadata={"kind": "summary"}
             )
             budget.summary_tokens = count_tokens([summary_message])
             window.kept = window.kept or history[-1:]
-            budget.notes.append("summary regenerated")
+            if not any(note.endswith("(window unchanged)") for note in budget.notes):
+                budget.notes.append("summary regenerated")
         elif window.summarized and self.summarizer is None:
             # No summarizer configured: hard-drop the oldest overflow, keep a note.
             budget.notes.append(f"dropped {len(window.summarized)} old messages (no summarizer configured)")
@@ -217,7 +228,8 @@ class ContextBuilder:
                 overflow -= count_tokens([drop])
                 budget.notes.append("emergency drop of one history message")
             budget.total_tokens = count_tokens(messages) + budget.tools_tokens
-        return messages, budget, (summary if summary != rolling_summary else None)
+        summarized_ids = tuple(m.id for m in window.summarized) if window.summarized else ()
+        return messages, budget, (summary if summary != rolling_summary else None), summarized_ids
 
 
 DEFAULT_SUMMARY_PROMPT = """Compress the following earlier conversation into a compact briefing

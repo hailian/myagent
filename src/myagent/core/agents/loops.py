@@ -311,20 +311,25 @@ class ReActLoop(BaseLoop):
         memory = await self.memory_block(subject, last_user)
         knowledge, found = await self.knowledge_block(last_user, ctx)
         citations.extend(found)
+        summary_cache: tuple[tuple[str, ...], str] | None = None  # (被压缩消息 id, 摘要)——见中-14
         while True:
             budget.check()
             step_no = budget.next_step()
             await self.events.emit(EventType.STEP_STARTED, {"step": step_no, "mode": "react"})
-            messages, context_budget, new_summary = await self.services.context_builder.build(
+            messages, context_budget, new_summary, summarized_ids = await self.services.context_builder.build(
                 system=self._system_messages(subject),
                 history=state.messages,
                 tool_schemas=tool_schemas,
                 memory_block=memory,
                 knowledge_block=knowledge,
                 rolling_summary=state.rolling_summary,
+                prior=summary_cache,
             )
             if new_summary is not None:
                 state.rolling_summary = new_summary
+            if summarized_ids and state.rolling_summary:
+                # 摘要与其覆盖窗口绑定缓存：窗口未变化时 build 直接复用，不再每步重算
+                summary_cache = (summarized_ids, state.rolling_summary)
             message = await self.call_model(messages=messages, tool_schemas=tool_schemas, budget=budget)
             routed = message.metadata.get("model", routed)
             state.add(message)
@@ -515,7 +520,7 @@ class PlanExecuteLoop(BaseLoop):
         subject: str,
     ) -> Message:
         digest = "\n".join(f"[{p['id']}] {p['title']}（{p['status']}）: {truncate_text(p['result'], 800)}" for p in progress)
-        messages, _cb, _s = await self.services.context_builder.build(
+        messages, _cb, _s, _ids = await self.services.context_builder.build(
             system=self._system(),
             history=state.messages,
             tool_schemas=[],
@@ -705,7 +710,7 @@ class SupervisorLoop(BaseLoop):
             fallback = ReActLoop(self.services, self.spec, self.events)
             return (await fallback.run(state, _StubContext(), budget, subject=subject)).final
         digest = "\n\n".join(f"【{r['agent']}】{r['report']}" for r in reports)
-        messages, _cb, _s = await self.services.context_builder.build(
+        messages, _cb, _s, _ids = await self.services.context_builder.build(
             system=[
                 Message(
                     role=Role.SYSTEM,

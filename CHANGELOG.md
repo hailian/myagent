@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- 滚动摘要按压缩窗口缓存复用（list.md 中-14）：`ContextBuilder.build` 每次调用都重新生成摘要，而 ReAct 循环每步 build——长会话里摘要 LLM 调用翻倍且不计入任何预算。`build` 现返回被压缩消息的 id 序列，调用方缓存 (窗口 id, 摘要) 并经新 `prior` 参数传回——窗口未变化直接复用（notes 记 "summary reused"），变化才重新生成；ReAct 循环接线每 run 缓存。回归测试：同窗口复用零调用、窗口变化重新生成。
 - 输出护栏的截断/PII 脱敏不再短路 block 规则（list.md 中-13）：`check_output` 的超长截断与 PII 脱敏两处提前 return，让命中 block 规则的内容以 `allowed=True` 放行。现在软修复照做、block 规则照查——命中规则的输出仍被拦截，仅 PII/超长的正常输出行为不变。回归测试：PII+规则→block、超长+规则→block、仅 PII→脱敏放行。
 - 停车取消的终态事件推送给在等 SSE 的订阅者（list.md 中-12）：`_cancel_parked` 的新 emitter 无任何 sink——用户取消停车 run 后，控制台/SSE 流只能等 600s 空闲超时才断。现在 fanout 接线到取消 emitter（与高-5 的"先落库后通知"一致）。回归测试：订阅者能在取消后收到 `run.cancelled`。
 - 演示模型 tool_call id 跨请求唯一（list.md 中-16）：`DemoLLM.stream` 每个请求新建内部 ScriptedLLM、游标恒从 0 起——同一会话多步工具调用的 id 全是 `call_0_0`，前端按 call_id 配对工具卡、审计按 id 关联参数全部错乱。ScriptedLLM 新增 `call_no_offset`，DemoLLM 维持实例级递增偏移。回归测试：两次请求的 tool_call id 互不相同。

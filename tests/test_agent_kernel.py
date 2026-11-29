@@ -635,6 +635,33 @@ async def test_parked_cancel_pushes_terminal_event_to_subscribers(settings):
         runner.unsubscribe(run.id, queue)
 
 
+async def test_context_summary_reused_while_window_unchanged():
+    """滚动摘要按"被压缩窗口"缓存复用（list.md 中-14）：ReAct 每步 build，
+    窗口不变时不再每步调用一次 summarizer（原实现长会话模型调用翻倍）。"""
+    calls: list[int] = []
+
+    class _CountingSummarizer:
+        async def summarize_history(self, msgs):  # noqa: ANN001, ANN202
+            calls.append(1)
+            return "要点：此前讨论了上下文压缩。"
+
+    from myagent.core.types import user_message
+
+    builder = ContextBuilder(max_input_tokens=600, keep_last=4, summarizer=_CountingSummarizer())
+    history = [user_message(f"第 {i} 条历史消息，内容足够长以触发压缩逻辑。{i * 7} 号订单状态已同步。") for i in range(20)]
+    messages, _budget, summary1, basis1 = await builder.build(system=[], history=list(history), tool_schemas=[])
+    assert summary1 and calls == [1]
+    # 同一窗口再次 build（ReAct 下一步）→ 复用摘要，不调用 summarizer
+    messages2, _b2, summary2, basis2 = await builder.build(
+        system=[], history=list(history), tool_schemas=[], prior=(basis1, summary1)
+    )
+    assert calls == [1], f"窗口未变化时应复用摘要，实际调用 {len(calls)} 次"
+    assert summary2 == summary1 and basis2 == basis1
+    # 窗口变化（历史追加）→ 重新生成
+    await builder.build(system=[], history=history + [user_message("新增一条溢出窗口的消息。")], tool_schemas=[], prior=(basis1, summary1))
+    assert len(calls) == 2, "窗口变化后应重新生成摘要"
+
+
 # ───────────────────────── plan-and-execute ─────────────────────────
 PLAN_JSON = json.dumps(
     {
