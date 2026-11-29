@@ -74,11 +74,14 @@ class KnowledgeService:
         chunk_overlap: int = 80,
         metadata: dict[str, Any] | None = None,
         principal: Principal | None = None,
+        replace_existing: bool = True,
     ) -> Document:
         self._require_write(principal)
         if not text or not text.strip():
             raise RetrievalError("cannot ingest empty text")
         title = title or "未命名文档"
+        if replace_existing:
+            await self._delete_same_title(kb, title, principal=principal)
         document_id = new_id("doc")
         page_map = None
         chunks = chunk_with_metadata(text, size=chunk_size, overlap=chunk_overlap, title=title, page_map=page_map)
@@ -122,6 +125,7 @@ class KnowledgeService:
         chunk_size: int = 500,
         chunk_overlap: int = 80,
         principal: Principal | None = None,
+        replace_existing: bool = True,
     ) -> Document:
         self._require_write(principal)
         path = Path(path)
@@ -129,6 +133,8 @@ class KnowledgeService:
         if not text.strip():
             raise RetrievalError(f"'{path.name}' contains no extractable text")
         resolved_title = title or guess_title(path, text)
+        if replace_existing:
+            await self._delete_same_title(kb, resolved_title, principal=principal)
         chunks = chunk_with_metadata(text, size=chunk_size, overlap=chunk_overlap, title=resolved_title, page_map=page_map)
         document_id = new_id("doc")
         vectors = await self.embedder.embed([c["text"] for c in chunks])
@@ -168,6 +174,7 @@ class KnowledgeService:
         kb: str = "default",
         title: str = "",
         principal: Principal | None = None,
+        replace_existing: bool = True,
     ) -> Document:
         self._require_write(principal)
         text, page_map = await _to_thread(parse_bytes, data, filename, self.ocr)
@@ -181,6 +188,7 @@ class KnowledgeService:
             source=filename,
             metadata={"filename": filename},
             principal=principal,
+            replace_existing=replace_existing,
         )
 
     async def delete_document(self, document_id: str, *, principal: Principal | None = None) -> bool:
@@ -196,6 +204,20 @@ class KnowledgeService:
         if self.metrics is not None:
             self.metrics.incr("kb_documents_total", {"kb": document.kb, "event": "deleted"})
         return True
+
+    async def _delete_same_title(self, kb: str, title: str, *, principal: Principal | None = None) -> int:
+        """同知识库同标题的旧文档视为同一份内容的更新版本：入库前删除。
+
+        避免重复入库污染知识库（同 title = 同一份文档的更新版本）；
+        replace_existing=False 可恢复旧行为（追加为新文档）。
+        """
+        removed = 0
+        for document in await self.list_documents(kb):
+            if document.title == title and await self.delete_document(document.id, principal=principal):
+                removed += 1
+        if removed and self.metrics is not None:
+            self.metrics.incr("kb_documents_total", {"kb": kb, "event": "replaced"}, removed)
+        return removed
 
     # ───────────────────────── search ─────────────────────────
     async def search(

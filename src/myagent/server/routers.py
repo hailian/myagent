@@ -49,6 +49,7 @@ class KBIngestText(BaseModel):
     kb: str = "default"
     chunk_size: int = 500
     chunk_overlap: int = 80
+    replace_existing: bool = True  # 同 kb+title 视为更新（去重），False 追加新文档
 
 
 class KBSearch(BaseModel):
@@ -396,6 +397,7 @@ async def ingest_text(body: KBIngestText, state: StateDep, principal: PrincipalD
         chunk_size=body.chunk_size,
         chunk_overlap=body.chunk_overlap,
         principal=principal,
+        replace_existing=body.replace_existing,
     )
     await state.store.audit(
         actor=principal.subject, action="kb.ingest", resource=document.id, detail={"kb": body.kb, "title": document.title}
@@ -410,13 +412,15 @@ async def ingest_file(
     file: Annotated[UploadFile, File(...)],
     kb: str = Form("default"),
     title: str = Form(""),
+    replace_existing: bool = Form(True),
 ):
     require(principal, "kb:write")
     data = await file.read()
     if len(data) > 20_000_000:
         raise AppError("file too large (20MB limit)", status_code=413)
     document = await state.services.knowledge.ingest_bytes(
-        data, file.filename or "upload.txt", kb=kb, title=title, principal=principal
+        data, file.filename or "upload.txt", kb=kb, title=title, principal=principal,
+        replace_existing=replace_existing,
     )
     await state.store.audit(
         actor=principal.subject, action="kb.ingest", resource=document.id, detail={"kb": kb, "filename": file.filename}

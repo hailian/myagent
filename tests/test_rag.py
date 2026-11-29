@@ -373,6 +373,22 @@ async def test_permissions_gate_ingest_and_search(kb: KnowledgeService, tmp_path
     assert await anon_kb.search("x", principal=None) == []
 
 
+async def test_ingest_same_title_replaces_existing(kb: KnowledgeService):
+    """同 kb+title 二次入库视为更新（去重）：旧文档删除、内容替换；False 恢复追加旧行为。"""
+    first = await kb.ingest_text("旧版本内容：一年保修", title="产品手册", kb="docs")
+    assert (await kb.stats("docs"))["documents"] == 1
+    second = await kb.ingest_text("新版本内容：两年保修", title="产品手册", kb="docs")
+    assert second.id != first.id
+    stats = await kb.stats("docs")
+    assert stats == {"documents": 1, "chunks": stats["chunks"]}  # 仍只有一篇（旧块被级联删除）
+    hits = await kb.search("保修", top_k=5)
+    assert all("一年保修" not in hit.text for hit in hits)  # 旧块不再被检索
+    # 追加旧行为（False）
+    extra = await kb.ingest_text("另一份手册", title="产品手册", kb="docs", replace_existing=False)
+    assert (await kb.stats("docs"))["documents"] == 2
+    _ = extra
+
+
 async def test_ingest_empty_text_rejected(kb: KnowledgeService):
     with pytest.raises(RetrievalError):
         await kb.ingest_text("   ", title="空文档")
