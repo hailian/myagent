@@ -554,7 +554,7 @@ class SupervisorLoop(BaseLoop):
                 EventType.HANDOFF,
                 {"to": name, "instruction": truncate_text(instruction, 300), "round": round_no + 1},
             )
-            handoffs.append({"to": name, "round": round_no + 1})
+            handoffs.append({"to": name, "round": round_no + 1, "salvaged": bool(decision.get("salvaged"))})
             sub_state = ConversationState(messages=list(state.messages))
             sub_loop = ReActLoop(self.services, sub_spec, self.events)
             sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
@@ -633,8 +633,10 @@ class SupervisorLoop(BaseLoop):
             Message(role=Role.SYSTEM, content=system),
             user_message(f"用户请求：{goal}\n\n已收到的报告：\n{conversation}"),
         ]
+        raw_outputs: list[str] = []
         for _attempt in (1, 2):
             message = await self.call_model(messages=messages, tool_schemas=[], budget=budget, stream_events=False)
+            raw_outputs.append(message.content or "")
             data = extract_json(message.content)
             if isinstance(data, dict):
                 if data.get("final"):
@@ -651,6 +653,13 @@ class SupervisorLoop(BaseLoop):
                     role=Role.USER, content='输出必须是 JSON，如 {"agent":"kb_qa","instruction":"查询退货政策"} 或 {"final":true}'
                 )
             )
+        # 弱模型兜底：两次修正后仍拿不到合法 JSON 时，从原文（含第一次尝试）
+        # 中捞子代理名——明确提到哪个专家就转交哪个，避免多智能体编排静默
+        # 塌缩成单代理直答。提及多个/零个才退回 final:true 整合现有报告。
+        for text in reversed(raw_outputs):
+            hits = [name for name in self.subagents if name in text]
+            if len(hits) == 1:
+                return {"agent": hits[0], "instruction": goal, "salvaged": True}
         return {"final": True}  # degrade: integrate whatever we have
 
     async def _integrate(

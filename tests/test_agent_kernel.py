@@ -420,6 +420,51 @@ async def test_supervisor_degrades_when_subagent_missing(settings):
     assert run.handoffs == []  # no delegation needed
 
 
+async def test_supervisor_salvages_agent_name_from_invalid_json(settings):
+    """弱模型两次决策都输出不了合法 JSON：从原文中识别子代理名并转交，而非静默塌缩成直答。"""
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=3)
+    supervisor = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa"], max_steps=8)
+    runner, llm = make_kernel(
+        [
+            turn(content="我觉得应该转交给 kb_qa 查询退货政策"),  # decide #1：非法 JSON，但提到 kb_qa
+            turn(content="抱歉我没理解，让我想想该怎么处理"),  # decide #2：非法 JSON，无名字 → 从 #1 兜底捞回
+            turn(content="政策规定 7 天无理由退货。"),  # kb_qa 报告
+            turn(content=json.dumps({"final": True}, ensure_ascii=False)),  # decide #2 轮：报告已足够
+            turn(content="我们的退货政策是 7 天无理由退货。"),  # integrate
+        ],
+        settings,
+        specs=[supervisor, kb],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "退货政策是什么", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert run.handoffs and run.handoffs[0]["to"] == "kb_qa"
+    assert run.handoffs[0]["salvaged"] is True, "应标记为兜底捞回的转交"
+    assert "7 天" in run.output
+
+
+async def test_supervisor_ambiguous_mention_still_degrades(settings):
+    """原文提及多个子代理（无法定夺）时保持保守降级：不转交，整合直答。"""
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=3)
+    cs = AgentSpec(name="customer_service", mode="react", system_prompt="客服", max_steps=3)
+    supervisor = AgentSpec(
+        name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8
+    )
+    runner, llm = make_kernel(
+        [
+            turn(content="kb_qa 和 customer_service 都可以处理这个问题"),  # decide #1：提及两个，歧义
+            turn(content="这不是合法的 JSON"),  # decide #2：仍非法
+            turn(content="直接回答：政策是 7 天。"),  # integrate（无报告 → ReAct 直答）
+        ],
+        settings,
+        specs=[supervisor, kb, cs],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "问个问题", wait=True)
+    assert run.status is RunStatus.COMPLETED and "7 天" in run.output
+    assert run.handoffs == []  # 歧义不硬转交
+
+
 async def test_supervisor_parallel_fanout_runs_all_experts(settings):
     """主管一次并行派发多个专家（asyncio.gather 并发、各自独立会话），全部报告进整合。"""
     kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=3)
