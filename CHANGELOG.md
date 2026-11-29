@@ -4,6 +4,40 @@
 
 ## [Unreleased]
 
+### Security（2026-11-29 全库审计修复）
+
+- 沙箱网络隔离：`python_execute` 默认经 `unshare -r -n` 在独立网络命名空间运行（`MYAGENT_TOOLS__SANDBOX_ISOLATE_NET=auto/on/off`）——沙箱代码无法再绕过 SSRF 防护外联/访问云元数据；unshare 不可用降级告警（009119f）。
+- 沙箱进程治理：子进程退出时 atexit 清理 setsid 孤儿；超时路径先杀 /proc 后代再杀进程组、二次 `communicate` 加超时并兜底关闭管道——`timeout=3` 被拖到 15s+ 的组合攻击不再成立，且不留后台进程（138dae9）。
+- RBAC 收紧：editor 不再借 `session:*` 跨属主读/改/删他人会话或审批他人 run；`GET /runs` 不带 session_id 时按 subject 过滤；feedback 校验属主；`GET /agents` 需登录；`audit/purge` 与 `cache/invalidate` 改独立写权限（69762d9）。
+- 开发默认凭据：dev admin key 每进程随机生成（`myagent serve` 打印到 stdout），默认监听收紧为 127.0.0.1；production 强制显式 `MYAGENT_AUTH__API_KEYS`；非回环监听 + dev key 组合启动告警（bddf35d）。
+- 密钥外发：环境变量兜底 key 与厂商端点配对——`OPENAI_API_KEY` 不再被发往默认智谱端点；显式配置过的 base_url 永远尊重用户（aaeba99）。
+- 应答缓存隔离：exact key 含 subject、语义层按 subject+agent 过滤——A 用户/其他 agent 的答案不再外借；`invalidate` 透传 Redis 共享层（f125c81）。
+- production 配置核查不再被 `auth.enabled` 短路：debug/CORS `*`/审计关/限流关/默认沙箱检查对网关后部署同样生效（aaeba99）。
+
+### Changed
+
+- run 生命周期收口：停车（waiting_approval）的 run 可直接取消并向订阅者推终态事件；删除只写不读的 `_cancel_requested`；`_tasks` 由 done_callback 清理；启动时把崩溃遗留的非终态 run 收口为 failed（2acdb3d）。
+- 限流：未认证请求按来源 IP 消耗匿名桶（此前对匿名流量完全不生效）；429 带 `Retry-After`；CORS 中间件移至最外层（预检不消耗预算、429 亦带 CORS 头）（cacc79d）。
+- 错误响应统一为 `{"error": {code, message, details, retryable}}` 信封：路由内 HTTPException、未知路由、405 全部覆盖；对非停车 run 提交审批返回 409 而非 500（331de5b）。
+- 事件持久化增量写：`update_run` 只插入未持久化的 seq——内存环形截断（keep=1000）挤掉的早期 `tool.call` 不再被终态全量重写从 DB 一并抹掉，断线重放/评测 tool_recall 不再受损（fa22356）。
+- 评测：延迟预算改用 run 墙钟耗时（原读不存在的 `usage.latency_ms` 恒为 0，断言永远通过）；LLM judge 分数夹取 [0,1]；及格线提为共享常量；eval 会话 try/finally 清理（3f1762d）。
+- Docker/compose：`ARG INSTALL_EXTRAS` 注释移出行内（原被并入参数值）；`env_file` 缺 `.env` 不报错（compose v2.24+）并纠正 `--env-file` 语义说明；INSTALL_EXTRAS 预装 postgres/redis 使 profile 开箱即用；postgres 口令参数化 + 健康检查（750b06a）。
+
+### Fixed
+
+- 消费者提前放弃流（用户"停止"/SSE 断开）不再计入熔断失败——CancelledError/GeneratorExit 与上游故障区分，避免 5 次取消误开 60s 熔断（b6b94b0）。
+- `registry.metrics` 接线：`/metrics` 的工具调用指标真实产生（原恒为 None 永不产生）；LangGraph 未安装时报可操作错误而非裸 ModuleNotFoundError（3f1762d）。
+- 离线环境知识库链路报错可操作：嵌入模型加载失败抛 `EmbeddingError`(503) 含预下载/配置指引，CLI ingest/kb-reembed 不再裸 traceback；tiktoken 编码加载移入后台线程——慢网首次请求不再冻结事件循环（3b0540a）。
+- CLI：`audit-purge` 未传参回落配置值（原打印 ">None 天"）；`mcp probe` 按配置装配连接（原 `services.mcp` 恒 None 永远"找不到服务器"）；修复 `mcp` 子命令组未绑入口导致的一执行就 AttributeError（3792477）。
+- 控制台九处缺陷：评测对比改用报告的评测 ID（原传数据集名必 404，功能不可用）；"停止"按钮取消后清空 runIdRef（原从第二条消息起取消旧 run）；轮询不再重置选中 run；RunsView 改走 api.ts；流式工具卡按 `tool_call_id` 配对；新会话匹配运算符优先级；API key 输入改 password 且填入后即时刷新平台信息；全局 ErrorBoundary；外链 noopener（8c11eaa）。
+- pyproject 显式声明 `httpx2`（MCP Streamable HTTP 传输与测试直用，此前仅为传递依赖）（82002c3）。
+- 可选依赖测试补 skipif：cv2×4 / opentelemetry-sdk / langgraph 未安装时跳过而非 ImportError——CI 不装 extras 也能全绿（0fd62d1）。
+
+### Docs
+
+- todo.md 整合全库审计发现 29 条（P1 安全 11 / P2 质量 12 / P3 1 / 技术债 5，条目附 文件:行 证据并标【实测】/【读码】）（84804a4），修复后逐条回勾（fd8b466、ba40916）。
+- README/AGENTS 与实现对齐：断线重放改为 `GET /runs/{id}/events?after_seq=N` 真实语义并删除 chat 不可达的 Last-Event-ID 分支；评测集如实为 JSON；追踪描述按实际（OTel run/tool span）；CLI 9 个子命令；demo 4 个场景；测试 12 文件 200+；PII 脱敏范围收窄；`make dev` 补齐全部 extras（05dbb8d）。
+
 ### Added
 
 - AGENTS.md：AI 编码代理工作指南（离线测试纪律、架构约定、已知坑）。
