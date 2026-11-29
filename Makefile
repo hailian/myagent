@@ -1,4 +1,4 @@
-.PHONY: install dev test coverage lint format run demo eval clean
+.PHONY: install dev test test-offline coverage lint format run demo eval clean web-dev web-build chat
 
 PYTHON ?= .venv/bin/python
 
@@ -11,6 +11,9 @@ dev: ## 安装全部可选依赖（ocr 需另装：权重较大且仅本地可�
 
 test: ## 全量测试（离线）
 	$(PYTHON) -m pytest tests/ -q
+
+test-offline: ## 禁网跑全量测试——阻断非本机连接（黄金法则 1 的机制保障；进程级，见 tests/conftest.py）
+	MYAGENT_TEST_NET_BLOCK=1 $(PYTHON) -m pytest tests/ -q
 
 coverage: ## 测试 + 覆盖率报告（来源统一由 pyproject [tool.coverage.run] 提供）
 	$(PYTHON) -m pytest tests/ --cov --cov-report=term-missing -q
