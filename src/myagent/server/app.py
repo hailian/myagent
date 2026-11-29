@@ -71,9 +71,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await purge_task
         await shutdown(state)
 
+    from .. import __version__
+
     app = FastAPI(
         title=settings.app_name,
-        version="0.1.0",
+        version=__version__,  # 单一来源：src/myagent/__init__.py，避免与 pyproject 双处漂移
         description="LLM Agent platform: planning, tools, memory, RAG, MCP, multi-agent, evals.",
         lifespan=lifespan,
     )
