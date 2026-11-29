@@ -215,10 +215,6 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep, requ
                         await asyncio.sleep(0.03)
                     break
         finally:
-            import sys
-
-            exc = sys.exc_info()[1]
-            print(f"[debug] SSE 生成器退出: exc={type(exc).__name__ if exc else None} {str(exc)[:120]}", flush=True)
             state.runner.unsubscribe(run_id, queue)
 
     return StreamingResponse(
