@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..core.events import EventType
 from ..core.llm.base import ChatParams
 from ..core.types import Message, Role
 from ..utils import truncate_text
@@ -46,7 +47,8 @@ def score_case(case: Any, run: Any) -> CaseResult:
     """Run the deterministic metrics for one case against a finished run."""
     scores: dict[str, Any] = {}
     output = run.output or ""
-    tool_names = [e.data.get("tool") for e in run.events if e.type == "tool.call"]
+    # 引用枚举而非字面量：与 loops/runner 的发射点同源（外审小瑕疵）
+    tool_names = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_CALL]
     usage = run.usage or {}
 
     if case.expected_contains:
