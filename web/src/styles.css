@@ -408,3 +408,16 @@ details.reasoning[open] summary::before { content: "▾ "; }
   max-height: 260px;
   overflow-y: auto;
 }
+
+/* 思考中动画与流式光标 */
+.reasoning-body { color: var(--muted); }
+details.reasoning[open] .reasoning-body::after {
+  content: "▍";
+  animation: blink 1s step-end infinite;
+}
+@keyframes blink { 50% { opacity: 0; } }
+.markdown-body.streaming > *:last-child::after {
+  content: "▍";
+  animation: blink 1s step-end infinite;
+  color: var(--accent);
+}

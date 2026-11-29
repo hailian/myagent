@@ -180,8 +180,9 @@ async def startup(state: AppState) -> None:
         state.services.metrics.incr("app_started_total", {"app": state.settings.app_name})
     if state.store is not None and state.engine is not None:
         await init_db(state.engine)
-        # 启动收口：崩溃遗留的 running/waiting_approval run 已无宿主任务，
-        # 标记 failed 释放会话并发 slot（审计 P1-10）
+        # 启动收口：崩溃遗留的 running run 已无宿主任务，标记 failed 释放
+        # 会话并发 slot（审计 P1-10）。waiting_approval 是合法停车（可跨进程
+        # 审批/取消），不收口——live-approval-259 复盘。
         if hasattr(state.store, "reconcile_orphan_runs"):
             reclaimed = await state.store.reconcile_orphan_runs()
             if reclaimed:

@@ -533,6 +533,23 @@ async def _start_refund_and_wait_approval(http) -> tuple[str, str]:
                     return run_id, session["id"]
 
 
+async def test_approval_audit_records_tool_and_arguments(client):
+    """审批审计先于执行落库，且带工具名与参数（live-approval-259 复盘：原实现
+    读 decide_approval 返回后已置空的 pending_call，tool 恒为 null）。"""
+    http, _state = client
+    run_id, _sid = await _start_refund_and_wait_approval(http)
+    assert run_id, "应先收到 approval.required"
+    resp = await http.post(f"/api/v1/runs/{run_id}/approval", headers=auth_headers(EDITOR_KEY), json={"decision": "deny"})
+    assert resp.status_code == 200
+    audit = (await http.get("/api/v1/audit", headers=auth_headers(ADMIN_KEY), params={"action": "run.approval"})).json()[
+        "records"
+    ]
+    row = next(r for r in audit if r["resource"] == run_id)
+    assert row["outcome"] == "denied" and row["detail"]["decision"] == "deny"
+    assert row["detail"]["tool"] == "process_refund"
+    assert row["detail"]["arguments"]["order_id"] == "ORD20240002"
+
+
 async def test_runs_listing_filter_and_missing_404(client):
     http, _state = client
     session = (await http.post("/api/v1/sessions", headers=auth_headers(EDITOR_KEY), json={"agent": "general"})).json()["session"]

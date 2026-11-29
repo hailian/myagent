@@ -77,8 +77,11 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     setInput("");
     const controller = new AbortController();
     abortRef.current = controller;
-    const stream: ChatMessage[] = [];
-    setLive([{ role: "user", content }]);
+    const stream: ChatMessage[] = [{ role: "user", content }];  // 用户消息常驻流数组，不被事件覆盖
+    setLive([
+      { role: "user", content },
+      { role: "assistant", content: "", reasoning: "…" },
+    ]);
     let pending: { runId: string; toolCallId: string; tool: string; args: string } | null = null;
     try {
       await streamChat(
@@ -137,13 +140,18 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
       const items = await refreshSessions();
       // 先按标题匹配本次消息，匹配不到才取最新会话（原实现 `|| items[0]` 写在
       // find 谓词内恒为真值，导致无论匹配与否都取第一条）
-      const created = items.find((s) => s.title.includes(content.slice(0, 12))) || items[0];
+      const created = items.find((s) => s.title.includes(content.slice(0, 12)));
       if (!activeId && created) {
         setActiveId(created.id);
         const { session } = await api.session(created.id);
         setMessages(session.messages || []);
       } else if (activeId) {
         const { session } = await api.session(activeId);
+        setMessages(session.messages || []);
+      } else if (items.length) {
+        // 兜底：标题匹配失败时取最新会话
+        setActiveId(items[0].id);
+        const { session } = await api.session(items[0].id);
         setMessages(session.messages || []);
       }
     } catch (err) {
@@ -338,6 +346,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
               toolArgs={message.toolArgs}
               toolOk={message.toolOk}
               citations={message.citations}
+              streaming={busy}
             />
           ))}
           {approval && (
@@ -382,6 +391,7 @@ function MessageBubble(props: {
   toolArgs?: string;
   toolOk?: boolean;
   citations?: Citation[];
+  streaming?: boolean;  // 流式进行中：思考展开 + 打字光标
 }) {
   if (props.role === "tool") {
     return (
@@ -400,13 +410,16 @@ function MessageBubble(props: {
     <div className={`msg ${props.role}`}>
       {props.agentTag && <div className="agent-tag">{props.agentTag}</div>}
       {props.reasoning && (
-        <details className="reasoning">
-          <summary>💭 思考过程（点击展开）</summary>
+        <details className="reasoning" open={props.streaming || undefined}>
+          <summary>💭 {props.streaming && !props.content ? "思考中…" : "思考过程（点击展开）"}</summary>
           <div className="reasoning-body">{props.reasoning}</div>
         </details>
       )}
       {props.role === "assistant" ? (
-        <div className="markdown-body" dangerouslySetInnerHTML={{ __html: renderMarkdown(props.content || "") }} />
+        <div
+          className={`markdown-body ${props.streaming ? "streaming" : ""}`}
+          dangerouslySetInnerHTML={{ __html: renderMarkdown(props.content || "") }}
+        />
       ) : (
         props.content
       )}

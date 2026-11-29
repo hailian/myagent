@@ -191,13 +191,16 @@ class DatabaseStore(SessionStore):
         return [_row_to_run(row, []) for row in rows]
 
     async def reconcile_orphan_runs(self) -> int:
-        """启动收口：上一进程崩溃遗留的非终态 run 统一标记为 failed。
+        """启动收口：上一进程崩溃遗留的 running run 标记为 failed。
 
         这些 run 已无宿主任务，不收口会永久占据会话并发 slot（审计 P1-10）。
+        waiting_approval 不在此列：那是合法停车，pending_call 与会话历史已
+        持久化，decide_approval 可在新进程里恢复——重启就 failed 等于静默
+        取消人工决策（live-approval-259 复盘）；卡死的停车可显式取消。
         """
         stmt = (
             update(RunRow)
-            .where(RunRow.status.in_([RunStatus.RUNNING.value, RunStatus.WAITING_APPROVAL.value]))
+            .where(RunRow.status == RunStatus.RUNNING.value)
             .values(status=RunStatus.FAILED.value, error="interrupted by server restart", finished_at=time.time())
         )
         async with self.factory() as session:

@@ -371,7 +371,9 @@ def test_fallback_key_pairs_with_vendor_endpoint(monkeypatch, tmp_path: Path):
 
 
 async def test_reconcile_orphan_runs(settings, tmp_path):
-    """启动收口：崩溃遗留的非终态 run 标记 failed，释放并发 slot（审计 P1-10）。"""
+    """启动收口：崩溃遗留的 running run 标记 failed 释放并发 slot（审计 P1-10）；
+    waiting_approval 是合法停车（pending_call 已持久化、可跨进程审批/取消），不收口
+    （live-approval-259 复盘：重启杀掉待审批等于静默取消人工决策）。"""
     settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'reconcile.db'}"
     engine = make_engine(settings.database_url)
     await init_db(engine)
@@ -379,10 +381,10 @@ async def test_reconcile_orphan_runs(settings, tmp_path):
     session = await store.create_session("alice", "general")
     for status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL, RunStatus.COMPLETED):
         await store.create_run(RunRecord(id=f"run-{status.value}", session_id=session.id, agent="general", status=status))
-    assert await store.reconcile_orphan_runs() == 2
-    for status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL):
-        run = await store.get_run(f"run-{status.value}")
-        assert run.status is RunStatus.FAILED and run.error and run.finished_at is not None
+    assert await store.reconcile_orphan_runs() == 1
+    run = await store.get_run("run-running")
+    assert run.status is RunStatus.FAILED and run.error and run.finished_at is not None
+    assert (await store.get_run("run-waiting_approval")).status is RunStatus.WAITING_APPROVAL
     assert (await store.get_run("run-completed")).status is RunStatus.COMPLETED
 
 
@@ -506,3 +508,52 @@ async def test_database_store_roundtrips_tool_protocol(settings, tmp_path):
     assert loaded.messages[1].tool_calls[0].raw_arguments == '{"expression": "1+1"}'
     assert loaded.messages[2].tool_call_id == "c1"
     await engine.dispose()
+
+
+async def test_audit_sink_records_only_executed_tools():
+    """审计 sink 只在真实执行（TOOL_RESULT）后落行（live-approval-259 复盘）。
+
+    原实现订阅 TOOL_CALL：审批停车/被拒的调用从未执行却记成 ok，审批恢复再发
+    一次 TOOL_CALL 还会让同一次执行落双行——审计链顺序与结果双重失真。
+    """
+    from myagent.core.runtime.runner import AgentRunner
+
+    records: list[dict] = []
+
+    class _Store:
+        async def audit(self, **kwargs):
+            records.append(kwargs)
+
+    class _Session:
+        id = "sess-audit"
+        subject = "alice"
+
+    runner = AgentRunner.__new__(AgentRunner)
+    runner.store = _Store()
+    emitter = EventEmitter("run-audit")
+    runner._attach_audit(emitter, "run-audit", _Session(), None)
+
+    # 停车：TOOL_CALL + approval.required，无 TOOL_RESULT → 不落审计
+    await emitter.emit("tool.call", {"tool": "process_refund", "arguments": {"amount": 1}, "tool_call_id": "c1"})
+    await emitter.emit("approval.required", {"tool": "process_refund"})
+    assert records == []
+
+    # 恢复执行：TOOL_CALL 重发 + TOOL_RESULT → 恰好一行，带参数与延迟
+    await emitter.emit("tool.call", {"tool": "process_refund", "arguments": {"amount": 1}, "tool_call_id": "c1"})
+    await emitter.emit(
+        "tool.result",
+        {"tool": "process_refund", "tool_call_id": "c1", "success": True, "output": "ok", "latency_ms": 1.2},
+    )
+    assert len(records) == 1
+    row = records[0]
+    assert row["action"] == "tool.invoke" and row["resource"] == "process_refund" and row["outcome"] == "ok"
+    assert row["detail"]["arguments"] == {"amount": 1} and row["detail"]["run_id"] == "run-audit"
+    assert row["session_id"] == "sess-audit" and row["actor"] == "alice"
+
+    # 失败执行 → outcome=error
+    await emitter.emit("tool.call", {"tool": "boom", "arguments": {}, "tool_call_id": "c2"})
+    await emitter.emit(
+        "tool.result",
+        {"tool": "boom", "tool_call_id": "c2", "success": False, "output": "err", "latency_ms": 0.5},
+    )
+    assert len(records) == 2 and records[1]["outcome"] == "error"

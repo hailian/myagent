@@ -285,15 +285,23 @@ async def decide_approval(run_id: str, body: ApprovalRequest, state: StateDep, p
         # 对非停车 run 提交审批是调用方错误：409 而非 500（审计 P2，原实现
         # 落到 runner 的 ValueError 被兜底成 internal_error）
         raise ConflictError(f"run '{run_id}' is not waiting for approval (status: {run.status.value})")
-    run = await state.runner.decide_approval(run_id, body.decision, tool_call_id=body.tool_call_id)
+    # 审批审计先于执行落库，并带上工具名与参数（live-approval-259 复盘：
+    # 原实现读 decide_approval 返回后的 run.pending_call——已被置空，tool 恒
+    # 为 null；且审计晚于退款执行，审计链顺序失真）。参数由仓储侧脱敏。
+    pending = run.pending_call
     await state.store.audit(
         actor=principal.subject,
         action="run.approval",
         resource=run_id,
         session_id=run.session_id,
         outcome="ok" if body.decision == "approve" else "denied",
-        detail={"decision": body.decision, "tool": run.pending_call.name if run.pending_call else None},
+        detail={
+            "decision": body.decision,
+            "tool": pending.name if pending else None,
+            "arguments": pending.arguments if pending else None,
+        },
     )
+    run = await state.runner.decide_approval(run_id, body.decision, tool_call_id=body.tool_call_id)
     return {"run": _run_public(run)}
 
 

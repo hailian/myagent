@@ -227,30 +227,41 @@ class AgentRunner:
         emitter.subscribe(sink)
 
     def _attach_audit(self, emitter: Any, run_id: str, session: SessionRecord, principal: Principal | None) -> None:
-        """工具调用审计：TOOL_CALL 事件落审计表（参数由仓储侧脱敏）。
+        """工具调用审计：只在真实执行（TOOL_RESULT）后落审计表，参数按 tool_call_id 从 TOOL_CALL 关联。
 
-        原实现只有 `POST /tools/{name}/invoke` 直调写审计——agent 循环内的
-        工具调用（含审批通过后实际执行的 dangerous 调用）不落审计（todo
-        审计链）。内存 store 无 audit 接口时静默跳过。
+        原实现订阅 TOOL_CALL——审批停车/被拒的调用从未执行却记成 ok，审批恢复
+        再发一次 TOOL_CALL 还会让同一次执行落双行（live-approval-259 复盘：
+        审计表看似"先执行后审批"）。TOOL_RESULT 只在执行后发出，天然规避两类
+        失真；store 无 audit 接口时静默跳过。直调 `POST /tools/{name}/invoke`
+        不走事件流，由端点自行审计。
         """
         store = self.store
         if store is None or not hasattr(store, "audit"):
             return
         actor = principal.subject if principal is not None else session.subject
+        # 本 run 内 TOOL_CALL 的参数暂存（含即将停车/被拒的调用——它们最终不落审计）
+        pending_args: dict[str, Any] = {}
 
         async def sink(event: Any) -> None:
-            if event.type != EventType.TOOL_CALL.value:
+            if event.type == EventType.TOOL_CALL.value:
+                key = str(event.data.get("tool_call_id") or event.data.get("tool"))
+                pending_args[key] = event.data.get("arguments")
                 return
+            if event.type != EventType.TOOL_RESULT.value:
+                return
+            key = str(event.data.get("tool_call_id") or event.data.get("tool"))
             with contextlib.suppress(Exception):
                 await store.audit(
                     actor=actor,
                     action="tool.invoke",
                     resource=str(event.data.get("tool", "")),
                     session_id=session.id,
+                    outcome="ok" if event.data.get("success") else "error",
                     detail={
-                        "arguments": event.data.get("arguments"),
+                        "arguments": pending_args.get(key, {}),
                         "tool_call_id": event.data.get("tool_call_id"),
                         "run_id": run_id,
+                        "latency_ms": event.data.get("latency_ms"),
                     },
                 )
 

@@ -93,12 +93,31 @@ def get_order(order_id: str) -> ToolResult:
     name="process_refund",
     category="business",
     annotations=ToolAnnotations(destructive_hint=True),
+    description=(
+        "立即执行退款（高风险操作，调用即完成退款，不是提交申请）。"
+        "confirmed_item 必须填用户明确选定要退的商品名称，不得代用户推断；"
+        "与订单商品不一致时调用会被拒绝——此时应拒绝该订单退款并让用户选择正确商品。"
+        "amount 不超过订单实付金额。"
+    ),
 )
-def process_refund(order_id: str, amount: float, reason: str = "") -> ToolResult:
-    """执行退款（高风险操作，需要用户明确确认与人工审批）。amount 不超过订单实付金额。"""
+def process_refund(order_id: str, amount: float, confirmed_item: str, reason: str = "") -> ToolResult:
+    """执行退款（DANGEROUS，触发人工审批）。confirmed_item 为用户明确选定的商品名。"""
     order = _ORDERS.get(order_id.strip().upper())
     if order is None:
         return ToolResult.failed(f"订单 {order_id} 不存在")
+    claimed = (confirmed_item or "").strip()
+    if not claimed:
+        return ToolResult.failed("缺少 confirmed_item：必须填入用户明确选定要退的商品名称，不得代用户推断")
+    actual = order["item"]
+    # 商品不一致的确定性硬防线（live-approval-259 复盘）：用户所述商品与订单商品
+    # 不是同一件时必须拒绝，让用户选择正确商品。通俗叫法（"耳机" ⊂ "无线降噪耳机"）
+    # 视为同一件商品，按包含关系归一化（大小写与空白不敏感）。
+    norm = lambda s: "".join(s.split()).casefold()  # noqa: E731
+    if norm(claimed) not in norm(actual) and norm(actual) not in norm(claimed):
+        return ToolResult.failed(
+            f"商品不一致：订单实际商品为「{actual}」，与用户确认的商品「{claimed}」不符。"
+            "必须拒绝该订单的退款并让用户选择正确商品；确认是本订单商品后，用订单中的准确商品名重试"
+        )
     if order["id"] in _REFUNDED:
         return ToolResult.failed("该订单已退款，请勿重复操作")
     if amount <= 0 or amount > order["amount"]:

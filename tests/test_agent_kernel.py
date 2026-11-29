@@ -602,6 +602,18 @@ def test_prompt_assets_hot_reload(tmp_path: Path):
     assert "你是企业智能客服" in registry.get("customer_service").system_prompt
 
 
+def test_customer_service_persona_refuses_on_item_mismatch():
+    """「商品不一致 → 拒绝并让用户选择正确商品」必须同时在内置 persona 与随包 agents.yaml 里：
+    资产会整体覆盖内置默认，缺任何一处，行为就随部署形态（有无资产文件）改变（live-approval-259 复盘）。"""
+    from myagent.core.agents.spec import PERSONAS
+    from myagent.utils import resolve_asset
+
+    shipped = build_registry(assets_path=resolve_asset("prompts/agents.yaml")).get("customer_service").system_prompt
+    for prompt in (PERSONAS["customer_service"], shipped):
+        for marker in ("商品不一致", "不是描述问题", "禁止调用 process_refund", "让用户选择正确商品", "不算确认", "confirmed_item"):
+            assert marker in prompt, marker
+
+
 def test_registry_defaults_cover_personas():
     registry = build_registry()
     for name in ("general", "customer_service", "kb_qa", "data_analyst", "office", "supervisor"):

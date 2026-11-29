@@ -189,6 +189,14 @@ _INTENTS: list[_Intent] = [
         lambda m, text: {
             "order_id": _search_first(_ORDER_ID, text, "ORD-1001").upper(),
             "amount": float(_search_first(r"(\d+(?:\.\d+)?)\s*(?:元|块|¥|\$|yuan)", text, "99")),
+            # 演示模型无法真正核对商品：从原文提取商品词作为 confirmed_item
+            # （通俗叫法与订单商品是包含关系即可通过工具的商品一致性校验）。
+            # 提取不到时不传——工具按缺参拒绝，演示如实呈现失败而非伪造成功。
+            **(
+                {"confirmed_item": found.group()}
+                if (found := re.search(r"无线降噪耳机|机械键盘|数据线|智能手机|保温杯|办公椅|耳机|键盘|手机", text))
+                else {}
+            ),
         },
         "退款",
     ),

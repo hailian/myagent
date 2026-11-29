@@ -38,19 +38,52 @@ async def test_get_order_hits_and_misses(settings):
 
 async def test_refund_lifecycle_and_guards(settings):
     ctx = _ctx(settings)
-    ok = await business.process_refund.run({"order_id": "ORD20240002", "amount": 259.0, "reason": "质量问题"}, ctx)
+    ok = await business.process_refund.run(
+        {"order_id": "ORD20240002", "amount": 259.0, "confirmed_item": "机械键盘", "reason": "质量问题"}, ctx
+    )
     assert ok.success and "259.0" in ok.output and "质量问题" in ok.output and ok.data["order_id"] == "ORD20240002"
     # 退款后查询显示已退款
     order = await business.get_order.run({"order_id": "ORD20240002"}, ctx)
     assert order.data["status"] == "已退款"
     for arguments, message in (
-        ({"order_id": "ORD-404", "amount": 1.0}, "不存在"),
-        ({"order_id": "ORD20240002", "amount": 1.0}, "已退款"),  # 重复退款
-        ({"order_id": "ORD20240001", "amount": 0}, "0 到"),  # 非法金额
-        ({"order_id": "ORD20240001", "amount": 99999.0}, "0 到"),  # 超过实付
+        ({"order_id": "ORD-404", "amount": 1.0, "confirmed_item": "x"}, "不存在"),
+        ({"order_id": "ORD20240002", "amount": 1.0, "confirmed_item": "机械键盘"}, "已退款"),  # 重复退款
+        ({"order_id": "ORD20240001", "amount": 0, "confirmed_item": "无线降噪耳机"}, "0 到"),  # 非法金额
+        ({"order_id": "ORD20240001", "amount": 99999.0, "confirmed_item": "无线降噪耳机"}, "0 到"),  # 超过实付
+        ({"order_id": "ORD20240001", "amount": 100.0, "confirmed_item": ""}, "confirmed_item"),  # 缺参（schema 层拦截）
+        ({"order_id": "ORD20240001", "amount": 100.0, "confirmed_item": "机械键盘"}, "商品不一致"),  # 商品不一致硬防线
     ):
         result = await business.process_refund.run(arguments, ctx)
         assert result.success is False and message in result.output, arguments
+
+
+async def test_refund_item_mismatch_hard_guard(settings):
+    """商品不一致的确定性硬防线（live-approval-259 复盘）：用户所述商品与订单商品
+    不是同一件时必须拒绝，无论 reason 写得多像「可以放款」；通俗叫法（包含关系）
+    视为同一件商品——离线演示模型只有原文商品词可用，依赖此语义。"""
+    ctx = _ctx(settings)
+    # 用户说耳机、订单是机械键盘 → 拒绝（这正是事故路径）
+    mismatch = await business.process_refund.run(
+        {"order_id": "ORD20240002", "amount": 259.0, "confirmed_item": "耳机", "reason": "用户确认按实付金额全额退款"},
+        ctx,
+    )
+    assert mismatch.success is False and "商品不一致" in mismatch.output and "机械键盘" in mismatch.output
+    # 通俗叫法：耳机 ⊂ 无线降噪耳机 → 放行
+    colloquial = await business.process_refund.run({"order_id": "ORD20240001", "amount": 1299.0, "confirmed_item": "耳机"}, ctx)
+    assert colloquial.success and "已退款" in colloquial.output
+
+
+def test_refund_description_states_execution_and_item_mismatch_stop():
+    """模型只读工具描述与参数 schema：必须写明「调用即完成退款」、confirmed_item
+    必填语义与商品不一致拒绝（live-approval-259 复盘：旧文案「需要用户明确确认与
+    人工审批」被模型读成"调用后另有平台审批"，把执行退款当成了提交申请）。"""
+    description = business.process_refund.description
+    assert description.startswith("立即执行退款") and "不是提交申请" in description
+    assert "confirmed_item 必须填用户明确选定" in description and "不得代用户推断" in description
+    assert "不一致时调用会被拒绝" in description and "让用户选择正确商品" in description
+    assert "人工审批" not in description
+    # confirmed_item 是必填参数：schema 层面的硬约束
+    assert business.process_refund.parameters["required"] == ["order_id", "amount", "confirmed_item"]
 
 
 async def test_ticket_create_list_and_validation(settings):
