@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 from .config import Settings
+from .errors import EmbeddingError
 from .logging import setup_logging
 
 ASCII_BANNER = r"""
@@ -135,15 +136,21 @@ async def cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
     knowledge = state.services.knowledge
     targets = [Path(p) for p in args.paths]
     total = 0
-    for target in targets:
-        if target.is_dir():
-            files = [p for p in target.rglob("*") if p.suffix.lower() in (".md", ".txt", ".pdf", ".docx", ".html")]
-        else:
-            files = [target]
-        for path in files:
-            document = await knowledge.ingest_file(path, kb=args.kb, principal=principal)
-            print(f"✓ {path.name}: {document.chunk_count} chunks → kb={args.kb}")
-            total += 1
+    try:
+        for target in targets:
+            if target.is_dir():
+                files = [p for p in target.rglob("*") if p.suffix.lower() in (".md", ".txt", ".pdf", ".docx", ".html")]
+            else:
+                files = [target]
+            for path in files:
+                document = await knowledge.ingest_file(path, kb=args.kb, principal=principal)
+                print(f"✓ {path.name}: {document.chunk_count} chunks → kb={args.kb}")
+                total += 1
+    except EmbeddingError as exc:
+        # 离线新环境最常见故障：给可操作指引而不是裸 traceback（审计 P2）
+        print(f"✗ 入库失败：{exc}")
+        await state.services.aclose()
+        return 1
     stats = await knowledge.stats(args.kb)
     print(f"知识库 {args.kb}: {stats['documents']} 篇文档 / {stats['chunks']} 个块")
     await state.services.aclose()
@@ -156,10 +163,15 @@ async def cmd_reembed(args: argparse.Namespace, settings: Settings) -> int:
 
     state = _build_state(settings)
     knowledge = state.services.knowledge
-    report = await knowledge.reembed_mismatched(
-        kb=args.kb if args.kb != "all" else None,
-        principal=Principal.from_roles("cli", ["editor"]),
-    )
+    try:
+        report = await knowledge.reembed_mismatched(
+            kb=args.kb if args.kb != "all" else None,
+            principal=Principal.from_roles("cli", ["editor"]),
+        )
+    except EmbeddingError as exc:
+        print(f"✗ 重嵌入失败：{exc}")
+        await state.services.aclose()
+        return 1
     print(f"当前 embedding 维度: {report['current_dim']}")
     print(f"各维度块数: {report['dim_histogram']}")
     if report["mismatched"] == 0:

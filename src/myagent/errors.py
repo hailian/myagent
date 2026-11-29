@@ -179,6 +179,14 @@ class RetrievalError(AppError):
     code = "retrieval_error"
 
 
+class EmbeddingError(AppError):
+    """本地嵌入模型加载/推理失败（如离线环境缺模型权重）。"""
+
+    code = "embedding_error"
+    status_code = 503
+    retryable = True
+
+
 class EvalError(AppError):
     code = "eval_error"
 

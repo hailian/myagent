@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -36,20 +37,32 @@ def now() -> float:
 
 _TIKTOKEN_ENCODING: Any = None
 _TIKTOKEN_TRIED = False
+_TIKTOKEN_LOCK = threading.Lock()
 
 
 def _get_tiktoken_encoding() -> Any:
-    """惰性加载 o200k_base（真实 BPE 计数）；失败则永久回退启发式。"""
-    global _TIKTOKEN_ENCODING, _TIKTOKEN_TRIED
-    if not _TIKTOKEN_TRIED:
-        _TIKTOKEN_TRIED = True
-        try:
-            import tiktoken
+    """惰性加载 o200k_base（真实 BPE 计数）；失败则永久回退启发式。
 
-            _TIKTOKEN_ENCODING = tiktoken.get_encoding("o200k_base")
-            logger.debug("tiktoken o200k_base loaded — precise token counting enabled")
-        except Exception:  # noqa: BLE001 - 离线/未安装时回退
-            logger.debug("tiktoken unavailable — falling back to heuristic token estimation")
+    加载在后台线程进行（审计 P2：编码文件缺失时 tiktoken 走 requests 同步
+    下载且无超时，在事件循环上首次调用可能冻结整个服务）。完成前返回 None
+    → 调用方走启发式，loaded 后自动切精确计数。
+    """
+    global _TIKTOKEN_ENCODING, _TIKTOKEN_TRIED
+    with _TIKTOKEN_LOCK:
+        if not _TIKTOKEN_TRIED:
+            _TIKTOKEN_TRIED = True
+
+            def _load() -> None:
+                global _TIKTOKEN_ENCODING
+                try:
+                    import tiktoken
+
+                    _TIKTOKEN_ENCODING = tiktoken.get_encoding("o200k_base")
+                    logger.debug("tiktoken o200k_base loaded — precise token counting enabled")
+                except Exception:  # noqa: BLE001 - 离线/未安装时回退
+                    logger.debug("tiktoken unavailable — falling back to heuristic token estimation")
+
+            threading.Thread(target=_load, name="tiktoken-load", daemon=True).start()
     return _TIKTOKEN_ENCODING
 
 

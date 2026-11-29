@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 
-from ...errors import LLMError
+from ...errors import EmbeddingError, LLMError
 
 _WORD_RE = re.compile(r"[a-z0-9_]+")
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
@@ -75,7 +75,16 @@ class FastEmbedEmbedder(Embedder):
 
     def _ensure_loaded(self) -> Any:
         if self._model is None:
-            self._model = _shared_fastembed(self.model_name, self._cache_dir)
+            try:
+                self._model = _shared_fastembed(self.model_name, self._cache_dir)
+            except Exception as exc:
+                # 裸 traceback 不可操作（审计 P2：离线新环境 KB 入库/重嵌入直接崩）
+                raise EmbeddingError(
+                    f"本地嵌入模型 {self.model_name} 加载失败（{exc.__class__.__name__}）。"
+                    "离线环境请先在有网机器预下载模型到 data/models/（fastembed 缓存目录），"
+                    "或配置 MYAGENT_EMBEDDINGS__PROVIDER=openai + BASE_URL/API_KEY 指向可用嵌入端点；"
+                    "详见 README「已知边界」。"
+                ) from exc
             probe = next(iter(self._model.embed(["dim"])))
             self._dim = int(np.asarray(probe).shape[0])
         return self._model
