@@ -1,0 +1,60 @@
+# myagent 待办清单
+
+> 更新日期：2026-11-29。已完成的核心能力见 README「功能地图」，本文件只记录待办与已知边界。
+> 优先级：P1 = 影响生产可用性，P2 = 明显提升质量/体验，P3 = 锦上添花。
+
+## 已完成概览
+
+- LLM 层：OpenAI 兼容流式 Provider、重试/熔断/降级链、模型路由、Embedding（fastembed 本地 BGE / hash / openai 可切换）
+- Agent 内核：ReAct / Plan-and-Execute / Supervisor(Handoff) 三种循环，Runner 支持 SSE 事件流、人工审批暂停恢复、预算硬约束、协作取消
+- 工具层：RBAC + 风险分级审批门、SSRF 防护 HTTP、沙箱内文件工具、进程隔离 Python 沙箱、只读 SQL、业务工具、MCP 双向桥
+- RAG：多格式解析（含扫描版 PDF 自动 OCR）、结构感知分块、混合检索（BM25+向量 RRF）、LLM 重排、引用溯源
+- 平台：FastAPI（SSE 对话/审批同流）、SQLAlchemy 异步仓储、审计脱敏、评测框架、Prometheus 指标、Trace、TS/React 控制台、CLI
+- 测试：130+ 离线测试全绿，lint 全绿
+
+## P1 生产可用性
+
+- [ ] **embedding 维度迁移**：检索已按维度过滤异构历史块（降级 BM25），需要提供"一键 re-ingest 受影响文档"的迁移命令，避免模型切换后向量召回静默缺失
+- [ ] **SQLite 并发锁**：入库（写）与列表/检索（读）并发时可能出现瞬时 500，需要配置 busy_timeout + WAL 模式，或文档明确生产用 PostgreSQL
+- [ ] **会话历史治理**：runner 的 save_session 目前整段重写消息行，长会话下应改为增量 append/裁剪
+- [ ] **限流与配额**：API 层无速率限制，需按 subject 加令牌桶（内存/Redis 两档）与每会话并发 run 上限
+- [ ] **审计保留期**：audit_log / run_events 只有写入没有清理，需要按 `audit.retention_days` 定期清理任务
+- [ ] **生产配置核查**：production 环境强制非默认 API Key 已有，补：CORS 白名单提醒、DEBUG 禁用、Trace 采样率配置
+
+## P2 质量与体验
+
+- [ ] **多智能体并行 fan-out**：主管当前一次只转交一个子代理（最多 3 轮），增加并行派发（如同时问 kb_qa + data_analyst）+ 汇总竞争结果
+- [ ] **LangGraph 多智能体拓扑**：适配层目前只有单代理 ReAct 图，补 Supervisor/Handoff 的 LangGraph 对照实现
+- [ ] **OCR 增强**：
+  - [ ] 手写体/艺术字精度有限——评估 PP-OCRv6 larger 档或后接 LLM 纠错
+  - [ ] rec 批量推理（当前逐行调用，一页 20 行约 15s，可合并 batch）
+  - [ ] det 输入尺寸按页面文字密度自适应（当前固定短边 736）
+  - [ ] 扫描件倾斜校正（deskew）提升检出率
+- [ ] **评测扩展**：
+  - [ ] customer_service 数据集接入真实模型回归（当前主要离线冒烟）
+  - [ ] 评测历史趋势对比（两次 run 的 pass_rate 差异报告）
+  - [ ] LLM judge 在真实模型下跑通并校准阈值（当前仅离线验证解析逻辑）
+- [ ] **控制台**：
+  - [ ] 历史消息的工具调用卡片渲染（当前工具卡片仅流式阶段显示）
+  - [ ] 会话重命名入口（后端已有 PATCH，前端缺）
+  - [ ] 评测报告在页面刷新后保留（当前仅内存态）
+  - [ ] PDF 上传进度条（fetch 不给上传进度，可改 XHR）
+- [ ] **Prompt 资产化**：persona/工具规则当前硬编码在 spec.py，抽到 YAML 可热加载，便于业务调整与评测对比
+
+## P3 锦上添花
+
+- [ ] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）
+- [ ] Redis 二级缓存（应答缓存当前进程内存态，多副本不共享）
+- [ ] OTel 导出实测（桥接代码已就位，未对接真实 collector 验证）
+- [ ] Qdrant / pgvector 向量库后端（VectorStore 接口已预留，换实现即可）
+- [ ] Reranker 接入真实 cross-encoder 服务（当前为 LLM 清单式重排）
+- [ ] 知识库文档更新去重策略（同 title 再入库当前是新增文档）
+- [ ] 多模态：图片理解入口（图片作为会话附件）
+- [ ] 管理台：用户/Key 管理界面（当前靠环境变量配置）
+
+## 技术债备忘
+
+- [ ] token 计数为启发式估算（utils.estimate_tokens），长上下文场景与真实 tokenizer 偏差需量化
+- [ ] Supervisor 的 handoff 决策依赖模型输出合法 JSON，弱模型下降级路径（final:true）较粗糙，可加一次重试模板
+- [ ] 沙箱为进程级隔离（rlimits + 超时 + 环境清洗），强对抗多租户场景需容器/gVisor 加固
+- [ ] `default_models.yaml` 类的模型元数据（定价快照）会过期，考虑定期校准任务
