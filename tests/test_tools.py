@@ -416,6 +416,54 @@ async def test_sandbox_network_isolation_off_restores_old_behavior(settings):
     assert "REACHED" in result.output, result.output
 
 
+def _fs_jail_ready() -> bool:
+    return sandbox._unshare_path() is not None and sandbox._fs_jail_works(sandbox._unshare_path())  # noqa: SLF001
+
+
+async def test_sandbox_fs_jail_hides_host_paths(settings, tmp_path: Path):
+    """文件系统监狱（list.md 高-2）：宿主任意路径（含仓库 .env 类敏感文件）不可见，
+    工作区可读写、数据栈可用。auto 默认即启用。"""
+    if sandbox._unshare_path() is None:  # noqa: SLF001 - 探测函数供测试复用
+        pytest.skip("unshare/user namespaces 不可用")
+    if not sandbox._fs_jail_works(sandbox._unshare_path()):  # noqa: SLF001
+        pytest.skip("文件系统监狱自检失败（内核无 mountns/bind/chroot），auto 会降级")
+    workspace = tmp_path / "sandbox" / "s1"
+    workspace.mkdir(parents=True)
+    secret = tmp_path / "secret.env"
+    secret.write_text("SECRET-JAIL-1")
+    code = (
+        "import os\n"
+        f"try:\n    print('LEAK:' + open({str(secret)!r}).read())\n"
+        "except Exception as exc:\n    print('HIDDEN', type(exc).__name__)\n"
+        "open('ws.txt', 'w').write('rw-ok')\n"
+        "print('WS:' + open('ws.txt').read())\n"
+        "import numpy as np\n"
+        "print('NP:' + np.__version__)\n"
+        "print('ROOT:', sorted(os.listdir('/')))\n"
+    )
+    result = sandbox.run_python(code, workspace, timeout=30)
+    combined = result["stdout"] + result["stderr"]
+    assert "SECRET-JAIL-1" not in combined, f"宿主敏感文件被沙箱读到：{combined[:400]}"
+    assert "HIDDEN" in result["stdout"], f"宿主路径应不可见：{result['stdout'][:400]}"
+    assert "WS:rw-ok" in result["stdout"], "工作区必须可读写"
+    assert "NP:" in result["stdout"], "venv 里的 numpy 必须在监狱内可用"
+    assert "'var'" not in result["stdout"] and "'root'" not in result["stdout"], (
+        f"监狱根目录不应暴露宿主系统目录：{result['stdout']}"
+    )
+
+
+async def test_sandbox_fs_jail_off_reads_host_file(settings, tmp_path: Path):
+    """sandbox_isolate_fs=off 显式关闭监狱：恢复旧行为（宿主文件可读），用于对照。"""
+    if sandbox._unshare_path() is None:  # noqa: SLF001
+        pytest.skip("unshare/user namespaces 不可用")
+    workspace = tmp_path / "sandbox" / "s2"
+    workspace.mkdir(parents=True)
+    secret = tmp_path / "secret.env"
+    secret.write_text("SECRET-JAIL-OFF")
+    result = sandbox.run_python(f"print(open({str(secret)!r}).read())", workspace, timeout=15, isolate_fs="off")
+    assert "SECRET-JAIL-OFF" in result["stdout"]
+
+
 # ───────────────────────── read-only SQL ─────────────────────────
 @pytest.fixture
 def sales_db(tmp_path: Path) -> Path:

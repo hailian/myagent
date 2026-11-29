@@ -7,7 +7,8 @@
 
 ### Security
 
-- 部署默认值收口（list.md 高-4）：`.env.example` 的固定 admin key 示例改为注释并给出强随机指引——照抄示例即得"读过仓库的人都是 admin"的凭据；compose 端口映射改 `127.0.0.1:8000:8000`（README/注释一直声称回环，映射却绑全部网卡）；弱凭据 + 非回环监听的告警补两个盲区——`--host 0.0.0.0` 命令行覆盖（Settings.host 不感知 CLI 参数，Dockerfile 恰用此路径）与固定弱 key `change-me-admin-key`（原仅匹配 `dev-` 前缀），`Settings.weak_admin_key_names(host)` 供配置期与 CLI 生效地址两处复查（070a76d 之后的 list.md 修复批）。
+- **沙箱文件系统监狱**（list.md 高-2，原"进程级隔离"实为宿主文件全可读——实测沙箱代码可读仓库 `.env`、任意宿主路径并以 uid=0 列出全盘）：`python_execute` 默认经 `unshare -r -n -m -p -f` 运行在四重命名空间里，bootstrap 以 tmpfs 为根建立监狱——只读绑定 /usr /lib /lib64 /bin /etc，venv 与工作区按原绝对路径镜像（chroot 后路径不变，numpy/pandas/matplotlib 正常可用），宿主其余路径（`.env`、数据库、其他目录）**彻底不可见**，独立 pidns 连宿主进程列表一并隐藏（子侧 setsid 孤儿清理依赖监狱内 /proc，不受影响）。自检失败按 auto 降级为仅网络隔离并告警、on 报错、off 关闭（`MYAGENT_TOOLS__SANDBOX_ISOLATE_FS`）。配套修复：pidns 的 1 号进程不投递无 handler 信号——SIGXCPU 软限制原先静默失效，子进程现显式安装 handler（exit 99），检测兼容直接信号/128+N/handler 三种死亡形态。回归测试：监狱内宿主敏感文件不可见 + 工作区可读写 + numpy 可用 + 根目录无宿主系统目录；off 模式对照（宿主文件可读）。已知残余：世界可读的系统配置（/etc 下）与只读绑定的系统目录仍可见——命名空间级不是 hypervisor 级，强对抗仍需容器/gVisor。
+- 部署默认值收口（list.md 高-4）：`.env.example` 的固定 admin key 示例改为注释并给出强随机指引——照抄示例即得"读过仓库的人都是 admin"的凭据；compose 端口映射改 `127.0.0.1:8000:8000`（README/注释一直声称回环，映射却绑全部网卡）；弱凭据 + 非回环监听的告警补两个盲区——`--host 0.0.0.0` 命令行覆盖（Settings.host 不感知 CLI 参数，Dockerfile 恰用此路径）与固定弱 key `change-me-admin-key`（原仅匹配 `dev-` 前缀），`Settings.weak_admin_key_names(host)` 供配置期与 CLI 生效地址两处复查。
 
 ### Fixed
 

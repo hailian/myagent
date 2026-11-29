@@ -100,7 +100,7 @@ src/myagent/
 
 ## 安全设计（LLM 写代码 = 敌意输入）
 
-- Python 沙箱：独立进程 + `resource` 限额（CPU/内存/文件）+ 墙钟击杀 + 会话隔离工作区 + 环境变量清洗（生产建议容器/gVisor 加固）
+- Python 沙箱：独立进程 + `resource` 限额（CPU/内存/文件）+ 墙钟击杀 + `unshare -r -n -m -p -f` 四重命名空间——独立网络（外联回环/元数据全部阻断）+ **文件系统监狱**（tmpfs 根 + 只读绑定 /usr /lib /etc，venv 与工作区按原路径镜像；仓库 `.env`、数据库、宿主任意其他路径不可见）+ 独立 pidns（宿主进程列表不可见）+ 会话隔离工作区 + 环境变量清洗（`MYAGENT_TOOLS__SANDBOX_ISOLATE_FS` 可 auto/on/off，自检失败降级仅网络隔离并告警；强对抗多租户仍建议容器/gVisor）
 - SQL：只读连接 + `PRAGMA query_only` + authorizer 拒绝非读操作 + 关键字黑名单
 - HTTP 工具：私网/链路本地/元数据地址拦截（防 SSRF），重定向逐跳复检
 - 文件工具：路径规范化 + 越界拒绝（防穿越）
@@ -156,4 +156,4 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 - token 计数优先 tiktoken o200k_base 精确 BPE（首次加载需联网下载编码文件，失败自动回退启发式估算——偏高约 25-45%，保守方向对上下文裁剪安全）；接真实模型时以 usage 字段为准
 - 语义缓存阈值针对真实 embedding 调优（0.93）；fastembed 本地 BGE 下同样建议先离线验证命中质量
 - 定价表为快照，可用 `MYAGENT_MODELS` 覆盖
-- 沙箱是进程级隔离，多租户强对抗场景需容器级隔离
+- 沙箱是命名空间级隔离（user/mount/pid/net），不是 hypervisor：世界可读的系统配置（/etc 下）、只读绑定的系统目录仍在沙箱可见范围内；多租户强对抗场景需容器级隔离

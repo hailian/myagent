@@ -4,6 +4,11 @@ Threat model and mitigations (the model writes the code, so treat it as hostile)
 
 * **separate process** – crashes and ``sys.exit`` cannot take down the API;
 * **per-session working directory** – sessions cannot read each other's files;
+* **filesystem jail** – mount namespace + tmpfs root + bind mirrors: host paths
+  (repo ``.env``, databases, other directories) are invisible to sandbox code,
+  system dirs are mounted read-only (list.md 高-2; degrades to net-only when
+  the kernel lacks userns/mountns and warns);
+* **network namespace** – unshare-based egress block, incl. loopback/metadata;
 * **resource limits** via ``resource.setrlimit`` in the child (CPU seconds, address
   space, file size, number of processes) on Unix;
 * **wall-clock timeout** – the process group is killed when the deadline passes;
@@ -45,6 +50,22 @@ resource.setrlimit(resource.RLIMIT_CPU, ({cpu}, {cpu} + 1))
 resource.setrlimit(resource.RLIMIT_AS, ({mem}, {mem}))
 resource.setrlimit(resource.RLIMIT_FSIZE, ({fsize}, {fsize}))
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+# pidns 的 1 号进程不会收到无 handler 的默认信号（list.md 高-2 引入 -p 后）——
+# 显式安装 SIGXCPU handler 才能在软限制处及时退出；恶意代码改挂 SIG_IGN 的
+# 兜底是硬限制在 cpu+1s 的 SIGKILL，CPU 依然有界。
+import signal as _sg
+import sys as _sys
+
+
+def _myagent_on_cpu_limit(*_args):
+    _sys.stderr.write("[myagent] CPU limit exceeded\\n")
+    raise SystemExit(99)
+
+
+try:
+    _sg.signal(_sg.SIGXCPU, _myagent_on_cpu_limit)
+except (ValueError, OSError):
+    pass
 """
 
 # 杀掉任何比沙箱进程活得久的后代进程（含 setsid() 脱离进程组的"孤儿"）。
@@ -132,6 +153,7 @@ def _kill_tree(process: subprocess.Popen) -> None:
 
 
 _UNSHARE_PATH: str | None | bool = None  # None=未探测；False=不可用；str=可执行文件路径
+_FS_JAIL_OK: bool | None = None  # None=未探测；文件系统监狱自检结果（缓存）
 
 
 def _unshare_path() -> str | None:
@@ -153,20 +175,140 @@ def _unshare_path() -> str | None:
     return _UNSHARE_PATH or None
 
 
-def _netns_prefix(isolate_net: str) -> tuple[list[str], str | None]:
-    """返回（argv 前缀, 降级警告）。``auto`` 可用则隔离、不可用降级并告警；
-    ``on`` 强制隔离（不可用即抛错）；``off`` 不隔离。"""
-    if isolate_net == "off":
-        return [], None
+# 文件系统监狱（list.md 高-2）：挂载命名空间内以 tmpfs 为根，只读绑定系统目录
+# （/usr /lib /lib64 /bin /etc），venv 与工作区按**原绝对路径**镜像（chroot 后
+# 绝对路径不变，脚本与 venv 无需改写）。宿主其余路径（仓库 .env、数据库、
+# 其他目录）不在挂载表里 → 对沙箱代码彻底不可见。占位符用 replace 而非
+# .format（sh 花括号与模板占位符互不干扰，对齐 _SURVIVOR_GUARD 的做法）。
+_JAIL_BOOTSTRAP = """\
+set -eu
+mount --make-rprivate /
+J=/tmp/.myagent-jail-$$
+cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J"; }
+trap cleanup EXIT
+mkdir -p "$J"
+mount -t tmpfs tmpfs "$J"
+mkdir -p "$J/usr" "$J/lib" "$J/lib64" "$J/bin" "$J/etc" "$J/dev/shm" "$J/tmp" "$J/run" "$J/proc"
+# 先做 tmpfs 覆盖、再做 bind——覆盖会遮住挂在其下的 bind 目标
+mount -t tmpfs tmpfs "$J/tmp"
+mount -t tmpfs tmpfs "$J/dev/shm"
+mount -t tmpfs tmpfs "$J/run"
+chmod 1777 "$J/tmp" "$J/dev/shm" || true
+mount --bind /usr "$J/usr"
+mount --bind /lib "$J/lib" 2>/dev/null || true
+mount --bind /lib64 "$J/lib64" 2>/dev/null || true
+mount --bind /bin "$J/bin" 2>/dev/null || true
+mount --bind -o ro /etc "$J/etc" || mount --bind /etc "$J/etc"
+# /proc 由 unshare --mount-proc 在新 pidns 挂载（只见监狱内进程）——bind 进监狱，
+# 子侧 atexit 的后代清理才能工作（list.md 高-2：宿主进程列表同样不可见）
+mount --bind /proc "$J/proc"
+mkdir -p "$J@VENV@" "$J@WORKSPACE@"
+mount --bind "@VENV@" "$J@VENV@"
+mount --bind "@WORKSPACE@" "$J@WORKSPACE@"
+touch "$J/dev/null" "$J/dev/urandom" "$J/dev/zero"
+mount --bind /dev/null "$J/dev/null"
+mount --bind /dev/urandom "$J/dev/urandom"
+mount --bind /dev/zero "$J/dev/zero"
+exec chroot "$J" /bin/sh -c 'cd "$1" && exec "$2" -I -B "$3"' sh "@WORKSPACE@" "@PYTHON@" "@SCRIPT@"
+"""
+
+_JAIL_PROBE_SCRIPT = """\
+set -eu
+mount --make-rprivate /
+J=/tmp/.myagent-jail-probe-$$
+cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J"; }
+trap cleanup EXIT
+mkdir -p "$J"
+mount -t tmpfs tmpfs "$J"
+mkdir -p "$J/usr" "$J/lib" "$J/lib64" "$J/bin" "$J/proc"
+mount --bind /usr "$J/usr"
+mount --bind /lib "$J/lib" 2>/dev/null || true
+mount --bind /lib64 "$J/lib64" 2>/dev/null || true
+mount --bind /bin "$J/bin"
+mount --bind /proc "$J/proc"
+exec chroot "$J" /bin/sh -c 'echo jail-ok'
+"""
+
+
+def _fs_jail_works(unshare: str) -> bool:
+    """一次性自检：挂载命名空间 + tmpfs 根 + bind + chroot 全链路可用（缓存）。"""
+    global _FS_JAIL_OK
+    if _FS_JAIL_OK is None:
+        probe_ws = tempfile.mkdtemp(prefix="myagent-jail-probe-")
+        try:
+            bootstrap = _JAIL_PROBE_SCRIPT
+            probe = subprocess.run(  # noqa: S603 - fixed argv probe
+                [unshare, "-r", "-n", "-m", "-p", "-f", "--mount-proc", "/bin/sh", "-c", bootstrap],
+                capture_output=True,
+                timeout=20,
+            )
+            _FS_JAIL_OK = probe.returncode == 0
+        except Exception:
+            _FS_JAIL_OK = False
+        finally:
+            shutil.rmtree(probe_ws, ignore_errors=True)
+    return _FS_JAIL_OK
+
+
+def _isolation_prefix(isolate_net: str, isolate_fs: str, workspace: Path, script: Path) -> tuple[list[str], bool, list[str]]:
+    """组装沙箱隔离前缀，返回 (argv 前缀, 是否启用文件系统监狱, 降级警告列表)。
+
+    netns（-n）与文件系统监狱（-m + chroot bootstrap）共用一次 unshare：
+    ``unshare -r [-n] [-m] [sh -c <bootstrap>]``。监狱模式下解释器与脚本路径
+    由 bootstrap 内部携带，调用方 argv 不再追加 python。
+    """
+    warnings: list[str] = []
     unshare = _unshare_path()
-    if unshare is not None:
-        return [unshare, "-r", "-n"], None
-    if isolate_net == "on":
-        raise RuntimeError(
-            "sandbox_isolate_net=on 但 `unshare -r -n` 不可用（缺 util-linux 或内核禁用 user namespaces）；"
-            "请安装 unshare / 启用 userns，或显式改为 auto/off"
-        )
-    return [], "unshare 不可用，沙箱代码将可访问宿主网络（sandbox_isolate_net=auto 降级直跑）"
+    want_net = isolate_net != "off"
+    want_fs = isolate_fs != "off"
+    if unshare is None:
+        if want_net:
+            if isolate_net == "on":
+                raise RuntimeError(
+                    "sandbox_isolate_net=on 但 `unshare -r -n` 不可用（缺 util-linux 或内核禁用 user namespaces）；"
+                    "请安装 unshare / 启用 userns，或显式改为 auto/off"
+                )
+            warnings.append("unshare 不可用，沙箱代码将可访问宿主网络（sandbox_isolate_net=auto 降级直跑）")
+            want_net = False
+        if want_fs:
+            if isolate_fs == "on":
+                raise RuntimeError("sandbox_isolate_fs=on 但 `unshare` 不可用；请安装 util-linux 或显式改为 auto/off")
+            warnings.append("unshare 不可用，沙箱仅进程级隔离（sandbox_isolate_fs=auto 降级）")
+            want_fs = False
+    fs_ready = False
+    if want_fs and unshare is not None:
+        if _fs_jail_works(unshare):
+            fs_ready = True
+        elif isolate_fs == "on":
+            raise RuntimeError(
+                "sandbox_isolate_fs=on 但文件系统监狱自检失败（挂载命名空间/绑定挂载/chroot 不可用）；"
+                "请检查内核配置，或显式改为 auto/off"
+            )
+        else:
+            warnings.append("文件系统监狱自检失败，沙箱降级为仅网络隔离（sandbox_isolate_fs=auto）")
+    flags = ["-r"]
+    if want_net:
+        flags.append("-n")
+    if fs_ready:
+        # -m 挂载命名空间：监狱挂载只存在于沙箱自己的命名空间里；
+        # -p -f --mount-proc：独立 pidns + 全新 /proc（只见监狱内进程，宿主
+        # 进程列表不可见；子侧 atexit 的后代清理依赖它）
+        flags += ["-m", "-p", "-f", "--mount-proc"]
+    if not (want_net or fs_ready):
+        return [], False, warnings
+    if fs_ready:
+        venv = Path(sys.prefix).resolve()
+        bootstrap = _JAIL_BOOTSTRAP
+        if venv != Path(sys.base_prefix).resolve():
+            bootstrap = bootstrap.replace("@VENV@", str(venv))
+        else:  # 非 venv 环境（系统 Python）：/usr 绑定已覆盖解释器，无需镜像
+            bootstrap = bootstrap.replace('mkdir -p "$J@VENV@" "$J@WORKSPACE@"', 'mkdir -p "$J@WORKSPACE@"')
+            bootstrap = bootstrap.replace('mount --bind "@VENV@" "$J@VENV@"\n', "")
+        bootstrap = bootstrap.replace("@WORKSPACE@", str(workspace))
+        bootstrap = bootstrap.replace("@PYTHON@", sys.executable)
+        bootstrap = bootstrap.replace("@SCRIPT@", str(script))
+        return [unshare, *flags, "/bin/sh", "-c", bootstrap], True, warnings
+    return [unshare, *flags], False, warnings
 
 
 def _limits_script(cpu: int, mem: int, fsize: int) -> str:
@@ -189,16 +331,24 @@ def _child_env(home: Path) -> dict[str, str]:
     return env
 
 
-def run_python(code: str, cwd: Path, *, timeout: float = 60.0, memory_mb: int = 1024, isolate_net: str = "auto") -> dict:
+def run_python(
+    code: str,
+    cwd: Path,
+    *,
+    timeout: float = 60.0,
+    memory_mb: int = 1024,
+    isolate_net: str = "auto",
+    isolate_fs: str = "auto",
+) -> dict:
     """Execute ``code`` in a fresh interpreter inside ``cwd``. Returns stdout/stderr/exit code.
 
     ``isolate_net``（审计 P1-2）：``auto`` —— 有可用 unshare 时在独立网络命名空间
     运行（沙箱代码无法外联，包括 127.0.0.1/云元数据），不可用则降级直跑；
     ``on`` —— 强制隔离，unshare 不可用即报错；``off`` —— 不隔离（旧行为）。
+    ``isolate_fs``（list.md 高-2）：``auto`` —— 挂载命名空间 + tmpfs 根 + bind 镜像
+    的文件系统监狱，宿主任意路径不可见，自检失败降级为仅网络隔离；``on`` 强制；
+    ``off`` 仅网络隔离。
     """
-    prefix, degraded = _netns_prefix(isolate_net)
-    if degraded:
-        logger.warning("%s", degraded)
     cwd.mkdir(parents=True, exist_ok=True)
     script = Path(tempfile.mkstemp(prefix="run_", suffix=".py", dir=cwd)[1])
     script.write_text(
@@ -209,8 +359,13 @@ def run_python(code: str, cwd: Path, *, timeout: float = 60.0, memory_mb: int = 
         encoding="utf-8",
     )
     try:
+        prefix, jailed, degraded = _isolation_prefix(isolate_net, isolate_fs, cwd, script)
+        for message in degraded:
+            logger.warning("%s", message)
+        # 监狱模式下 bootstrap 内部已携带 chroot + python -I -B script
+        argv = [*prefix] if jailed else [*prefix, sys.executable, "-I", "-B", str(script)]
         process = subprocess.Popen(  # noqa: S603 - fixed argv, user code lives in the file
-            [*prefix, sys.executable, "-I", "-B", str(script)],
+            argv,
             cwd=cwd,
             env=_child_env(cwd),
             stdout=subprocess.PIPE,
@@ -243,7 +398,13 @@ def run_python(code: str, cwd: Path, *, timeout: float = 60.0, memory_mb: int = 
     finally:
         script.unlink(missing_ok=True)
     # RLIMIT_CPU may kill a compute-bound child before the wall clock does.
-    cpu_limited = process.returncode == -signal.SIGXCPU
+    # 三种死亡形态：直接信号死亡（非 pidns）；unshare 包装层转成的 128+N；
+    # pidns 下子进程 handler 主动退出（sandbox.py 的 SIGXCPU handler，exit 99）。
+    cpu_limited = (
+        process.returncode == -signal.SIGXCPU
+        or process.returncode == 128 + signal.SIGXCPU
+        or "[myagent] CPU limit exceeded" in err
+    )
     if cpu_limited:
         err += f"\n[myagent] terminated by the CPU limit ({int(timeout)}s)"
     wall_timed_out = "[myagent] execution timed out" in err
@@ -289,9 +450,11 @@ def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: i
     settings = ctx.services.settings if ctx.services else None
     timeout = float(settings.tools.python_timeout) if settings else 60.0
     # duck-typed：旧 Settings 快照可能没有该字段（AGENTS 约定）
-    isolate_net = getattr(getattr(settings, "tools", None), "sandbox_isolate_net", "auto") if settings else "auto"
+    tools_settings = getattr(settings, "tools", None) if settings else None
+    isolate_net = getattr(tools_settings, "sandbox_isolate_net", "auto") if settings else "auto"
+    isolate_fs = getattr(tools_settings, "sandbox_isolate_fs", "auto") if settings else "auto"
     before = _snapshot(root)
-    result = run_python(code, root, timeout=timeout, isolate_net=isolate_net)
+    result = run_python(code, root, timeout=timeout, isolate_net=isolate_net, isolate_fs=isolate_fs)
     report = []
     if result["stdout"].strip():
         report.append("STDOUT:\n" + truncate_text(result["stdout"].strip(), _MAX_OUTPUT_CHARS))

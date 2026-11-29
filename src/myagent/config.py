@@ -209,6 +209,11 @@ class ToolsSettings(BaseModel):
     # auto=可用则隔离（unshare 不可用时降级直跑并告警）；on=强制，不可用即报错；
     # off=不隔离（旧行为）。生产强对抗场景仍建议容器级隔离。
     sandbox_isolate_net: Literal["auto", "on", "off"] = "auto"
+    # 沙箱文件系统监狱（list.md 高-2）：unshare -r -n -m 挂载命名空间 + tmpfs 根 +
+    # 只读绑定 /usr /lib /etc + venv/工作区镜像——宿主任意路径（仓库 .env、数据库、
+    # 其他目录）对沙箱代码不可见。auto=自检通过则启用，失败降级为仅网络隔离并告警；
+    # on=强制，自检失败即报错；off=仅网络隔离。
+    sandbox_isolate_fs: Literal["auto", "on", "off"] = "auto"
     http_allowed_hosts: list[str] = Field(default_factory=list)  # empty = block private nets only
     http_timeout: float = 20.0
     search_backend: Literal["auto", "none", "tavily", "static"] = "auto"
