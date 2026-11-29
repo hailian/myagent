@@ -17,11 +17,13 @@ from myagent.core.context_engineering import ContextBuilder
 from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.core.tools.base import ToolRegistry, tool
 from myagent.evals.dataset import EvalCase, EvalDataset
-from myagent.evals.metrics import CaseResult, LLMJudge, aggregate, score_case
+from myagent.evals.metrics import CaseResult, LLMJudge, aggregate, compare_reports, score_case
+from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
 from myagent.evals.runner import EvalRunner
 from myagent.integrations.langgraph_adapter import LangGraphReActAgent
 from myagent.security.permissions import Principal
 from myagent.server.state import build_state
+from tests.test_api import make_settings
 
 
 # ───────────────────────── scoring ─────────────────────────
@@ -138,6 +140,74 @@ async def test_llm_judge_scores_via_scripted_model():
 
 
 # ───────────────────────── LangGraph adapter ─────────────────────────
+def test_compare_reports_transitions_and_verdict():
+    from myagent.evals.metrics import compare_reports
+
+    def report(eval_id, pass_rate, results):
+        return {"eval_id": eval_id, "pass_rate": pass_rate, "avg_latency_ms": 100, "total_cost_usd": 0.01, "results": results}
+
+    baseline = report("base", 0.5, [
+        {"case_id": "a", "passed": True},
+        {"case_id": "b", "passed": False},
+    ])
+    current = report("curr", 1.0, [
+        {"case_id": "a", "passed": True},   # still_passing
+        {"case_id": "b", "passed": True},   # fixed
+        {"case_id": "c", "passed": False},  # 新增失败用例（不在基线，不算 regressed）
+    ])
+    comparison = compare_reports(current, baseline)
+    assert comparison["verdict"] == "improved"
+    assert comparison["pass_rate"]["delta"] == pytest.approx(0.5)
+    assert comparison["transitions"]["fixed"] == ["b"]
+    assert comparison["transitions"]["still_passing"] == ["a"]
+
+    regressed = compare_reports(
+        report("curr", 0.0, [{"case_id": "a", "passed": False}]),  # current 参数在前
+        baseline,  # 基线通过率 0.5
+    )
+    assert regressed["verdict"] == "regressed"
+    assert regressed["transitions"]["regressed"] == ["a"]
+
+
+async def test_eval_results_roundtrip_and_compare(tmp_path: Path):
+    """两次评测入库 → get_eval_results → compare_reports 迁移正确。"""
+    settings = Settings(
+        environment="test", data_dir=tmp_path / "data",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'eval.db'}", _env_file=None,
+    )
+    settings.ensure_dirs()
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    await store.save_eval_results("eval_old", "smoke", "general", [
+        {"case_id": "c1", "passed": False, "scores": {}, "output": "x", "latency_ms": 50, "cost_usd": 0.001},
+        {"case_id": "c2", "passed": True, "scores": {}, "output": "y", "latency_ms": 50, "cost_usd": 0.001},
+    ])
+    await store.save_eval_results("eval_new", "smoke", "general", [
+        {"case_id": "c1", "passed": True, "scores": {}, "output": "x", "latency_ms": 40, "cost_usd": 0.001},
+        {"case_id": "c2", "passed": True, "scores": {}, "output": "y", "latency_ms": 60, "cost_usd": 0.001},
+    ])
+    current = await store.get_eval_results("eval_new")
+    baseline = await store.get_eval_results("eval_old")
+    assert len(current) == 2 and len(baseline) == 2
+
+    def fake_agg(results, eval_id):
+        cases = len(results)
+        passed = sum(1 for r in results if r["passed"])
+        return {
+            "eval_id": eval_id, "cases": cases, "passed": passed,
+            "pass_rate": round(passed / cases, 3) if cases else 0.0,
+            "avg_latency_ms": sum(r["latency_ms"] for r in results) / cases if cases else 0,
+            "total_cost_usd": sum(r["cost_usd"] for r in results),
+            "results": results,
+        }
+
+    comparison = compare_reports(fake_agg(current, "eval_new"), fake_agg(baseline, "eval_old"))
+    assert comparison["verdict"] == "improved"
+    assert comparison["transitions"]["fixed"] == ["c1"]
+    assert await engine.dispose() is None
+
+
 async def test_langgraph_supervisor_topology(tmp_path: Path):
     """LangGraph 版多智能体：supervisor → 专家（handoff/fanout）→ integrate。"""
     import json as jsonlib

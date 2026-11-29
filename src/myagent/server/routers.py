@@ -6,7 +6,7 @@ import asyncio
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -487,6 +487,49 @@ async def evals_list(state: StateDep, principal: PrincipalDep):
     if state.store is None:
         return {"runs": []}
     return {"runs": await state.store.list_eval_runs()}
+
+
+@admin_router.get("/evals/{eval_id}")
+async def eval_results(eval_id: str, state: StateDep, principal: PrincipalDep):
+    require(principal, "eval:run")
+    if state.store is None:
+        return {"results": []}
+    return {"results": await state.store.get_eval_results(eval_id)}
+
+
+@admin_router.get("/evals/compare")
+async def evals_compare(
+    state: StateDep,
+    principal: PrincipalDep,
+    current: str = Query(..., description="当前评测 ID"),
+    baseline: str = Query(..., description="基线评测 ID"),
+):
+    """两次评测的趋势对比（通过率/延迟/成本 delta + 逐用例状态迁移）。"""
+    require(principal, "eval:run")
+    from ..evals.metrics import compare_reports
+
+    if state.store is None:
+        raise HTTPException(404, detail="persistence disabled")
+    current_results = await state.store.get_eval_results(current)
+    baseline_results = await state.store.get_eval_results(baseline)
+    if not current_results or not baseline_results:
+        raise HTTPException(404, detail="eval id not found")
+    from ..evals.metrics import aggregate
+
+    def fake_agg(results, eval_id):
+        cases = len(results)
+        passed = sum(1 for r in results if r["passed"])
+        return {
+            "eval_id": eval_id,
+            "cases": cases,
+            "passed": passed,
+            "pass_rate": round(passed / cases, 3) if cases else 0.0,
+            "avg_latency_ms": sum(r["latency_ms"] for r in results) / cases if cases else 0,
+            "total_cost_usd": sum(r["cost_usd"] for r in results),
+            "results": results,
+        }
+
+    return {"comparison": compare_reports(fake_agg(current_results, current), fake_agg(baseline_results, baseline))}
 
 
 @admin_router.get("/audit")

@@ -158,4 +158,39 @@ def aggregate(results: list[CaseResult], *, dataset: str = "", agent: str = "", 
     }
 
 
-__all__ = ["CaseResult", "LLMJudge", "aggregate", "score_case"]
+def compare_reports(current: dict[str, Any], baseline: dict[str, Any]) -> dict[str, Any]:
+    """两次评测的趋势对比：通过率/延迟/成本变化与逐用例状态迁移。
+
+    状态迁移：fixed（基线失败→当前通过）、regressed（基线通过→当前
+    失败）、still_passing、still_failing。
+    """
+    baseline_by_case = {row["case_id"]: row for row in baseline.get("results", [])}
+    transitions: dict[str, list[str]] = {"fixed": [], "regressed": [], "still_passing": [], "still_failing": []}
+    for row in current.get("results", []):
+        prev = baseline_by_case.get(row["case_id"])
+        key = "still_failing" if not row["passed"] else "still_passing"
+        if prev is not None:
+            if prev["passed"] and not row["passed"]:
+                key = "regressed"
+            elif not prev["passed"] and row["passed"]:
+                key = "fixed"
+        transitions[key].append(row["case_id"])
+    delta_latency = current["avg_latency_ms"] - baseline.get("avg_latency_ms", 0)
+    delta_cost = current["total_cost_usd"] - baseline.get("total_cost_usd", 0)
+    delta_pass_rate = current["pass_rate"] - baseline.get("pass_rate", 0)
+    return {
+        "baseline_eval_id": baseline.get("eval_id"),
+        "current_eval_id": current.get("eval_id"),
+        "pass_rate": {"current": current.get("pass_rate"), "baseline": baseline.get("pass_rate"), "delta": round(delta_pass_rate, 3)},
+        "avg_latency_ms": {"current": current.get("avg_latency_ms"), "baseline": baseline.get("avg_latency_ms"), "delta": round(delta_latency, 1)},
+        "total_cost_usd": {"current": current.get("total_cost_usd"), "baseline": baseline.get("total_cost_usd"), "delta": round(delta_cost, 6)},
+        "transitions": transitions,
+        "verdict": (
+            "improved" if delta_pass_rate > 0 else
+            "regressed" if delta_pass_rate < 0 else
+            "unchanged"
+        ),
+    }
+
+
+__all__ = ["CaseResult", "LLMJudge", "aggregate", "compare_reports", "score_case"]

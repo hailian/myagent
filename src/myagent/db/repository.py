@@ -296,6 +296,28 @@ class DatabaseStore(SessionStore):
                 )
             await session.commit()
 
+    async def get_eval_results(self, eval_id: str) -> list[dict[str, Any]]:
+        """取回一次评测的逐用例结果（趋势对比用）。"""
+        async with self.factory() as session:
+            rows = (
+                await session.execute(
+                    select(EvalResultRow)
+                    .where(EvalResultRow.eval_id == eval_id)
+                    .order_by(EvalResultRow.id)
+                )
+            ).scalars().all()
+        return [
+            {
+                "case_id": row.case_id,
+                "passed": row.passed,
+                "scores": json.loads(row.score_json or "{}"),
+                "output": row.output[:2000],
+                "latency_ms": row.latency_ms,
+                "cost_usd": row.cost_usd,
+            }
+            for row in rows
+        ]
+
     async def list_eval_runs(self, limit: int = 20) -> list[dict[str, Any]]:
         async with self.factory() as session:
             rows = (
