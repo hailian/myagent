@@ -150,7 +150,7 @@ class _FakeRedis:
 
 
 async def test_redis_backend_two_level_roundtrip():
-    from myagent.core.cache import CacheEntry, RedisCacheBackend, SemanticCache
+    from myagent.core.cache import RedisCacheBackend, SemanticCache
 
     fake = _FakeRedis()
     backend = RedisCacheBackend.__new__(RedisCacheBackend)
@@ -171,7 +171,7 @@ async def test_redis_backend_two_level_roundtrip():
 
 
 async def test_redis_backend_failure_degrades_silently():
-    from myagent.core.cache import CacheEntry, RedisCacheBackend, SemanticCache
+    from myagent.core.cache import RedisCacheBackend, SemanticCache
 
     fake = _FakeRedis()
     backend = RedisCacheBackend.__new__(RedisCacheBackend)

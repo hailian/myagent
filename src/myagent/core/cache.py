@@ -43,19 +43,19 @@ class RedisCacheBackend:
         self._available = True
 
     @staticmethod
-    def _serialize(entry: "CacheEntry") -> bytes:
+    def _serialize(entry: CacheEntry) -> bytes:
         import pickle
 
         return pickle.dumps({"query": entry.query, "answer": entry.answer, "metadata": entry.metadata}, protocol=5)
 
     @staticmethod
-    def _deserialize(raw: bytes) -> "CacheEntry":
+    def _deserialize(raw: bytes) -> CacheEntry:
         import pickle
 
         payload = pickle.loads(raw)
         return CacheEntry(query_hash="", query=payload["query"], embedding=None, answer=payload["answer"], metadata=payload.get("metadata") or {})
 
-    def get(self, key: str) -> "CacheEntry" | None:
+    def get(self, key: str) -> CacheEntry | None:
         if not self._available:
             return None
         try:
@@ -68,7 +68,7 @@ class RedisCacheBackend:
             self._available = False
             return None
 
-    def put(self, key: str, entry: "CacheEntry") -> None:
+    def put(self, key: str, entry: CacheEntry) -> None:
         if not self._available:
             return
         try:
