@@ -300,18 +300,23 @@ class DemoLLM(BaseLLM):
             import json as _json
 
             if "已收到的报告" in text:
-                # Decision round: one expert handoff, then finalize.
+                # Decision round: 先按关键词并行派发全部相关专家；有报告即收尾。
                 if re.search(r"\[\w+ 的报告\]", text):
                     return turn(content=_json.dumps({"final": True}, ensure_ascii=False))
+                targets = []
                 if re.search(r"政策|允不允许|流程|规则|保修|运费", text):
-                    agent_name = "kb_qa"
-                elif re.search(r"订单|物流|退款|发货", text):
-                    agent_name = "customer_service"
-                elif re.search(r"统计|分析|销量|报表", text):
-                    agent_name = "data_analyst"
-                else:
+                    targets.append(("kb_qa", "查询相关政策条款"))
+                if re.search(r"订单|物流|退款|发货", text):
+                    targets.append(("customer_service", "查询订单状态"))
+                if re.search(r"统计|分析|销量|报表", text):
+                    targets.append(("data_analyst", "数据分析"))
+                if not targets:
                     return turn(content=_json.dumps({"final": True}, ensure_ascii=False))
-                return turn(content=_json.dumps({"agent": agent_name, "instruction": text[:200]}, ensure_ascii=False))
+                if len(targets) == 1:
+                    name, instruction = targets[0]
+                    return turn(content=_json.dumps({"agent": name, "instruction": instruction}, ensure_ascii=False))
+                fanout = [{"agent": name, "instruction": instruction} for name, instruction in targets]
+                return turn(content=_json.dumps({"fanout": fanout}, ensure_ascii=False))
             if "最终回答" in text or "专家结果" in text:
                 # Integration round: synthesize the report blocks directly.
                 whole = "\n".join(m.content for m in messages)

@@ -420,6 +420,62 @@ async def test_supervisor_degrades_when_subagent_missing(settings):
     assert run.handoffs == []  # no delegation needed
 
 
+async def test_supervisor_parallel_fanout_runs_all_experts(settings):
+    """主管一次并行派发多个专家（asyncio.gather 并发、各自独立会话），全部报告进整合。"""
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=3)
+    cs = AgentSpec(name="customer_service", mode="react", system_prompt="客服助手", max_steps=3)
+    supervisor = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8)
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps(
+                {"fanout": [
+                    {"agent": "kb_qa", "instruction": "查退货政策"},
+                    {"agent": "customer_service", "instruction": "查订单状态"},
+                ]}, ensure_ascii=False)),  # 并行派发决策
+            turn(content="政策规定 7 天无理由退货。"),   # kb_qa 报告
+            turn(content="订单已发货。"),               # customer_service 报告
+            turn(content="综合结果：政策允许退货，订单已发货。"),  # 整合（fan-out 就地进入整合，无二次决策）
+        ],
+        settings,
+        specs=[supervisor, kb, cs],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "退货政策允不允许？订单到哪了？", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert run.handoffs and len(run.handoffs) == 2
+    assert {h["to"] for h in run.handoffs} == {"kb_qa", "customer_service"}
+    assert all(h.get("parallel") for h in run.handoffs)
+    handoff_events = [e for e in run.events if e.type == EventType.HANDOFF.value]
+    assert len(handoff_events) == 2
+    assert "政策允许退货" in run.output and "订单已发货" in run.output
+
+
+async def test_supervisor_fanout_single_failure_does_not_break_batch(settings):
+    """fan-out 中单个专家失败：产出错误报告，其余专家与整合不受影响。"""
+    boom = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=1)
+    cs = AgentSpec(name="customer_service", mode="react", system_prompt="客服助手", max_steps=3)
+    supervisor = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8)
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"fanout": [
+                {"agent": "kb_qa", "instruction": "会失败的任务"},
+                {"agent": "customer_service", "instruction": "查订单 ORD20240001"},
+            ]}, ensure_ascii=False)),
+            turn(error="脚本耗尽（专家内故障）"),              # kb_qa 失败
+            turn(content="订单已发货。"),                     # customer_service 正常
+            turn(content="整合：订单已发货；政策查询暂不可用。"),
+        ],
+        settings,
+        specs=[supervisor, cs, boom],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "退货政策允不允许？订单到哪了？", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    reports_ok = len(run.handoffs) == 2
+    assert reports_ok
+    assert "订单已发货" in run.output
+
+
 def test_registry_defaults_cover_personas():
     registry = build_registry()
     for name in ("general", "customer_service", "kb_qa", "data_analyst", "office", "supervisor"):

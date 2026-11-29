@@ -507,7 +507,16 @@ class PlanExecuteLoop(BaseLoop):
 
 
 class SupervisorLoop(BaseLoop):
-    """Classify → hand off to expert sub-agents → integrate their reports."""
+    """Classify → hand off to expert sub-agents → integrate their reports.
+
+    支持两种派发模式（由主管的决策 JSON 决定，可混合）：
+    - 顺序 handoff：{"agent": "kb_qa", "instruction": "..."}——单专家，报告
+      可影响下一轮决策（最多 max_handoffs 轮）
+    - 并行 fan-out：{"fanout": [{"agent": "kb_qa", "instruction": "..."},
+      {"agent": "customer_service", "instruction": "..."}]}——多个专家
+      asyncio.gather 并发执行（各自独立会话副本，互不可见），全部完成后
+      一起进入整合
+    """
 
     def __init__(self, services: LoopServices, spec: AgentSpec, events: EventEmitter, subagents: dict[str, AgentSpec]) -> None:
         super().__init__(services, spec, events)
@@ -515,6 +524,7 @@ class SupervisorLoop(BaseLoop):
             raise ValueError("supervisor mode needs at least one sub-agent")
         self.subagents = subagents
         self.max_handoffs = 3
+        self.max_parallel = 4
 
     async def run(self, state: ConversationState, ctx: Any, budget: LoopBudget, *, subject: str = "anonymous") -> LoopResult:
         goal = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
@@ -526,13 +536,23 @@ class SupervisorLoop(BaseLoop):
             decision = await self._decide(goal, reports, budget)
             if decision.get("final"):
                 break
+            fanout = decision.get("fanout")
+            if isinstance(fanout, list) and fanout:
+                batch_reports, batch_citations, batch_handoffs = await self._run_fanout(
+                    fanout, state, ctx, budget, subject=subject, round_no=round_no + 1
+                )
+                reports.extend(batch_reports)
+                handoffs.extend(batch_handoffs)
+                citations.extend(c for c in batch_citations if c not in citations)
+                break  # fan-out 是终止性派发：全部报告就地进入整合
             name = str(decision.get("agent", ""))
             sub_spec = self.subagents.get(name)
             if sub_spec is None:
                 break
             instruction = str(decision.get("instruction") or goal)
             await self.events.emit(
-                EventType.HANDOFF, {"to": name, "instruction": truncate_text(instruction, 300), "round": round_no + 1}
+                EventType.HANDOFF,
+                {"to": name, "instruction": truncate_text(instruction, 300), "round": round_no + 1},
             )
             handoffs.append({"to": name, "round": round_no + 1})
             sub_state = ConversationState(messages=list(state.messages))
@@ -544,6 +564,51 @@ class SupervisorLoop(BaseLoop):
         final = await self._integrate(state, budget, reports, citations, subject)
         return LoopResult(final=final, usage=budget.usage, budget=budget, citations=citations, handoffs=handoffs)
 
+    async def _run_fanout(
+        self,
+        fanout: list[dict[str, Any]],
+        state: ConversationState,
+        ctx: Any,
+        budget: LoopBudget,
+        *,
+        subject: str,
+        round_no: int,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """并发执行一批子代理；单个失败降级为错误报告，不拖垮整批。"""
+        assignments: list[tuple[str, AgentSpec, str]] = []
+        for item in fanout[: self.max_parallel]:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("agent", ""))
+            sub_spec = self.subagents.get(name)
+            if sub_spec is None:
+                continue
+            assignments.append((name, sub_spec, str(item.get("instruction") or "")))
+        for name, _spec, _instruction in assignments:
+            await self.events.emit(
+                EventType.HANDOFF,
+                {"to": name, "instruction": truncate_text(next(i for n, _s, i in assignments if n == name) or "", 300), "parallel": True, "round": round_no},
+            )
+        handoffs = [{"to": name, "round": round_no, "parallel": True} for name, _s, _i in assignments]
+
+        async def run_one(name: str, sub_spec: AgentSpec, instruction: str) -> dict[str, Any]:
+            sub_state = ConversationState(messages=list(state.messages))
+            sub_loop = ReActLoop(self.services, sub_spec, self.events)
+            try:
+                sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
+                return {"agent": name, "report": sub_result.final.content, "citations": sub_result.citations, "error": None}
+            except Exception as exc:  # noqa: BLE001 - 单专家失败不影响整批
+                return {"agent": name, "report": f"（{name} 执行失败：{exc}）", "citations": [], "error": str(exc)}
+
+        results = await asyncio.gather(
+            *(run_one(name, spec, instruction or "协助完成用户请求") for name, spec, instruction in assignments)
+        )
+        batch_reports = list(results)
+        batch_citations: list[dict[str, Any]] = []
+        for report in batch_reports:
+            batch_citations.extend(c for c in report["citations"] if c not in batch_citations)
+        return batch_reports, batch_citations, handoffs
+
     async def _decide(self, goal: str, reports: list[dict[str, Any]], budget: LoopBudget) -> dict[str, Any]:
         roster = "\n".join(
             f"- {s.name}: {s.description or (s.system_prompt.splitlines() or ['(专家子代理)'])[0][:60]}"
@@ -551,8 +616,11 @@ class SupervisorLoop(BaseLoop):
         )
         system = (
             f"{self.spec.system_prompt or PERSONA_FALLBACK}\n\n可用子代理：\n{roster}\n\n"
-            '请输出 JSON：{"agent": "子代理名", "instruction": "给它的具体任务"}；'
-            '如果收集到的报告已足够回答用户，输出 {"final": true}。只输出 JSON。'
+            '请输出 JSON（三选一）：\n'
+            '1. 单专家顺序转交：{"agent": "子代理名", "instruction": "给它的具体任务"}\n'
+            '2. 并行派发（多个专家互不依赖时）：{"fanout": [{"agent": "kb_qa", "instruction": "..."},'
+            ' {"agent": "customer_service", "instruction": "..."}]}\n'
+            '3. 收集到的报告已足够：{"final": true}\n只输出 JSON。'
         )
         conversation = "\n\n".join(f"[{r['agent']} 的报告]\n{truncate_text(r['report'], 600)}" for r in reports) or "（尚无报告）"
         messages = [
@@ -565,6 +633,11 @@ class SupervisorLoop(BaseLoop):
             if isinstance(data, dict):
                 if data.get("final"):
                     return {"final": True}
+                fanout = data.get("fanout")
+                if isinstance(fanout, list) and any(
+                    isinstance(item, dict) and str(item.get("agent", "")) in self.subagents for item in fanout
+                ):
+                    return data
                 if str(data.get("agent", "")) in self.subagents:
                     return data
             messages.append(
