@@ -229,6 +229,14 @@ async def test_eval_results_roundtrip_and_compare(tmp_path: Path):
     assert await engine.dispose() is None
 
 
+def _langgraph_available() -> bool:
+    """langgraph 为可选依赖：未安装时跳过对照实现测试而不是 ImportError（审计 P1-8）。"""
+    import importlib.util
+
+    return importlib.util.find_spec("langgraph") is not None
+
+
+@pytest.mark.skipif(not _langgraph_available(), reason="未安装 langgraph（langgraph extra）")
 async def test_langgraph_supervisor_topology(tmp_path: Path):
     """LangGraph 版多智能体：supervisor → 专家（handoff/fanout）→ integrate。"""
     import json as jsonlib
@@ -293,6 +301,7 @@ async def test_langgraph_supervisor_topology(tmp_path: Path):
     assert len(result["reports"]) == 2
 
 
+@pytest.mark.skipif(not _langgraph_available(), reason="未安装 langgraph（langgraph extra）")
 async def test_langgraph_react_parity(tmp_path: Path):
     """The same task solved via the LangGraph topology matches the built-in loop."""
 

@@ -199,6 +199,14 @@ async def test_redis_backend_failure_degrades_silently():
     assert hit is not None and hit.answer == "a"  # 本副本内存层仍命中（Redis 只是共享层）
 
 
+def _otel_sdk_available() -> bool:
+    """otel 为可选依赖：未安装时跳过导出链路测试而不是 ImportError（审计 P1-8）。"""
+    import importlib.util
+
+    return importlib.util.find_spec("opentelemetry.sdk") is not None
+
+
+@pytest.mark.skipif(not _otel_sdk_available(), reason="未安装 opentelemetry-sdk（otel extra）")
 async def test_runner_exports_otel_spans_on_terminal_state(tmp_path: Path):
     """run 到终态时事件流导出为 OTel spans（内存 exporter 端到端验证）。"""
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter

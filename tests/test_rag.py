@@ -116,6 +116,13 @@ def _ocr_model_available() -> bool:
     return probe.exists()
 
 
+def _cv2_available() -> bool:
+    """OpenCV 属 ocr extra：缺依赖时 OCR 单测必须跳过而不是 ImportError（审计 P1-8）。"""
+    import importlib.util
+
+    return importlib.util.find_spec("cv2") is not None
+
+
 def _make_scanned_pdf(tmp_path: Path, pages: list[str]) -> Path:
     """构造"扫描版"PDF：每页是一张文字位图，没有文本层（OCR 测试素材）。"""
     import matplotlib
@@ -262,6 +269,7 @@ def test_retriever_filters_dimension_mismatch(embedder):
     assert [h.chunk_id for h in hits] == ["new"]  # 维度不匹配的块被跳过
 
 
+@pytest.mark.skipif(not _cv2_available(), reason="未安装 OpenCV（ocr extra）")
 async def test_ocr_batch_rec_multiline_order(tmp_path: Path):
     """批量 rec：多行文本按阅读序输出，pad 不产生幻影文本。"""
     import cv2
@@ -288,6 +296,7 @@ async def test_ocr_batch_rec_multiline_order(tmp_path: Path):
     assert "二十四" in lines[0] and "第二行" in lines[1] and "第三行" in lines[2]
 
 
+@pytest.mark.skipif(not _cv2_available(), reason="未安装 OpenCV（ocr extra）")
 def test_ocr_deskew_correction():
     """deskew：倾斜页被旋回水平；水平页/空白页/极端倾斜（>15°）不误旋转。"""
     import cv2
@@ -315,6 +324,7 @@ def test_ocr_deskew_correction():
     assert applied_45 == 0.0, "极端倾斜（疑似非扫描件）不做激进校正"
 
 
+@pytest.mark.skipif(not _cv2_available(), reason="未安装 OpenCV（ocr extra）")
 def test_ocr_adaptive_det_side():
     """det 短边自适应：稀疏大字页保持 736（快），密集小字页升档提升检出率。"""
     import cv2
@@ -343,7 +353,7 @@ def test_ocr_adaptive_det_side():
     assert PPocrv6OCR._det_limit_side_for(dense) % 32 == 0, "det 输入按 /32 对齐"
 
 
-@pytest.mark.skipif(not _ocr_model_available(), reason="PP-OCRv6 small ONNX 模型未下载（data/models/ppocrv6）")
+@pytest.mark.skipif(not _ocr_model_available() or not _cv2_available(), reason="PP-OCRv6 权重未下载或未安装 OpenCV（ocr extra）")
 def test_ocr_tilted_page_deskew_end_to_end(tmp_path: Path):
     """倾斜扫描页端到端：deskew 后 det/rec 仍按阅读序输出完整三行。"""
     import cv2
