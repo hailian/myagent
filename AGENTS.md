@@ -77,7 +77,6 @@ data/                    # 运行时状态（数据库/模型权重/上传文件
 
 ## 已知坑
 
-- **`ocr` extra 未定义**：README 与 parsers.py 报错文案都写 `pip install 'myagent[ocr]'`，但 pyproject 没有该 extra——本机 OCR 依赖（onnxruntime/pymupdf/opencv/matplotlib）是手动装的。修复时应补 extras 定义而非只改文案。
-- `data/models/ppocrv6/` 的 PP-OCRv6 权重只在本地（首次从 hf-mirror.com 下载），CI/新环境上 OCR 测试自动跳过，不是失败。
+- `data/models/ppocrv6/` 的 PP-OCRv6 权重只在本地（首次从 hf-mirror.com 下载，或 `pip install -e ".[ocr]"` 后由模块按需下载），CI/新环境上 OCR 测试自动跳过，不是失败。
 - SQLite 已配 WAL + busy_timeout，并发写场景仍建议生产用 PostgreSQL（`MYAGENT_DATABASE_URL`）。
 - `tests/test_rate_limit.py` 有几条 `@pytest.mark.asyncio` 误标（非 async 函数），触发 PytestWarning，顺手可清。
