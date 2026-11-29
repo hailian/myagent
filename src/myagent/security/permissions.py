@@ -21,7 +21,9 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "agent:run",
             "agent:read",
             "agent:write",
-            "session:*",
+            # 注意：editor 不持有 session:*——会话是属主私有的，跨属主访问
+            # 只留给 admin（can_access_session，审计 P1-4）。editor 仍可创建
+            # 并管理自己的会话（各端点按属主校验，无需显式权限）。
             "kb:read",
             "kb:write",
             "memory:*",
@@ -41,7 +43,6 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         {
             "agent:run",
             "agent:read",
-            "session:own",
             "kb:read",
             "memory:own",
             "tool:invoke:safe",
@@ -122,7 +123,9 @@ def require(principal: Principal | None, *required: str, resource: str | None = 
 
 
 def can_access_session(principal: Principal | None, owner_subject: str) -> bool:
-    """Sessions are private to their owner unless the caller may read all of them."""
+    """Sessions are private to their owner; only admin crosses owner boundaries
+    via the ``*`` wildcard（审计 P1-4：原实现放行了持有 ``session:*`` 的 editor，
+    使 editor 可读/删他人会话并审批他人 run）。"""
     if principal is None:
         return False
-    return principal.subject == owner_subject or has_permission(principal, "session:read")
+    return principal.subject == owner_subject or principal.is_admin

@@ -230,7 +230,10 @@ async def list_runs(state: StateDep, principal: PrincipalDep, session_id: str | 
         session = await state.runner.get_session(session_id)
         if session and not can_access_session(principal, session.subject):
             raise PermissionDeniedError("you do not have access to this session")
-    runs = await state.runner.list_runs(session_id, min(limit, 200))
+    # 属主过滤：不带 session_id 时只返回调用者自己的 run（run 记录含输入/输出
+    # 与待审批参数，跨租户可见是越权——审计 P1-4）；admin 经通配符看全部。
+    subject = None if principal.is_admin else principal.subject
+    runs = await state.runner.list_runs(session_id, min(limit, 200), subject=subject)
     return {"runs": [_run_public(r) for r in runs]}
 
 
@@ -303,6 +306,9 @@ async def add_feedback(run_id: str, body: FeedbackRequest, state: StateDep, prin
     run = await state.runner.get_run(run_id)
     if run is None:
         raise HTTPException(404, detail="run not found")
+    session = await state.runner.get_session(run.session_id)
+    if session is None or not can_access_session(principal, session.subject):
+        raise PermissionDeniedError("you do not have access to this run")
     await state.store.add_feedback(run_id, body.rating, body.comment, principal.subject, run.session_id)
     await state.store.audit(actor=principal.subject, action="run.feedback", resource=run_id, detail={"rating": body.rating})
     return {"recorded": True}
@@ -335,7 +341,8 @@ async def invoke_tool(name: str, body: ToolInvokeRequest, state: StateDep, princ
 
 
 @platform_router.get("/agents")
-async def list_agents(state: StateDep):
+async def list_agents(state: StateDep, principal: PrincipalDep):
+    # 需登录（审计 P1-4）：agent 描述/拓扑属于平台信息，不对匿名暴露
     return {
         "agents": [
             {
@@ -544,7 +551,8 @@ async def audit_list(
 @admin_router.post("/audit/purge")
 async def audit_purge(state: StateDep, principal: PrincipalDep):
     """清理超过保留期的审计与运行事件（admin，仅 DB 后端）。"""
-    require(principal, "audit:read")
+    # 破坏性操作用独立写权限把门，不再复用读权限 audit:read（审计 P1-4）
+    require(principal, "audit:write")
     if state.store is None:
         raise HTTPException(404, detail="persistence disabled")
     report = await state.store.purge_expired(
@@ -590,7 +598,8 @@ async def cache_stats(state: StateDep, principal: PrincipalDep):
 
 @admin_router.post("/cache/invalidate")
 async def cache_invalidate(state: StateDep, principal: PrincipalDep, agent: str | None = None):
-    require(principal, "audit:read")
+    # 破坏性操作用独立写权限把门，不再复用读权限 audit:read（审计 P1-4）
+    require(principal, "cache:write")
     if state.services.cache is None:
         return {"invalidated": 0}
     return {"invalidated": state.services.cache.invalidate(agent)}

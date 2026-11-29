@@ -128,6 +128,8 @@ async def test_auth_enforced(client):
     assert (await http.get("/api/v1/sessions")).status_code == 401
     assert (await http.get("/api/v1/sessions", headers={"X-API-Key": "wrong"})).status_code == 401
     assert (await http.get("/api/v1/sessions", headers=auth_headers())).status_code == 200
+    # 平台信息（agent 拓扑/描述）不对匿名暴露（审计 P1-4）
+    assert (await http.get("/api/v1/agents")).status_code == 401
 
 
 async def test_role_permissions(client):
@@ -141,6 +143,10 @@ async def test_role_permissions(client):
     # Viewer cannot read the audit log.
     response = await http.get("/api/v1/audit", headers=auth_headers(VIEWER_KEY))
     assert response.status_code == 403
+    # 破坏性端点用独立写权限把门，editor 的 audit:read 不再放行（审计 P1-4）
+    assert (await http.post("/api/v1/audit/purge", headers=auth_headers(EDITOR_KEY))).status_code == 403
+    assert (await http.post("/api/v1/cache/invalidate", headers=auth_headers(EDITOR_KEY))).status_code == 403
+    assert (await http.post("/api/v1/audit/purge", headers=auth_headers(ADMIN_KEY))).status_code == 200
 
 
 # ───────────────────────── sessions ─────────────────────────
@@ -161,6 +167,50 @@ async def test_session_crud_and_isolation(client):
     assert patched["session"]["title"] == "改名"
     deleted = await http.delete(f"/api/v1/sessions/{session_id}", headers=auth_headers(EDITOR_KEY))
     assert deleted.status_code == 200
+
+
+async def test_session_access_is_owner_or_admin(client):
+    """会话是属主私有的：editor 不再借 session:* 通配读他人会话（审计 P1-4）。"""
+    http, _state = client
+    created = (
+        await http.post("/api/v1/sessions", headers=auth_headers(ADMIN_KEY), json={"agent": "general", "title": "admin 的会话"})
+    ).json()
+    session_id = created["session"]["id"]
+    for key in (EDITOR_KEY, VIEWER_KEY):
+        assert (await http.get(f"/api/v1/sessions/{session_id}", headers=auth_headers(key))).status_code == 403
+        assert (await http.delete(f"/api/v1/sessions/{session_id}", headers=auth_headers(key))).status_code == 403
+    assert (await http.get(f"/api/v1/sessions/{session_id}", headers=auth_headers(ADMIN_KEY))).status_code == 200
+
+
+async def test_runs_listing_and_feedback_are_subject_scoped(client):
+    """GET /runs 不带 session_id 只返回自己的 run；feedback 校验属主（审计 P1-4）。"""
+    http, _state = client
+    admin_run = await http.post(
+        "/api/v1/chat", headers=auth_headers(ADMIN_KEY), json={"content": "admin-secret-marker-9", "agent": "general"}
+    )
+    assert admin_run.status_code == 200
+    editor_run = await http.post(
+        "/api/v1/chat", headers=auth_headers(EDITOR_KEY), json={"content": "editor-marker-7", "agent": "general"}
+    )
+    assert editor_run.status_code == 200
+
+    editor_view = (await http.get("/api/v1/runs", headers=auth_headers(EDITOR_KEY))).json()["runs"]
+    editor_inputs = [r["input"] for r in editor_view]
+    assert "editor-marker-7" in editor_inputs
+    assert all("admin-secret-marker-9" not in i for i in editor_inputs), editor_inputs
+
+    admin_view = (await http.get("/api/v1/runs", headers=auth_headers(ADMIN_KEY))).json()["runs"]
+    admin_inputs = [r["input"] for r in admin_view]
+    assert "admin-secret-marker-9" in admin_inputs and "editor-marker-7" in admin_inputs
+
+    editor_run_id = next(r["id"] for r in editor_view if r["input"] == "editor-marker-7")
+    # 他人 run 不能打反馈；自己的可以
+    assert (
+        await http.post(f"/api/v1/runs/{editor_run_id}/feedback", headers=auth_headers(VIEWER_KEY), json={"rating": 1})
+    ).status_code == 403
+    assert (
+        await http.post(f"/api/v1/runs/{editor_run_id}/feedback", headers=auth_headers(EDITOR_KEY), json={"rating": 1})
+    ).status_code == 200
 
 
 # ───────────────────────── chat SSE ─────────────────────────

@@ -165,8 +165,18 @@ class SessionStore:
     async def get_run(self, run_id: str) -> RunRecord | None:
         return self._runs.get(run_id)
 
-    async def list_runs(self, session_id: str | None = None, limit: int = 50) -> list[RunRecord]:
-        items = [r for r in self._runs.values() if session_id is None or r.session_id == session_id]
+    async def list_runs(self, session_id: str | None = None, limit: int = 50, subject: str | None = None) -> list[RunRecord]:
+        """List runs; ``subject`` narrows to that owner's runs（非 admin 的 API 层
+        必传，防止跨租户读取，审计 P1-4）。"""
+        items = []
+        for run in self._runs.values():
+            if session_id is not None and run.session_id != session_id:
+                continue
+            if subject is not None:
+                session = self._sessions.get(run.session_id)
+                if session is None or session.subject != subject:
+                    continue
+            items.append(run)
         return sorted(items, key=lambda r: r.created_at, reverse=True)[:limit]
 
 
@@ -664,8 +674,8 @@ class AgentRunner:
     async def get_run(self, run_id: str) -> RunRecord | None:
         return await self.store.get_run(run_id)
 
-    async def list_runs(self, session_id: str | None = None, limit: int = 50) -> list[RunRecord]:
-        return await self.store.list_runs(session_id, limit)
+    async def list_runs(self, session_id: str | None = None, limit: int = 50, subject: str | None = None) -> list[RunRecord]:
+        return await self.store.list_runs(session_id, limit, subject=subject)
 
     async def wait_for_run(self, run_id: str, timeout: float | None = None) -> RunRecord | None:
         task = self._tasks.get(run_id)

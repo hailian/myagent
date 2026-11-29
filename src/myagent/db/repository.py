@@ -171,10 +171,13 @@ class DatabaseStore(SessionStore):
             )
             return _row_to_run(row, events)
 
-    async def list_runs(self, session_id: str | None = None, limit: int = 50) -> list[RunRecord]:
+    async def list_runs(self, session_id: str | None = None, limit: int = 50, subject: str | None = None) -> list[RunRecord]:
         query = select(RunRow).order_by(RunRow.created_at.desc()).limit(limit)
         if session_id:
             query = query.where(RunRow.session_id == session_id)
+        if subject:
+            # 属主过滤：join 会话表按 subject 收窄（跨租户读取防护，审计 P1-4）
+            query = query.join(SessionRow, RunRow.session_id == SessionRow.id).where(SessionRow.subject == subject)
         async with self.factory() as session:
             rows = (await session.execute(query)).scalars().all()
         return [_row_to_run(row, []) for row in rows]
