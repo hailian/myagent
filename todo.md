@@ -26,35 +26,39 @@
 - [x] **多智能体并行 fan-out** —— 已完成：SupervisorLoop fanout 决策 + asyncio.gather 并发 + 单失败降级（31c6641）：主管当前一次只转交一个子代理（最多 3 轮），增加并行派发（如同时问 kb_qa + data_analyst）+ 汇总竞争结果
 - [x] **LangGraph 多智能体拓扑** —— 已完成：LangGraphSupervisorAgent（decide→experts→integrate 拓扑）（9d5611b）：适配层目前只有单代理 ReAct 图，补 Supervisor/Handoff 的 LangGraph 对照实现
 - [x] **OCR 增强** —— 已完成：rec 整页批量推理（pad 对齐 + 有效宽度截断，20 行 15s→1s）（a218193）+ det 短边按文字密度自适应（缩略图墨迹占比线性插值 736→1280，稀疏页不增开销）+ 扫描件倾斜校正（二阶矩主轴估计角度，0.3°-15° 旋回水平，minAreaRect 语义跨版本漂移故弃用）：
-  - [ ] 手写体/艺术字精度有限——评估 PP-OCRv6 larger 档或后接 LLM 纠错
+  - [ ] 手写体/艺术字精度有限——评估 PP-OCRv6 larger 档或后接 LLM 纠错（离线无法评估，需真实扫描样本）
   - [x] rec 批量推理（当前逐行调用，一页 20 行约 15s，可合并 batch）
   - [x] det 输入尺寸按页面文字密度自适应（当前固定短边 736）
   - [x] 扫描件倾斜校正（deskew）提升检出率
 - [x] **评测扩展** —— 已完成：compare_reports 趋势对比 + GET /evals/{id}、/evals/compare + CLI eval-compare（71d951f）：
-  - [ ] customer_service 数据集接入真实模型回归（当前主要离线冒烟）
+  - [ ] customer_service 数据集接入真实模型回归（当前主要离线冒烟；离线无法完成，需真实 API Key + 网络）
   - [ ] 评测历史趋势对比（两次 run 的 pass_rate 差异报告）
-  - [ ] LLM judge 在真实模型下跑通并校准阈值（当前仅离线验证解析逻辑）
+  - [ ] LLM judge 在真实模型下跑通并校准阈值（当前仅离线验证解析逻辑；离线无法校准，需真实 API Key + 网络）
 - [x] **控制台** —— 已完成：评测对比面板、会话重命名、历史工具卡片（02146c4）+ 历史消息工具卡片（assistant(tool_calls) 与 tool 结果按 call_id 合并成卡，success 随消息 metadata 持久化）+ 评测报告持久化（localStorage 保留上次报告 + 点击历史行回看任意一次报告）+ PDF 上传进度条（XHR onprogress）：
   - [x] 历史消息的工具调用卡片渲染（当前工具卡片仅流式阶段显示）
   - [x] 会话重命名入口（后端已有 PATCH，前端缺）
   - [x] 评测报告在页面刷新后保留（当前仅内存态）
   - [x] PDF 上传进度条（fetch 不给上传进度，可改 XHR）
 - [x] **Prompt 资产化** —— 已完成：prompts/agents.yaml + 内容指纹热加载 + refresh-assets API（f3e1535；同时钟粒度内同长度重写 mtime/size 均不变，指纹改为文件内容 blake2b）：persona/工具规则当前硬编码在 spec.py，抽到 YAML 可热加载，便于业务调整与评测对比
+- [ ] **限流多副本**：进程内令牌桶（server/rate_limit.py），多副本部署不共享配额；需 Redis 后端（与应答缓存同一降级原则：Redis 不可达回退进程内，限流只是护栏不承担正确性）
 
 ## P3 锦上添花
 
 - [ ] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）
+- [ ] 覆盖率接入：pytest-cov 已在 dev extras 但未使用，加 `make coverage` 并记录基线数字（对 13k 行源码的实际覆盖程度目前不可见）
 - [ ] Redis 二级缓存（应答缓存当前进程内存态，多副本不共享）
 - [x] OTel 导出实测 —— 已完成：OTelBridge 注入式 exporter + 回溯时间戳导出；runner 终态事件流→span 导出接线（内存 exporter 端到端测试；f94de19）。真实 collector 对接仅差配置 endpoint
-- [x] Qdrant / pgvector 向量库后端 —— 已完成：QdrantVectorStore（local/remote 双模式，接口与 SQLite 版对齐）+ build_vector_store 工厂按 vector_store.backend 切换（905d6f4）；pgvector 待需要时扩展
-- [ ] Reranker 接入真实 cross-encoder 服务（当前为 LLM 清单式重排）
+- [x] Qdrant / pgvector 向量库后端 —— 已完成：QdrantVectorStore（local/remote 双模式，接口与 SQLite 版对齐）+ build_vector_store 工厂按 vector_store.backend 切换（905d6f4）；pgvector 待需要时扩展 —— 后续 pgvector 实现与验证需 PostgreSQL 实例
+- [ ] Reranker 接入真实 cross-encoder 服务（当前为 LLM 清单式重排；离线无法验证，需 cross-encoder 模型服务）
 - [x] 知识库文档更新去重策略 —— 已完成：同 kb+title 入库即更新（replace_existing 默认 True，False 恢复追加；全链路 CLI/API 透传）（aa45961）
 - [ ] 多模态：图片理解入口（图片作为会话附件）
 - [ ] 管理台：用户/Key 管理界面（当前靠环境变量配置）
 
 ## 技术债备忘
 
+- [ ] `RateLimiter.snapshot()` 引用不存在的 `_active_runs`（会话并发上限已移到 chat 路由统计非终态 run，本方法成悬空引用，调用即 AttributeError）
+- [ ] pytest `filterwarnings` 全局忽略 DeprecationWarning，会掩盖依赖库废弃信号（当前主要为 jieba→pkg_resources），应收窄为按来源忽略
 - [ ] token 计数为启发式估算（utils.estimate_tokens），长上下文场景与真实 tokenizer 偏差需量化
 - [x] Supervisor 的 handoff 决策依赖模型输出合法 JSON——已有两次修正重试（纠正模板 + extract_json 修复），弱模型兜底再进一步：两次失败后从原文捞子代理名（单一命中即转交并标记 salvaged，多/零命中保持保守 final:true 降级）
-- [ ] 沙箱为进程级隔离（rlimits + 超时 + 环境清洗），强对抗多租户场景需容器/gVisor 加固
+- [ ] 沙箱为进程级隔离（rlimits + 超时 + 环境清洗），强对抗多租户场景需容器/gVisor 加固 —— 依赖部署环境提供容器运行时，代码内无法离线完成
 - [ ] `default_models.yaml` 类的模型元数据（定价快照）会过期，考虑定期校准任务
