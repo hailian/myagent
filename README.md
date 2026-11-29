@@ -40,7 +40,7 @@ make test                     # 全量测试（离线，无需网络）
 - **搜索**：Tavily / 静态语料后端可插拔
 - **RAG 知识库**：文档解析（MD/PDF/DOCX/HTML）→ 结构感知分块 → 混合检索（BM25+向量 RRF 融合）→ LLM 重排 → 引用溯源（`rag/`）
 - **MCP**：客户端桥接 stdio/Streamable HTTP 远端服务器（含重连与注解→风险级映射），服务端把平台工具反向暴露为 MCP server（`core/tools/mcp_client.py`、`mcp_server.py`）
-- **扫描版 PDF OCR**：无文本层的扫描件自动回退到 OCR——官方 PP-OCRv6 small ONNX 权重（纯 CPU、无 paddle 运行时，`rag/ocr_ppocrv6.py`），pymupdf 栅格化 + DB 检测 + CTC 识别，`MYAGENT_OCR__ENABLED=auto` 默认在文本层少于 30 字符时触发（装 `myagent[ocr]` extra 启用）
+- **扫描版 PDF OCR**：无文本层的扫描件自动回退到 OCR——官方 PP-OCRv6 small ONNX 权重（纯 CPU、无 paddle 运行时，`rag/ocr_ppocrv6.py`），pymupdf 栅格化 + DB 检测 + CTC 识别，`MYAGENT_OCR__ENABLED=auto` 默认在文本层少于 30 字符时触发（装 `myagent[ocr]` extra 启用）；rec 整页批量推理、det 短边按文字密度自适应（736→1280，密集小字页提检出率）、扫描件倾斜自动校正（`MYAGENT_OCR__DESKEW=false` 可关）
 - **企业内部系统**：订单/工单等业务工具（`tools/business.py`）演示内部系统集成模式
 
 ### 后端工程化
