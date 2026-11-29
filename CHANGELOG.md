@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Supervisor 转交指令真正送达子代理（list.md 中-11）：`instruction` 原先只进事件与 handoffs 记录——顺序转交与并行 fan-out 的子代理拿到的都是原会话副本、直接回答原始问题，"分类转交专家"名存实亡。现在指令并入子代理消息副本的最后一条用户消息（召回 query、缓存 key、工具决策都能看到；只改副本不污染父会话）。回归测试：顺序与 fan-out 两条路径的子代理输入含指令、父会话历史不含。
 - plan_execute 的步数预算接线（list.md 中-21）：计划循环从不调用 `budget.next_step`，`budget.steps` 恒 0——`max_steps` 对计划循环完全不生效（最多 12 步计划全跑完）。现在每个计划步骤消耗一步预算；步骤内模型迭代上限接通 `config.agent.step_max_iterations`（原硬编码 3）；计划步骤 id 为非数字值（弱模型输出 "step1"）时回退序号，不再让整个 run 失败。回归测试：3 步计划在 max_steps=2 下按预算失败、非数字 id 容错解析。
 - 滚动摘要按压缩窗口缓存复用（list.md 中-14）：`ContextBuilder.build` 每次调用都重新生成摘要，而 ReAct 循环每步 build——长会话里摘要 LLM 调用翻倍且不计入任何预算。`build` 现返回被压缩消息的 id 序列，调用方缓存 (窗口 id, 摘要) 并经新 `prior` 参数传回——窗口未变化直接复用（notes 记 "summary reused"），变化才重新生成；ReAct 循环接线每 run 缓存。回归测试：同窗口复用零调用、窗口变化重新生成。
 - 输出护栏的截断/PII 脱敏不再短路 block 规则（list.md 中-13）：`check_output` 的超长截断与 PII 脱敏两处提前 return，让命中 block 规则的内容以 `allowed=True` 放行。现在软修复照做、block 规则照查——命中规则的输出仍被拦截，仅 PII/超长的正常输出行为不变。回归测试：PII+规则→block、超长+规则→block、仅 PII→脱敏放行。

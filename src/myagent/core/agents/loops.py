@@ -603,7 +603,7 @@ class SupervisorLoop(BaseLoop):
                 {"to": name, "instruction": truncate_text(instruction, 300), "round": round_no + 1},
             )
             handoffs.append({"to": name, "round": round_no + 1, "salvaged": bool(decision.get("salvaged"))})
-            sub_state = ConversationState(messages=list(state.messages))
+            sub_state = ConversationState(messages=self._instructed_messages(state.messages, instruction))
             sub_loop = ReActLoop(self.services, sub_spec, self.events)
             sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
             citations.extend(c for c in sub_result.citations if c not in citations)
@@ -646,7 +646,10 @@ class SupervisorLoop(BaseLoop):
         handoffs = [{"to": name, "round": round_no, "parallel": True} for name, _s, _i in assignments]
 
         async def run_one(name: str, sub_spec: AgentSpec, instruction: str) -> dict[str, Any]:
-            sub_state = ConversationState(messages=list(state.messages))
+            # 转交指令注入子代理的消息副本（list.md 中-11：原实现 instruction 只进
+            # 事件与 handoffs 记录，子代理拿到的是原会话副本、直接回答原始问题——
+            # "分类转交专家"名存实亡）
+            sub_state = ConversationState(messages=self._instructed_messages(state.messages, instruction))
             sub_loop = ReActLoop(self.services, sub_spec, self.events)
             try:
                 sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
@@ -662,6 +665,22 @@ class SupervisorLoop(BaseLoop):
         for report in batch_reports:
             batch_citations.extend(c for c in report["citations"] if c not in batch_citations)
         return batch_reports, batch_citations, handoffs
+
+    @staticmethod
+    def _instructed_messages(messages: list[Message], instruction: str) -> list[Message]:
+        """把主管的转交指令并入最后一条用户消息（消息副本，不影响父会话）。
+
+        放 USER 位而非追加 SYSTEM——子代理的召回 query、缓存 key、"最后一条
+        用户消息"判定都以它为准，指令应参与这些路径；只改副本不污染原会话。
+        """
+        if not instruction.strip():
+            return list(messages)
+        out = list(messages)
+        for index in range(len(out) - 1, -1, -1):
+            if out[index].role is Role.USER:
+                out[index] = out[index].model_copy(update={"content": f"{out[index].content}\n\n[主管指令] {instruction}"})
+                break
+        return out
 
     async def _decide(self, goal: str, reports: list[dict[str, Any]], budget: LoopBudget) -> dict[str, Any]:
         roster = "\n".join(

@@ -776,6 +776,33 @@ async def test_supervisor_hands_off_and_integrates(settings):
     assert run.handoffs and run.handoffs[0]["to"] == "kb_qa"
     assert EventType.HANDOFF.value in [e.type for e in run.events]
     assert "7 天" in run.output
+    # 转交指令必须送达子代理（list.md 中-11：原实现 instruction 只进事件，
+    # 子代理直接回答原始问题）
+    sub_call = llm.calls[1]
+    assert "[主管指令] 查询退货政策" in " ".join(m["content"] for m in sub_call if m["role"] == "user")
+    # 且不污染父会话历史
+    stored = await runner.store.get_session(session.id)
+    assert stored is not None and all("主管指令" not in m.content for m in stored.messages)
+
+
+async def test_supervisor_fanout_delivers_instructions(settings):
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", use_knowledge=False, max_steps=3)
+    supervisor = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa"], max_steps=8)
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"fanout": [{"agent": "kb_qa", "instruction": "只查保修期"}]}, ensure_ascii=False)),
+            turn(content="保修 12 个月。"),  # kb_qa answers
+            turn(content=json.dumps({"final": True}, ensure_ascii=False)),  # decide: enough
+            turn(content="保修期 12 个月。"),  # integrate
+        ],
+        settings,
+        specs=[supervisor, kb],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "耳机保修多久", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    sub_call = llm.calls[1]
+    assert "[主管指令] 只查保修期" in " ".join(m["content"] for m in sub_call if m["role"] == "user")
 
 
 async def test_supervisor_degrades_when_subagent_missing(settings):
