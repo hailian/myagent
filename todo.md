@@ -40,12 +40,12 @@
   - [x] 评测报告在页面刷新后保留（当前仅内存态）
   - [x] PDF 上传进度条（fetch 不给上传进度，可改 XHR）
 - [x] **Prompt 资产化** —— 已完成：prompts/agents.yaml + 内容指纹热加载 + refresh-assets API（f3e1535；同时钟粒度内同长度重写 mtime/size 均不变，指纹改为文件内容 blake2b）：persona/工具规则当前硬编码在 spec.py，抽到 YAML 可热加载，便于业务调整与评测对比
-- [ ] **限流多副本**：进程内令牌桶（server/rate_limit.py），多副本部署不共享配额；需 Redis 后端（与应答缓存同一降级原则：Redis 不可达回退进程内，限流只是护栏不承担正确性）
+- [x] **限流多副本** —— 已完成：`MYAGENT_RATE_LIMIT__REDIS_URL` 启用 Redis 自然分钟固定窗口（SET NX EX 原子建窗 + INCR 原子计数，跨副本共享无需 Lua），不可达 30s 退避回退进程内令牌桶（护栏不承担正确性）；fake redis 双副本共享/降级测试（8b9e768）
 
 ## P3 锦上添花
 
-- [x] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）—— 已完成：CI 三作业（ruff / 离线测试+覆盖率 / npm ci+tsc 构建，OCR 缺权重自动跳过）；镜像多阶段构建（node→python:3.11-slim，可编辑安装保持 src/+prompts/+web/dist/ 布局，非 root，/health 健康检查），compose 零配置离线演示一键启动，redis/postgres 走 profile
-- [x] 覆盖率接入 —— 已完成：`make coverage`（pytest-cov term-missing），基线 **83%**（7195 语句 / 1189 未覆盖）；低点 tools/business.py 46%、utils.py 54%、server/routers.py 73%，补测优先从这三处开始
+- [x] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）—— 已完成：CI 三作业（ruff / 离线测试+覆盖率 / npm ci+tsc 构建，OCR 缺权重自动跳过）（9ab87de）；镜像多阶段构建（node→python:3.11-slim，可编辑安装保持 src/+prompts/+web/dist/ 布局，非 root，/health 健康检查），compose 零配置离线演示一键启动，redis/postgres 走 profile，镜像实机构建并验证（3306acc）
+- [x] 覆盖率接入 —— 已完成：`make coverage`（pytest-cov term-missing），基线 **83%**（7195 语句 / 1189 未覆盖）；低点 tools/business.py 46%、utils.py 54%、server/routers.py 73%，补测优先从这三处开始（0293de7）
 - [x] Redis 二级缓存 —— 已完成：SemanticCache 两级（内存 LRU → RedisCacheBackend，命中回填内存层，不可达静默降级内存；双副本共享往返 + 故障降级测试）（d903914）
 - [x] OTel 导出实测 —— 已完成：OTelBridge 注入式 exporter + 回溯时间戳导出；runner 终态事件流→span 导出接线（内存 exporter 端到端测试；f94de19）。真实 collector 对接仅差配置 endpoint
 - [x] Qdrant / pgvector 向量库后端 —— 已完成：QdrantVectorStore（local/remote 双模式，接口与 SQLite 版对齐）+ build_vector_store 工厂按 vector_store.backend 切换（905d6f4）；pgvector 待需要时扩展 —— 后续 pgvector 实现与验证需 PostgreSQL 实例
@@ -56,8 +56,8 @@
 
 ## 技术债备忘
 
-- [ ] `RateLimiter.snapshot()` 引用不存在的 `_active_runs`（会话并发上限已移到 chat 路由统计非终态 run，本方法成悬空引用，调用即 AttributeError）
-- [x] pytest `filterwarnings` 全局忽略 DeprecationWarning，会掩盖依赖库废弃信号（当前主要为 jieba→pkg_resources），应收窄为按来源忽略 —— 已完成：改为仅按消息忽略 pkg_resources 一条，其余 DeprecationWarning 重新可见（套件内已验证无其他来源）
+- [x] `RateLimiter.snapshot()` 引用不存在的 `_active_runs`（会话并发上限已移到 chat 路由统计非终态 run，本方法成悬空引用，调用即 AttributeError）—— 已完成：改为如实报告各桶 subject 数并补测试（00b0e98）
+- [x] pytest `filterwarnings` 全局忽略 DeprecationWarning，会掩盖依赖库废弃信号（当前主要为 jieba→pkg_resources），应收窄为按来源忽略 —— 已完成：改为仅按消息忽略 pkg_resources 一条，其余 DeprecationWarning 重新可见（套件内已验证无其他来源）（8059536）
 - [x] token 计数为启发式估算（utils.estimate_tokens），长上下文场景与真实 tokenizer 偏差需量化 —— 已完成：tiktoken o200k_base 精确 BPE 优先，未安装/编码文件不可下载时回退启发式（偏高约 25-45%，保守方向对上下文裁剪安全；偏差量化记录在 utils.py docstring）（142a3d6）
 - [x] Supervisor 的 handoff 决策依赖模型输出合法 JSON——已有两次修正重试（纠正模板 + extract_json 修复），弱模型兜底再进一步：两次失败后从原文捞子代理名（单一命中即转交并标记 salvaged，多/零命中保持保守 final:true 降级）
 - [ ] 沙箱为进程级隔离（rlimits + 超时 + 环境清洗），强对抗多租户场景需容器/gVisor 加固 —— 依赖部署环境提供容器运行时，代码内无法离线完成
