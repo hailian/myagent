@@ -414,6 +414,15 @@ async def test_reconcile_orphan_runs(settings, tmp_path):
     assert (await store.get_run("run-completed")).status is RunStatus.COMPLETED
 
 
+def test_reconcile_on_startup_flag(tmp_path):
+    """启动收口开关（list.md 高-10）：默认开启；多副本部署可关闭以免误杀其他存活进程的 run。"""
+    from myagent.config import Settings
+
+    assert Settings(_env_file=None, data_dir=tmp_path / "r1").reconcile_runs_on_startup is True
+    off = Settings(_env_file=None, data_dir=tmp_path / "r2", reconcile_runs_on_startup=False)
+    assert off.reconcile_runs_on_startup is False
+
+
 async def test_update_run_appends_events_incrementally(settings, tmp_path):
     """update_run 增量写事件：内存环形截断挤掉的早期事件在 DB 里仍完整（审计 P2）。
 

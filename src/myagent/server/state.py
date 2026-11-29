@@ -182,8 +182,10 @@ async def startup(state: AppState) -> None:
         await init_db(state.engine)
         # 启动收口：崩溃遗留的 running run 已无宿主任务，标记 failed 释放
         # 会话并发 slot（审计 P1-10）。waiting_approval 是合法停车（可跨进程
-        # 审批/取消），不收口——live-approval-259 复盘。
-        if hasattr(state.store, "reconcile_orphan_runs"):
+        # 审批/取消），不收口——live-approval-259 复盘。全局收口在多副本下
+        # 会误杀其他存活进程的 run，可用 MYAGENT_RECONCILE_RUNS_ON_STARTUP=false
+        # 关闭（list.md 高-10）。
+        if state.settings.reconcile_runs_on_startup and hasattr(state.store, "reconcile_orphan_runs"):
             reclaimed = await state.store.reconcile_orphan_runs()
             if reclaimed:
                 logging.getLogger(__name__).warning("reconciled %d orphan run(s) left by a previous process", reclaimed)

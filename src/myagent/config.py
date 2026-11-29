@@ -316,6 +316,10 @@ class Settings(BaseSettings):
     ops_public: bool = False
     database_url: str = "sqlite+aiosqlite:///./data/myagent.db"
     data_dir: Path = Path("data")
+    # 启动时收口上一进程遗留的非终态 run（list.md 高-10）。单副本默认开启；
+    # 多 worker/多副本滚动发布会把**其他存活进程**正在跑的 run 误标 failed，
+    # 多副本部署必须显式置 false（run_events/SSE/审批恢复本就是单副本设计）。
+    reconcile_runs_on_startup: bool = True
     examples_dir: Path | None = None
     default_agent: str = "general"
 
