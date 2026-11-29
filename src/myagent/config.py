@@ -206,6 +206,18 @@ class ApiKeySpec(BaseModel):
     permissions: list[str] = Field(default_factory=list)  # extra grants beyond the role
 
 
+class RateLimitSettings(BaseModel):
+    """按 subject 的令牌桶限流（进程内存实现，多副本部署时换 Redis 后端）。
+
+    enabled=False 时完全关闭；chat 端点单独走更严格的 burst（LLM 成本高）。
+    """
+
+    enabled: bool = True
+    requests_per_minute: int = 120
+    chat_per_minute: int = 20
+    max_runs_per_session: int = 3  # 每会话同时进行的 run 数上限
+
+
 class AuthSettings(BaseModel):
     enabled: bool = True
     api_keys: dict[str, ApiKeySpec] = Field(
@@ -265,6 +277,7 @@ class Settings(BaseSettings):
     tools: ToolsSettings = Field(default_factory=ToolsSettings)
     mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
     auth: AuthSettings = Field(default_factory=AuthSettings)
+    rate_limit: RateLimitSettings = Field(default_factory=RateLimitSettings)
     audit: AuditSettings = Field(default_factory=AuditSettings)
     observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
 

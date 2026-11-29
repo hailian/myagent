@@ -66,6 +66,7 @@ class AppState:
     store: DatabaseStore | None
     runner: AgentRunner
     engine: Any | None = None
+    rate_limiter: Any | None = None  # set by create_app
 
     @property
     def auth(self) -> Authenticator:

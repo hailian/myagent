@@ -163,6 +163,18 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep, requ
         agent = body.agent or session.agent
     # The endpoint owns id generation so it can subscribe *before* the run starts.
     run_id = new_id("run")
+    # 并发上限：按非终态 run 数动态判定（不绑 SSE 连接——审批暂停/断线后
+    # run 仍占 slot，终态自动释放）
+    active_runs = [
+        r
+        for r in await state.runner.list_runs(session.id)
+        if r.status.value in ("running", "waiting_approval")
+    ]
+    if len(active_runs) >= state.settings.rate_limit.max_runs_per_session:
+        raise AppError(
+            f"该会话已有 {len(active_runs)} 个运行在进行（含等待审批），请先处理或取消",
+            status_code=429,
+        )
     queue = state.runner.subscribe(run_id)
     last_seq = 0
     header = request.headers.get("last-event-id")
@@ -206,6 +218,10 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep, requ
                         await asyncio.sleep(0.03)
                     break
         finally:
+            import sys
+
+            exc = sys.exc_info()[1]
+            print(f"[debug] SSE 生成器退出: exc={type(exc).__name__ if exc else None} {str(exc)[:120]}", flush=True)
             state.runner.unsubscribe(run_id, queue)
 
     return StreamingResponse(

@@ -50,6 +50,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="LLM Agent platform: planning, tools, memory, RAG, MCP, multi-agent, evals.",
         lifespan=lifespan,
     )
+    from .rate_limit import RateLimitASGIMiddleware, RateLimiter
+
+    state.rate_limiter = RateLimiter(settings.rate_limit)
     app.state.platform = state
     app.add_middleware(
         CORSMiddleware,
@@ -58,6 +61,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    # 限流为纯 ASGI 中间件：BaseHTTPMiddleware 会取消流式下游（SSE 被杀）。
+    # 注册顺序在 CORS 之前（后注册先执行——限流在内层，CORS 在外层）。
+    app.add_middleware(RateLimitASGIMiddleware, limiter=state.rate_limiter, auth=state.auth, api_prefix=settings.api_prefix)
 
     # ───────────────────────── error handling ─────────────────────────
     @app.exception_handler(AppError)

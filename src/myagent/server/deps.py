@@ -34,4 +34,11 @@ def require_admin(principal: PrincipalDep) -> Principal:
     return principal
 
 
-__all__ = ["PrincipalDep", "StateDep", "current_principal", "get_state", "require_admin", "AuthenticationError"]
+__all__ = [
+    "PrincipalDep",
+    "StateDep",
+    "current_principal",
+    "get_state",
+    "require_admin",
+    "AuthenticationError",
+]
