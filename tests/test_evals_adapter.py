@@ -138,6 +138,57 @@ async def test_llm_judge_scores_via_scripted_model():
 
 
 # ───────────────────────── LangGraph adapter ─────────────────────────
+async def test_langgraph_supervisor_topology(tmp_path: Path):
+    """LangGraph 版多智能体：supervisor → 专家（handoff/fanout）→ integrate。"""
+    import json as jsonlib
+    from types import SimpleNamespace as NS
+
+    from myagent.core.agents.loops import LoopServices
+    from myagent.core.agents.spec import AgentSpec
+    from myagent.core.context_engineering import ContextBuilder
+    from myagent.core.llm.fake import ScriptedLLM, turn
+    from myagent.core.tools.base import ToolRegistry
+    from myagent.config import AgentSettings
+    from myagent.integrations.langgraph_adapter import LangGraphSupervisorAgent
+    from myagent.security.permissions import Principal
+
+    @tool(risk_level="safe", name="calculator")
+    def calculator(expression: str) -> str:
+        """计算表达式"""
+        return f"{expression} = {eval(expression)}"  # noqa: S307
+
+    registry = ToolRegistry(approval_policy="never")
+    registry.register(calculator)
+    # 决策轮序列：fanout → （专家各自 ReAct：kb 两轮 / cs 两轮）→ 整合
+    llm = ScriptedLLM([
+        turn(content=jsonlib.dumps({"fanout": [
+            {"agent": "kb_qa", "instruction": "查退货政策"},
+            {"agent": "customer_service", "instruction": "查订单"},
+        ]}, ensure_ascii=False)),
+        turn(content="政策：7 天无理由退货。"),   # kb_qa（无工具直接答）
+        turn(content="订单已发货。"),             # customer_service
+        turn(content="政策允许退货，订单已发货。"),  # 整合
+    ])
+
+    class RouterStub:
+        def select(self, hint=None, tier=None, model=None):  # noqa: ANN001, ANN202
+            return NS(llm=llm, model="scripted", tier="medium", reason="stub", estimated_cost=0.0)
+
+    services = LoopServices(
+        router=RouterStub(), registry=registry, context_builder=ContextBuilder(max_input_tokens=8000),
+        settings=NS(agent=AgentSettings()), container=NS(workspace_for=lambda s: tmp_path / "ws"),
+    )
+    sup = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"])
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=2)
+    cs = AgentSpec(name="customer_service", mode="react", system_prompt="客服助手", max_steps=2)
+    agent = LangGraphSupervisorAgent(services, sup, {"kb_qa": kb, "customer_service": cs},
+                                     principal=Principal.from_roles("lg", ["editor"]))
+    result = await agent.run("退货政策？订单呢？")
+    assert "退货" in result["output"] and "发货" in result["output"]
+    assert {h["to"] for h in result["handoffs"]} == {"kb_qa", "customer_service"}
+    assert len(result["reports"]) == 2
+
+
 async def test_langgraph_react_parity(tmp_path: Path):
     """The same task solved via the LangGraph topology matches the built-in loop."""
 

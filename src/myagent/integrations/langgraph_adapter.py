@@ -10,6 +10,7 @@ through LangGraph's ``stream`` API.
 
 from __future__ import annotations
 
+import asyncio
 import operator
 import time
 from collections.abc import AsyncIterator
@@ -17,6 +18,8 @@ from dataclasses import asdict, is_dataclass
 from typing import Annotated, Any, TypedDict
 
 from ..core.agents.loops import LoopServices
+from ..core.llm.base import ChatParams
+from ..utils import extract_json, truncate_text
 from ..core.agents.spec import AgentSpec
 from ..core.llm.base import StreamAccumulator
 from ..core.tools.base import ToolContext
@@ -167,4 +170,170 @@ def _params_with_tools(schemas: list[dict[str, Any]]):
     return ChatParams(tools=schemas, tool_choice="auto") if schemas else ChatParams()
 
 
-__all__ = ["AgentState", "LangGraphReActAgent"]
+__all__ = ["AgentState", "LangGraphReActAgent", "LangGraphSupervisorAgent", "SupervisorState"]
+
+
+class SupervisorState(TypedDict, total=False):
+    goal: str
+    decision: dict[str, Any]
+    reports: Annotated[list[dict[str, Any]], operator.add]
+    handoffs: Annotated[list[dict[str, Any]], operator.add]
+    usage: Usage
+    final: str
+    steps: int
+
+
+class LangGraphSupervisorAgent:
+    """LangGraph 版多智能体编排：supervisor → (parallel) experts → integrate → END.
+
+    与内置 SupervisorLoop 同一 LoopServices/子代理规格；拓扑：
+    ``supervisor_decide`` 条件边 → ``expert_<name>``（并行 fan-out 时由
+    supervisor_fanout 节点内部 gather）→ ``integrate`` → END。
+    """
+
+    def __init__(self, services: LoopServices, spec: AgentSpec, subagents: dict[str, AgentSpec], *, principal: Principal | None = None, max_handoffs: int = 3) -> None:
+        from langgraph.graph import END, StateGraph
+
+        if not subagents:
+            raise ValueError("supervisor topology needs at least one sub-agent")
+        self.services = services
+        self.spec = spec
+        self.subagents = subagents
+        self.principal = principal or Principal.from_roles("langgraph-supervisor", ["editor"])
+        self.max_handoffs = max_handoffs
+        self.usage = Usage()
+        graph = StateGraph(SupervisorState)
+        graph.add_node("supervisor_decide", self._decide_node)
+        graph.add_node("supervisor_fanout", self._fanout_node)
+        for name, sub_spec in subagents.items():
+            graph.add_node(f"expert_{name}", self._make_expert_node(name, sub_spec))
+        graph.add_node("integrate", self._integrate_node)
+        graph.set_entry_point("supervisor_decide")
+        graph.add_conditional_edges(
+            "supervisor_decide",
+            self._route_after_decide,
+            {
+                "fanout": "supervisor_fanout",
+                **{f"handoff_{name}": f"expert_{name}" for name in subagents},
+                "integrate": "integrate",
+                END: "integrate",
+            },
+        )
+        graph.add_edge("supervisor_fanout", "integrate")
+        for name in subagents:
+            graph.add_edge(f"expert_{name}", "integrate")
+        graph.add_edge("integrate", END)
+        self.graph = graph.compile()
+
+    # ───────────────────────── nodes ─────────────────────────
+    async def _decide_node(self, state: SupervisorState) -> SupervisorState:
+        from ..core.agents.loops import PERSONA_FALLBACK
+
+        reports = state.get("reports", [])
+        goal = state["goal"]
+        llm = self.services.router.select().llm
+        roster = "\n".join(f"- {s.name}: {s.description or (s.system_prompt.splitlines() or [''])[0][:60]}" for s in self.subagents.values())
+        system = (
+            f"{self.spec.system_prompt or PERSONA_FALLBACK}\n\n可用子代理：\n{roster}\n\n"
+            "请输出 JSON（三选一）：\n"
+            '1. 单专家转交：{"agent": "名", "instruction": "任务"}\n'
+            '2. 并行派发：{"fanout": [{"agent": "名", "instruction": "任务"}, ...]}\n'
+            '3. 报告已足够：{"final": true}\n只输出 JSON。'
+        )
+        conversation = "\n\n".join(f"[{r['agent']} 的报告]\n{truncate_text(r['report'], 600)}" for r in reports) or "（尚无报告）"
+        messages = [Message(role=Role.SYSTEM, content=system), Message(role=Role.USER, content=f"用户请求：{goal}\n\n已收到的报告：\n{conversation}")]
+        decision: dict[str, Any] = {"final": True}
+        for _attempt in (1, 2):
+            message = await llm.chat(messages, ChatParams(temperature=0.2))
+            data = extract_json(message.content)
+            if isinstance(data, dict):
+                if data.get("final"):
+                    decision = {"final": True}
+                    break
+                fanout = data.get("fanout")
+                if isinstance(fanout, list) and any(isinstance(i, dict) and str(i.get("agent", "")) in self.subagents for i in fanout):
+                    decision = data
+                    break
+                if str(data.get("agent", "")) in self.subagents:
+                    decision = data
+                    break
+            messages.append(Message(role=Role.USER, content='输出必须是 JSON：{"agent":...} / {"fanout":[...]} / {"final":true}'))
+        return {"decision": decision, "steps": state.get("steps", 0)}
+
+    async def _fanout_node(self, state: SupervisorState) -> SupervisorState:
+        decision = state.get("decision", {})
+        items = [i for i in decision.get("fanout", []) if isinstance(i, dict) and str(i.get("agent", "")) in self.subagents]
+        reports, handoffs = [], []
+        ctx = ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
+
+        async def run_one(name: str, instruction: str) -> tuple[dict[str, Any], dict[str, Any]]:
+            agent = LangGraphReActAgent(self.services, self.subagents[name], principal=self.principal, max_steps=self.subagents[name].max_steps)
+            result = await agent.run(instruction or state["goal"])
+            report = {"agent": name, "report": result["output"], "citations": []}
+            handoff = {"to": name, "round": 1, "parallel": True}
+            return report, handoff
+
+        pairs = await asyncio.gather(*(run_one(str(i["agent"]), str(i.get("instruction", ""))) for i in items))
+        for report, handoff in pairs:
+            reports.append(report)
+            handoffs.append(handoff)
+        return {"reports": reports, "handoffs": handoffs}
+
+    def _make_expert_node(self, name: str, sub_spec: AgentSpec):
+        async def _expert_node(state: SupervisorState) -> SupervisorState:
+            decision = state.get("decision", {})
+            instruction = str(decision.get("instruction", "")) or state["goal"]
+            agent = LangGraphReActAgent(self.services, sub_spec, principal=self.principal, max_steps=sub_spec.max_steps)
+            result = await agent.run(instruction)
+            return {
+                "reports": [{"agent": name, "report": result["output"], "citations": []}],
+                "handoffs": [{"to": name, "round": 1}],
+            }
+
+        return _expert_node
+
+    async def _integrate_node(self, state: SupervisorState) -> SupervisorState:
+        from ..core.agents.loops import PERSONA_FALLBACK
+
+        reports = state.get("reports", [])
+        llm = self.services.router.select().llm
+        if not reports:
+            messages = [Message(role=Role.SYSTEM, content=self.spec.system_prompt or PERSONA_FALLBACK), Message(role=Role.USER, content=state["goal"])]
+            response = await llm.chat(messages)
+            return {"final": response.content}
+        digest = "\n\n".join(f"【{r['agent']}】{r['report']}" for r in reports)
+        messages = [
+            Message(
+                role=Role.SYSTEM,
+                content=(
+                    f"{self.spec.system_prompt or PERSONA_FALLBACK}\n\n"
+                    "整合规则：以用户视角直接回答，不要提及'子代理'或'报告'等内部过程。"
+                ),
+            ),
+            Message(role=Role.USER, content=f"用户请求：{state['goal']}\n\n专家结果：\n{digest}\n\n请给出最终回答。"),
+        ]
+        response = await llm.chat(messages, ChatParams(temperature=0.2))
+        return {"final": response.content}
+
+    def _route_after_decide(self, state: SupervisorState) -> str:
+        decision = state.get("decision", {})
+        if decision.get("fanout"):
+            return "fanout"
+        name = str(decision.get("agent", ""))
+        if name in self.subagents:
+            return f"handoff_{name}"
+        return "integrate"
+
+    async def run(self, user_input: str) -> dict[str, Any]:
+        started = time.perf_counter()
+        state = await self.graph.ainvoke(
+            {"goal": user_input, "reports": [], "handoffs": [], "usage": Usage(), "steps": 0},
+            config={"recursion_limit": self.max_handoffs * 8 + 10},
+        )
+        return {
+            "output": state.get("final", ""),
+            "reports": state.get("reports", []),
+            "handoffs": state.get("handoffs", []),
+            "usage": self.usage,
+            "latency_ms": (time.perf_counter() - started) * 1000,
+        }
