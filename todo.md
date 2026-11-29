@@ -2,6 +2,7 @@
 
 > 更新日期：2026-11-29。已完成的核心能力见 README「功能地图」，本文件只记录待办与已知边界。
 > 优先级：P1 = 影响生产可用性，P2 = 明显提升质量/体验，P3 = 锦上添花。
+> 2026-11-29 全库代码审计补充：新增条目标**（审计）**，证据为 文件:行/符号；标【实测】=已复现验证，【读码】=静态阅读确认。
 
 ## 已完成概览
 
@@ -10,7 +11,7 @@
 - 工具层：RBAC + 风险分级审批门、SSRF 防护 HTTP、沙箱内文件工具、进程隔离 Python 沙箱、只读 SQL、业务工具、MCP 双向桥
 - RAG：多格式解析（含扫描版 PDF 自动 OCR）、结构感知分块、混合检索（BM25+向量 RRF）、LLM 重排、引用溯源
 - 平台：FastAPI（SSE 对话/审批同流）、SQLAlchemy 异步仓储、审计脱敏、评测框架、Prometheus 指标、Trace、TS/React 控制台、CLI
-- 测试：159 离线测试全绿，lint 全绿（覆盖率门槛 78，CI 口径基线 80.2%）
+- 测试：188 离线测试全绿，lint 全绿（覆盖率门槛 78，CI 口径基线 82.8%）
 
 ## P1 生产可用性
 
@@ -20,6 +21,18 @@
 - [x] **限流与配额**：API 层无速率限制，需按 subject 加令牌桶（内存/Redis 两档）与每会话并发 run 上限 —— 已完成：令牌桶中间件 + 每会话并发 run 上限（按非终态 run 数）（acaa358）
 - [x] **审计保留期**：audit_log / run_events 只有写入没有清理，需要按 `audit.retention_days` 定期清理任务 —— 已完成：purge_expired + audit-purge CLI + POST /admin/audit/purge + 启动清理开关（bd3c22e）
 - [x] **生产配置核查**：production 环境强制非默认 API Key 已有，补：CORS 白名单提醒、DEBUG 禁用、Trace 采样率配置 —— 已完成：production 构造时逐项拒绝不安全配置（弱 key/debug/CORS */审计关/限流关/默认沙箱）（3a0ca96）
+
+- [ ] **（审计）默认 dev admin key + 0.0.0.0 监听构成远程代码执行链**【实测】：`_DEV_ADMIN_KEY="change-me-admin-key"` 硬编码（config.py，与 .env.example 示例同值——读源码或示例文件即得 admin）；host 默认 0.0.0.0（config.py Settings.host，make run 实测监听全网卡，README/Makefile 注释却写 127.0.0.1）；实测该 key 可访问全部管理端点，并经 `POST /api/v1/tools/{name}/invoke` 直接执行任意 Python（strict 模式把 API 直调视为审批，core/tools/base.py ToolRegistry._execute）—— 修复方向：development 下对"默认 key + 非回环监听"组合告警或拒绝；dev key 启动时随机生成并打印 stdout；文档与实际监听地址对齐
+- [ ] **（审计）沙箱无网络与文件系统边界，SSRF 防护可一步绕过**【实测】：python_execute 内 `urllib.urlopen("http://127.0.0.1:…")` 成功取回数据——SSRF 拦截只护 http_request 工具；sandbox.py 仅清洗环境变量（_child_env），无 unshare/chroot/mount，服务用户可读的宿主文件（含 .env 真实 key、DB）沙箱代码均可读 —— 修复方向：preexec_fn 里 unshare -n 断网（可配开关）；README 的"SSRF 拦截/会话隔离工作区"表述如实收窄
+- [ ] **（审计）沙箱墙钟击杀可绕过，超时路径可被无限拖住**【实测】：setsid 孙进程在 killpg 后存活；setsid+继承管道组合使 timeout=3 实际阻塞 15.06s——sandbox.py run_python 超时分支的第二次 `communicate()` 无超时，会拖到孙进程自愿退出（模型代码可借此拖死工作线程）—— 修复：先关管道再 killpg，或带超时读/杀前清子进程树
+- [ ] **（审计）RBAC 越权矩阵**【实测+读码】：editor 经 `session:*` 通配（permissions.py has_permission 尾部 `*` 前缀匹配）可读/改/删任意属主会话并审批/取消他人 run（can_access_session 对 editor 恒真）；`GET /api/v1/runs` 不带 session_id 无属主过滤、返回全平台 run 的输入输出（routers.py list_runs）；feedback 无属主校验；`GET /api/v1/agents` 免认证（实测 200）、/metrics /docs /openapi.json 免认证；audit:read 被用于保护 audit/purge 与 cache/invalidate（读权限护写操作）；全仓库无 admin-only 端点（require 所用权限 editor 全部具备）—— 修复：会话访问严格属主或引入显式 session:admin；runs 列表按 subject 过滤；破坏性端点改独立写权限
+- [ ] **（审计）production 配置核查可整体绕过**【读码】：config.py _model_validator 条件为 `environment=="production" and self.auth.enabled`——production 下关闭内置认证（网关后部署常见）时，弱 key/debug/CORS */审计关/限流关/默认沙箱的检查全部跳过
+- [ ] **（审计）_fallback_key 密钥外发**【读码】：config.py _KEY_FALLBACKS 在未显式配 key 时依次捡 OPENAI_API_KEY/DEEPSEEK_API_KEY/… 环境变量，而 base_url 默认智谱端点且不按 key 来源切换——设了 OpenAI key 的机器会把 key 发往第三方端点
+- [ ] **（审计）语义应答缓存跨用户/跨代理串答案**【读码】：exact key 仅 `agent:query` 无 subject（cache.py _exact_key）；语义层遍历全部条目不区分 agent（cache.py get）；invalidate 只清内存层、Redis 层与其他副本不清（cache.py invalidate）；命中绕过审计 —— 修复：key 加 subject、语义层按 agent 分桶、invalidate 透传 Redis
+- [ ] **（审计）CI test 作业按当前配置必红**【读码】：ci.yml 只装 [dev,rag,data]，而 test_platform.py（opentelemetry.sdk）、test_evals_adapter.py 两处（langgraph）、test_rag.py 三处（cv2）硬依赖且无 skipif；"CI 在 Gitee 不执行"掩盖了该问题——"全绿"目前仅本机成立
+- [ ] **（审计）httpx2 是未声明的直接依赖**【实测】：mcp_client.py Streamable HTTP 分支与 test_llm/test_api 直接 `import httpx2`，pyproject 只声明 httpx；httpx2 现仅为 openai/mcp 的传递依赖（pip show Required-by 无 myagent），上游一变即崩 —— 加入 dependencies 或改回 httpx
+- [ ] **（审计）会话并发 slot 可被楔死**【读码】：waiting_approval run 不可取消（见技术债 _cancel_requested）+ 进程硬崩溃后 run 永久 running（state.py startup 无非终态 run 收口）+ `_tasks` 泄漏（runner.py 两处写入、移除仅覆盖等待路径）——叠加 3 次后该会话永久 429 —— 修复：启动时收口非终态 run 为 failed；接线取消或加审批等待超时
+- [ ] **（审计）用户主动取消计入熔断失败**【读码】：resilient.py stream 的 finally 对消费者提前关流（GeneratorExit/CancelledError 不被 except Exception 捕获）一律 record_failure()——5 次"停止"/断连即打开熔断器 60s —— 需区分"上游失败"与"下游放弃"
 
 ## P2 质量与体验
 
@@ -43,6 +56,19 @@
 - [x] **低覆盖模块补测** —— 已完成：tools/business.py 46%→**100%**（订单/退款守卫/工单/邮件/日程/演示库直测）、utils.py 54%→**100%**（extract_json 平衡扫描与修复边界/token 兜底/截断）、server/routers.py 73%→**91.8%**（会话 404/归档、runs 过滤/取消/404、平台信息/记忆、KB 重嵌入/上限、评测详情/对比、运维端点）；测试基线 159→**188**，覆盖率 CI 口径 80.2%→**82.8%**、本机含 OCR 83.6%→**86.2%**；补测顺带揪出并修复两个真实缺陷（/evals/compare 路由遮蔽、停车取消竞态）
 - [x] **限流多副本** —— 已完成：`MYAGENT_RATE_LIMIT__REDIS_URL` 启用 Redis 自然分钟固定窗口（SET NX EX 原子建窗 + INCR 原子计数，跨副本共享无需 Lua），不可达 30s 退避回退进程内令牌桶（护栏不承担正确性）；fake redis 双副本共享/降级测试（8b9e768）
 
+- [ ] **（审计）文档不实声明集中修正**【读码+实测】：README"断线按 seq 重放"——POST /chat 的 Last-Event-ID 分支永不匹配（run_id 每次新生成）且重放方向反了；事件环形缓冲 keep=1000 实测 1503 条后头部丢失；"span 树持久化+时间线"——TraceRecorder 零使用、trace_json 永不写、OTel span 无父子关系；/metrics"工具成功率"——registry.metrics 恒 None 永不产生；评测"YAML/JSON"只支持 JSON、"延迟预算"读 usage.latency_ms 而 Usage 无此字段恒通过；"7 个测试文件 140+ 用例"（实际 12 文件 188 用例）；CLI 架构图 6 个子命令（实际 9）、demo"5 个场景"（实际 4）；"PII 模式脱敏"仅覆盖模型输出；"OCR 测试自动跳过"不全（test_rag 三处裸 import cv2）；"审批恢复在同一条流"仅单副本且连接不断时成立
+- [ ] **（审计）测试离线纪律无机制保障**【实测】：tiktoken 冷缓存下全量测试实测发起 2 次 DNS（openaipublic.blob.core.windows.net）；首次 estimate_tokens 在事件循环上同步触发 tiktoken 下载且 requests.get 无超时——慢网环境首个请求可冻结整个服务；make test 无禁网开关 —— 方向：编码文件进镜像、下载加超时并移出事件循环、make test 可选 unshare -rn
+- [ ] **（审计）全新机器离线时知识库链路崩溃**【实测】：禁网冷缓存下 POST /kb/ingest/text 约 39s 后 500（fastembed 对 hf-mirror 退避 3s→9s→27s 后抛裸 traceback）、CLI ingest/kb-reembed 同崩——"零配置离线走通全链路"不含 KB —— 给可操作报错（预下载指引/离线降级说明）
+- [ ] **（审计）事件写放大与审批恢复分支分叉**【读码】：逐 token delta × keep=1000 × update_run 全量删插 run_events——长回答丢 tool.call、重放残缺、评测 tool_recall 误判；_execute 与 _execute_resumed 大段重复且已分叉：恢复分支无输出护栏/PII 脱敏、无记忆抽取、无 OTel
+- [ ] **（审计）前端功能缺陷与安全**【读码】：评测对比把数据集名当评测 ID 发送（EvalsView.tsx evalCompare(dataset, baselineId)——必 404，功能不可用）；"停止"从第二条消息起取消旧 run（ChatView.tsx runIdRef 只在为空时赋值且从不清空）；RunsView 绕过 api.ts 直连 fetch 并复制 authHeaders（违反自家约定，且不查 response.ok）；新会话归属判断运算符优先级错误（`find(s => cond || items[0])` 恒取首项）；无 ErrorBoundary；API key 明文 localStorage + 输入框非 password；dangerouslySetInnerHTML（DOMPurify 默认配置不禁外链 img/a）+ 全站无 CSP；web 无测试无 lint
+- [ ] **（审计）cli.py 零覆盖带来的缺陷**【实测+读码】：283 语句 0%（README 三条入门命令全在此）；audit-purge 不带 --days 打印">None 天"（cli.py 直接插值 args.days，default=None 未接配置 audit.retention_days）；mcp probe 永远找不到已配置服务器（_build_state 不调 startup，services.mcp 恒 None）
+- [ ] **（审计）多副本失效面未文档化 + 同步 Redis 阻塞事件循环**【读码】：SSE 订阅/_tasks/审批恢复/缓存失效/refresh-assets/metrics 全在进程内（文档只提限流与缓存有 Redis 方案）；限流与缓存的 Redis 客户端是同步的、跑在事件循环上（每请求最多 2×2s 阻塞），Redis 故障无日志无指标
+- [ ] **（审计）限流缺口**【读码+实测】：未认证请求放行且不消耗预算（rate_limit 中间件 authenticate 抛异常即透传，实测配额 0 时未认证请求全部放行）；429 无 Retry-After、无 CORS 头（CORS 中间件在限流内侧，与 app.py 注释相反）
+- [ ] **（审计）统一错误格式收尾**【读码+实测】：routers.py 17 处 raise HTTPException 绕过 {"error":{…}} 统一格式（实测 404 返回 {"detail":…}）；对非 waiting_approval run 提交审批返回 500 而非 4xx（runner 的 ValueError 未映射）
+- [ ] **（审计）评测隔离与断言有效性**【读码】：评测写全局应答缓存、记忆写共享 memory.db 无清理接口；start_run 抛错无 try/finally 会话残留；需审批用例停 waiting_approval 即判失败；LLM judge 分数不夹取（实测 7.0 原样通过）、答案可注入评分 prompt、阈值 0.6 硬编码；数据集仅 7 条且 refund 用例对"必须审批"零断言
+- [ ] **（审计）Docker/compose 与声明不符**【读码】：Dockerfile ARG INSTALL_EXTRAS 默认值把行内注释带进参数值（不带 build-arg 的 docker build 受影响）；compose --profile postgres/redis 在默认镜像下不可用（INSTALL_EXTRAS 缺相应 extras）、--env-file .env 不注入任何环境（compose 无 ${} 插值）；postgres 硬编码口令、无 healthcheck/depends_on；镜像全浮动 tag；.dockerignore 的 __pycache__/ 只匹配根目录
+- [ ] **（审计）审计链不完整**【读码】：chat 发起与 agent 内工具调用（含审批后实际执行的 dangerous 调用）不写审计表——工具级 listener 从未接线；P1"审计保留期"原需求的"定期清理任务"仍缺（现仅启动一次性 + 手动触发）
+
 ## P3 锦上添花
 
 - [x] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）—— 已完成：CI 三作业（ruff / 离线测试+覆盖率 / npm ci+tsc 构建，OCR 缺权重自动跳过）（9ab87de）；镜像多阶段构建（node→python:3.11-slim，可编辑安装保持 src/+prompts/+web/dist/ 布局，非 root，/health 健康检查），compose 零配置离线演示一键启动，redis/postgres 走 profile，镜像实机构建并验证（3306acc）
@@ -55,6 +81,7 @@
 - [x] 知识库文档更新去重策略 —— 已完成：同 kb+title 入库即更新（replace_existing 默认 True，False 恢复追加；全链路 CLI/API 透传）（aa45961）
 - [ ] 多模态：图片理解入口（图片作为会话附件）
 - [ ] 管理台：用户/Key 管理界面（当前靠环境变量配置）
+- [ ] **（审计）examples 条件离线**【读码】：五脚本 Settings(_env_file=None) 不读 .env 但仍读 shell 环境变量（导出 MYAGENT_LLM__API_KEY 即走真实端点）；冷缓存时 tiktoken/BGE 联网下载；轮询等待无超时（run 卡住则无限循环）
 
 ## 技术债备忘
 
@@ -65,3 +92,8 @@
 - [x] Supervisor 的 handoff 决策依赖模型输出合法 JSON——已有两次修正重试（纠正模板 + extract_json 修复），弱模型兜底再进一步：两次失败后从原文捞子代理名（单一命中即转交并标记 salvaged，多/零命中保持保守 final:true 降级）
 - [ ] 沙箱为进程级隔离（rlimits + 超时 + 环境清洗），强对抗多租户场景需容器/gVisor 加固 —— 依赖部署环境提供容器运行时，代码内无法离线完成
 - [ ] `default_models.yaml` 类的模型元数据（定价快照）会过期，考虑定期校准任务
+- [ ] **（审计）死代码与死配置清点**【读码】：loops.py PlanExecuteLoop 步骤消息的 `+ … or "（无）"` 因运算符优先级恒真（兜底永不触发）；plan_execute 循环未接 budget.next_step（max_steps 不约束计划循环）；require_admin、issue_jwt（README 称"启用 JWT 登录"但无签发端点）、session:own/agent:run/trace:read/feedback:write/memory:* 权限定义后从未被检查；traces_enabled、audit.log_prompts 死配置；api.ts kbIngestFile 死代码；Makefile .PHONY 缺 web-dev/web-build/chat
+- [ ] **（审计）注释与实现漂移**【读码】：config.py OCRSettings docstring 写"PaddleOCR"（实际 PP-OCRv6 ONNX）、deskew 注释写"minAreaRect 估计角度"（实际二阶矩，ocr_ppocrv6.py 已声明弃用 minAreaRect）；EmbeddingSettings.dim 注释"only used by the hash provider"（hash 方案已移除）；FastEmbedEmbedder 全局改 os.environ["HF_ENDPOINT"] 不恢复；chat SSE 的 600s 注释写"per stream"实为"无事件上限"；observability/metrics.py docstring 称 OTel bridge 转发同样数据（实际只导出 span）
+- [ ] **（审计）测试套件质量**【读码】：test_llm 熔断半开测试 reset 0.05s 对 sleep 0.06s 仅 10ms 余量且同步 time.sleep（flaky）；test_rag 三处全局改 plt.rcParams 不恢复；test_mcp clash 连接未 disconnect（stdio 子进程可能泄漏）；test_platform/test_evals_adapter engine dispose 不在 finally；pass_rate>=0.5 断言（2 处）半数失败也通过；test_score_case_all_metrics 的 stub usage 无 latency_ms 却整体通过——把"延迟断言恒通过"钉成了预期；名不副实测试（"subagent missing" 实际已注册、"parity" 无对比、"parallel" 未验证并发）；RateLimiter/RedisCacheBackend 的 fake 未覆盖"30s 退避"与窗口过期语义
+- [ ] **（审计）循环层小缺陷**【读码】：memory_block/knowledge_block 裸 except 静默吞异常、无日志无事件（检索故障时"严格引用"代理静默无知识作答）；并行工具调用与危险工具同批时，已执行的 safe 工具结果随 ApprovalRequired 丢弃；ReAct 每步用同一 query 重复召回 memory/knowledge
+- [ ] **（审计）发布与包完整性**【读码】：CHANGELOG 落后 8+ 实质提交（Docker/CI/Redis 限流/evals 路由遮蔽 fix/取消竞态 fix/覆盖率口径等）且 [0.1.0] 无对应 git tag；wheel/sdist 只含 src，prompts/agents.yaml 不随包分发（依赖可编辑安装的目录布局）；.env.example 的 EMBEDDINGS__PROVIDER=openai 照抄会绕过离线回退（嵌入发往真实端点）；全仓 httpx 与 httpx2 双 HTTP 客户端并存
