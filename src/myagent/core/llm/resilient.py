@@ -285,6 +285,7 @@ class ResilientLLM(BaseLLM):
             started = time.perf_counter()
             completed = False
             failed = False
+            aborted = False
             try:
                 if first is not None:
                     accumulator.add(first)
@@ -293,6 +294,11 @@ class ResilientLLM(BaseLLM):
                     accumulator.add(chunk)
                     yield chunk
                 completed = True
+            except (asyncio.CancelledError, GeneratorExit):
+                # 消费者放弃（用户"停止"/SSE 断开）不是提供方故障，不计入熔断
+                # 失败——否则几次主动取消就会误开熔断器把模型判为不可用。
+                aborted = True
+                raise
             except Exception as exc:  # noqa: BLE001 - normalized below
                 failed = True
                 breaker.record_failure()
@@ -301,7 +307,7 @@ class ResilientLLM(BaseLLM):
                 error.details = {**(error.details or {}), "mid_stream": True, "model": llm.model}
                 raise error from exc
             finally:
-                if not completed and not failed:
+                if not completed and not failed and not aborted:
                     breaker.record_failure()  # consumer abandoned the stream early
                 closer = getattr(source, "aclose", None)
                 if callable(closer):

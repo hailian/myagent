@@ -331,6 +331,33 @@ async def test_mid_stream_failure_is_not_retried():
     assert info.value.details["mid_stream"] is True
 
 
+class _SlowStream(BaseLLM):
+    kind = "slow"
+
+    def __init__(self) -> None:
+        super().__init__(model="slow")
+        self.calls = 0
+
+    async def stream(self, messages, params=None):  # type: ignore[override]
+        self.calls += 1
+        yield LLMChunk(delta_content="a")
+        yield LLMChunk(delta_content="b")
+        yield LLMChunk(delta_content="c")
+
+
+async def test_consumer_abort_does_not_trip_the_breaker():
+    """用户主动取消/断开不是提供方故障——反复放弃流不应打开熔断器（审计 P1-11）。"""
+    inner = _SlowStream()
+    llm = ResilientLLM(inner, retry=_fast_retry())
+    for _ in range(5):  # failure_threshold=5：五次取消在修复前恰好误开熔断
+        gen = llm.stream([user_message("q")])
+        await gen.__anext__()  # 收到第一个 chunk 后主动放弃
+        await gen.aclose()
+    assert inner.circuit_breaker.state == "closed"
+    received = [chunk.delta_content async for chunk in llm.stream([user_message("q")])]
+    assert received == ["a", "b", "c"]
+
+
 # ───────────────────────── routing ─────────────────────────
 def _specs() -> dict[str, ModelSpec]:
     return {
