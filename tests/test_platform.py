@@ -128,6 +128,67 @@ async def test_cache_ttl_expiry():
     assert await cache.get("cs", "q") is None
 
 
+class _FakeRedis:
+    """最小 redis-like client（get/setex/expire），验证二级缓存链路。"""
+
+    def __init__(self) -> None:
+        self.store: dict[str, bytes] = {}
+        self.fail = False
+
+    def get(self, key):
+        if self.fail:
+            raise ConnectionError("redis down")
+        return self.store.get(key)
+
+    def setex(self, key, ttl, value):
+        if self.fail:
+            raise ConnectionError("redis down")
+        self.store[key] = value
+
+    def expire(self, key, ttl):
+        pass
+
+
+async def test_redis_backend_two_level_roundtrip():
+    from myagent.core.cache import CacheEntry, RedisCacheBackend, SemanticCache
+
+    fake = _FakeRedis()
+    backend = RedisCacheBackend.__new__(RedisCacheBackend)
+    backend.prefix = "test:"
+    backend.ttl = 600
+    backend._client = fake
+    backend._available = True
+
+    cache = SemanticCache(embedder=None, redis_url=None)
+    cache.redis_backend = backend
+    await cache.put("cs", "退货政策", "7 天无理由退货")
+    assert fake.store, "应写入 Redis"
+
+    cache2 = SemanticCache(embedder=None, redis_url=None)  # 模拟另一副本
+    cache2.redis_backend = backend
+    hit = await cache2.get("cs", "退货政策")
+    assert hit is not None and "7 天" in hit.answer  # 第二副本从 Redis 命中
+
+
+async def test_redis_backend_failure_degrades_silently():
+    from myagent.core.cache import CacheEntry, RedisCacheBackend, SemanticCache
+
+    fake = _FakeRedis()
+    backend = RedisCacheBackend.__new__(RedisCacheBackend)
+    backend.prefix = "test:"
+    backend.ttl = 600
+    backend._client = fake
+    backend._available = True
+
+    cache = SemanticCache(embedder=None, redis_url=None)
+    cache.redis_backend = backend
+    fake.fail = True  # Redis 挂了
+    await cache.put("cs", "q", "a")  # 不应抛异常；内存层照常写入
+    assert backend._available is False  # 失败后标记不可用，后续直接跳过 Redis
+    hit = await cache.get("cs", "q")
+    assert hit is not None and hit.answer == "a"  # 本副本内存层仍命中（Redis 只是共享层）
+
+
 async def test_cache_invalidate_by_agent():
     cache = SemanticCache()
     await cache.put("cs", "q1", "a1", metadata={"agent": "cs"})

@@ -27,6 +27,56 @@ class CacheEntry:
     hits: int = 0
 
 
+class RedisCacheBackend:
+    """Redis 存储层：应答 JSON 结构，多副本共享缓存。
+
+    与 SemanticCache 组合（两级：内存 LRU → Redis）；Redis 不可达时所有
+    操作静默降级为 no-op（缓存永远只是加速层，不承担正确性）。
+    """
+
+    def __init__(self, url: str = "redis://127.0.0.1:6379/0", *, prefix: str = "myagent:cache:", ttl_seconds: int = 3600) -> None:
+        import redis as redis_lib
+
+        self.prefix = prefix
+        self.ttl = ttl_seconds
+        self._client = redis_lib.Redis.from_url(url, decode_responses=False, socket_connect_timeout=2, socket_timeout=2)
+        self._available = True
+
+    @staticmethod
+    def _serialize(entry: "CacheEntry") -> bytes:
+        import pickle
+
+        return pickle.dumps({"query": entry.query, "answer": entry.answer, "metadata": entry.metadata}, protocol=5)
+
+    @staticmethod
+    def _deserialize(raw: bytes) -> "CacheEntry":
+        import pickle
+
+        payload = pickle.loads(raw)
+        return CacheEntry(query_hash="", query=payload["query"], embedding=None, answer=payload["answer"], metadata=payload.get("metadata") or {})
+
+    def get(self, key: str) -> "CacheEntry" | None:
+        if not self._available:
+            return None
+        try:
+            raw = self._client.get(self.prefix + key)
+            if raw is None:
+                return None
+            self._client.expire(self.prefix + key, self.ttl)  # 命中续期
+            return self._deserialize(raw)
+        except Exception:  # noqa: BLE001 - Redis 不可达 → 降级
+            self._available = False
+            return None
+
+    def put(self, key: str, entry: "CacheEntry") -> None:
+        if not self._available:
+            return
+        try:
+            self._client.setex(self.prefix + key, self.ttl, self._serialize(entry))
+        except Exception:  # noqa: BLE001
+            self._available = False
+
+
 class SemanticCache:
     def __init__(
         self,
@@ -37,6 +87,7 @@ class SemanticCache:
         semantic_enabled: bool = False,
         semantic_threshold: float = 0.93,
         metrics: Any | None = None,
+        redis_url: str | None = None,
     ) -> None:
         self.embedder = embedder
         self.ttl = ttl_seconds
@@ -45,6 +96,12 @@ class SemanticCache:
         self.threshold = semantic_threshold
         self.metrics = metrics
         self._entries: dict[str, CacheEntry] = {}
+        self.redis_backend: Any | None = None
+        if redis_url:
+            try:
+                self.redis_backend = RedisCacheBackend(redis_url, ttl_seconds=ttl_seconds)
+            except Exception:  # noqa: BLE001 - Redis 初始化失败 → 纯内存态
+                self.redis_backend = None
 
     # ───────────────────────── lookup ─────────────────────────
     async def get(self, agent: str, query: str, *, model_tier: str | None = None) -> CacheEntry | None:
@@ -57,6 +114,12 @@ class SemanticCache:
             return entry
         if entry is not None:
             self._entries.pop(exact_key, None)
+        if self.redis_backend is not None:
+            remote = self.redis_backend.get(exact_key)
+            if remote is not None:
+                self._entries[exact_key] = remote  # 回填内存层
+                self._metric("hit", "redis")
+                return remote
         if self.semantic_enabled:
             query_vec = await self.embedder.embed_one(query)
             best: tuple[float, CacheEntry] | None = None
@@ -80,13 +143,16 @@ class SemanticCache:
         if not answer.strip():
             return
         embedding = await self.embedder.embed_one(query) if self.semantic_enabled else None
-        self._entries[self._exact_key(agent, query)] = CacheEntry(
+        entry = CacheEntry(
             query_hash=self._exact_key(agent, query),
             query=query,
             embedding=embedding,
             answer=answer,
             metadata=metadata or {},
         )
+        self._entries[entry.query_hash] = entry
+        if self.redis_backend is not None:
+            self.redis_backend.put(entry.query_hash, entry)
         while len(self._entries) > self.max_entries:
             oldest = min(self._entries.values(), key=lambda entry: entry.created_at)
             self._entries.pop(oldest.query_hash, None)

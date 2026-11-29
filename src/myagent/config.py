@@ -162,6 +162,7 @@ class CacheSettings(BaseModel):
     max_entries: int = 1000
     semantic_enabled: bool = False
     semantic_threshold: float = 0.93
+    redis_url: str | None = None  # 设置后启用 Redis 二级缓存（多副本共享；不可达自动降级内存）
 
 
 class ToolsSettings(BaseModel):

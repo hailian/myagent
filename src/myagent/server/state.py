@@ -101,6 +101,7 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
             semantic_enabled=settings.cache.semantic_enabled,
             semantic_threshold=settings.cache.semantic_threshold,
             metrics=metrics,
+            redis_url=settings.cache.redis_url,
         )
     guardrail = Guardrail() if settings.agent.output_guardrails else None
 
