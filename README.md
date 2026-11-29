@@ -62,7 +62,8 @@ make test                     # 全量测试（离线，无需网络）
 ### 效果/稳定性/成本优化
 
 - **Prompt/Context 优化**：系统提示按 agent 分离；摘要作为稳定前缀提升 prompt cache 命中
-- **缓存**：精确 + 语义两级应答缓存（阈值可配），命中事件流可见
+- **缓存**：精确 + 语义两级应答缓存（阈值可配），可选 Redis 共享层支持多副本（不可达自动降级内存），命中事件流可见
+- **限流**：按 subject 令牌桶（general/chat 双预算）+ 每会话并发 run 上限；可选 Redis 共享配额（多副本固定窗口，不可达 30s 退避回退进程内）
 - **重试**：错误分类感知（429/超时/连接错误退避重试，流式仅首块前可重试防重复输出）
 - **降级**：模型 fallback 链 + 熔断器（closed/open/half-open）；流中断标记 `mid_stream` 上抛由调用方决定降级
 - **模型路由**：static / complexity / cost / quality 四种策略 + 能力过滤（tools/vision/reasoning）
@@ -127,12 +128,13 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 | `MYAGENT_TOOLS__TAVILY_API_KEY` | 启用联网搜索 |
 | `MYAGENT_DATABASE_URL` | SQLite（默认）/ PostgreSQL |
 | `MYAGENT_MEMORY__*` / `CONTEXT__*` / `CACHE__*` / `AGENT__*` | 记忆/上下文预算/缓存/预算与审批策略 |
+| `MYAGENT_RATE_LIMIT__*` / `MYAGENT_CACHE__REDIS_URL` | 限流（每分钟 general/chat 配额、每会话并发 run 上限）与应答缓存的 Redis 共享层（多副本；不可达自动回退进程内） |
 
 ## 已知边界
 
 - 扫描版 PDF 的 OCR 依赖官方 PP-OCRv6 small ONNX 权重（首次使用自动从 hf-mirror 下载到 `data/models/ppocrv6/`，约 30MB）；纯图片型手写字/艺术字识别精度有限
 
-- token 计数为启发式估算（无本地 tokenizer）；接真实模型时以 usage 字段为准
+- token 计数优先 tiktoken o200k_base 精确 BPE（首次加载需联网下载编码文件，失败自动回退启发式估算——偏高约 25-45%，保守方向对上下文裁剪安全）；接真实模型时以 usage 字段为准
 - 语义缓存阈值针对真实 embedding 调优（0.93）；fastembed 本地 BGE 下同样建议先离线验证命中质量
 - 定价表为快照，可用 `MYAGENT_MODELS` 覆盖
 - 沙箱是进程级隔离，多租户强对抗场景需容器级隔离
