@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- 演示模型 tool_call id 跨请求唯一（list.md 中-16）：`DemoLLM.stream` 每个请求新建内部 ScriptedLLM、游标恒从 0 起——同一会话多步工具调用的 id 全是 `call_0_0`，前端按 call_id 配对工具卡、审计按 id 关联参数全部错乱。ScriptedLLM 新增 `call_no_offset`，DemoLLM 维持实例级递增偏移。回归测试：两次请求的 tool_call id 互不相同。
 - 启动孤儿收口开关化（list.md 高-10）：`reconcile_orphan_runs` 是全局收口，多 worker/多副本滚动发布会把**其他存活进程**正在跑的 run 误标 failed。新增 `MYAGENT_RECONCILE_RUNS_ON_STARTUP`（默认 true 不改变单副本行为），README 配置速查注明多副本必须置 false。
 - 熔断 half-open 探针被消费者取消后永久卡死（list.md 高-9）：探针在途时用户"停止"/断连，`record_success`/`record_failure` 都不会被调用，`_probing` 永不复位——该模型被永久跳过，单模型部署从此全部报 `no model available` 且无任何日志。`CircuitBreaker` 新增 `record_aborted()`（仅释放闸门、不计成功/失败），chat 与 stream 两条路径的消费者取消分支都调用它（stream 在 `finally` 里按 aborted 标记分派）。回归测试：breaker 级闸门释放 + ResilientLLM.stream 探针取消后再放行。
 - 审批原子认领（list.md 高-3，危险工具双执行窗口）：`decide_approval` 原先在内存改状态、工具执行之后才落库——两个并发/重复的审批请求都能通过 waiting_approval 检查，退款等危险工具会**执行两次**；停车取消与批准交叠时"已取消"也会被覆盖。新增 `transition_run_status`（DB 条件 UPDATE / 内存存储等价原子操作），审批认领与停车取消都改为原子认领，失败方得到 409（路由把认领失败的 ValueError 映射为 ConflictError）；`_cancel_parked` 同时改为先持久化后通知（对齐高-5 的终态契约）。回归测试：并发双审批恰好一次生效且危险工具只执行一次、重复取消第二次返回 False。

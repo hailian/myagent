@@ -9,6 +9,7 @@ API key (``myagent demo``, ``make run`` with no ``.env``).
 from __future__ import annotations
 
 import asyncio
+import itertools
 import re
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -86,6 +87,7 @@ class ScriptedLLM(BaseLLM):
         *,
         model: str = "scripted",
         on_exhausted: str = "error",  # "error" surfaces test bugs; "repeat" reuses the last turn
+        call_no_offset: int = 0,
         **kwargs: Any,
     ) -> None:
         super().__init__(model=model, **kwargs)
@@ -93,6 +95,10 @@ class ScriptedLLM(BaseLLM):
             ScriptedTurn(content=item) if isinstance(item, str) else ScriptedTurn.model_validate(item) for item in script
         ]
         self.on_exhausted = on_exhausted
+        # tool_call id 偏移：DemoLLM 每个请求新建实例、游标都从 0 起——同一会话里
+        # 多步工具调用的 id 全是 call_0_0，前端按 call_id 配对工具卡/审计关联全部错乱
+        # （list.md 中-16）。实例级递增偏移保证跨请求唯一。
+        self.call_no_offset = call_no_offset
         self.calls: list[list[dict[str, Any]]] = []
         self.request_params: list[dict[str, Any]] = []
         self._cursor = 0
@@ -114,7 +120,7 @@ class ScriptedLLM(BaseLLM):
             item = self.turns[-1]
         else:
             item = self.turns[self._cursor]
-        call_no = self._cursor
+        call_no = self.call_no_offset + self._cursor
         self._cursor += 1
         if item.error:
             raise LLMError(item.error, retryable=True)
@@ -284,6 +290,9 @@ class DemoLLM(BaseLLM):
         self.delay = delay
         self.calls: list[list[dict[str, Any]]] = []
         self.request_params: list[dict[str, Any]] = []
+        # 每个请求新建内部 ScriptedLLM（游标恒从 0 起）——用实例级递增偏移保证
+        # 跨请求/跨步骤的 tool_call id 唯一（list.md 中-16）
+        self._call_seq = itertools.count(1)
 
     @staticmethod
     def _plan_intents(text: str, available: set[str]) -> list[tuple[str, re.Match[str], dict[str, Any], str]]:
@@ -369,7 +378,7 @@ class DemoLLM(BaseLLM):
         decision = self.decide(messages, tool_names)
         if decision is None:
             decision = turn(content="你好！有什么可以帮你？")
-        scripted = ScriptedLLM([decision], model=self.model, pricing=self.pricing)
+        scripted = ScriptedLLM([decision], model=self.model, pricing=self.pricing, call_no_offset=next(self._call_seq))
         if self.delay:
             await asyncio.sleep(self.delay)
         async for chunk in scripted.stream(messages, params):

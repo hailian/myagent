@@ -593,6 +593,24 @@ def test_real_factory_builds_resilient_stack():
 
 
 # ───────────────────────── offline demo model + embeddings ─────────────────────────
+async def test_demo_tool_call_ids_unique_across_requests():
+    """演示模型跨请求的 tool_call id 必须唯一（list.md 中-16）。
+
+    原实现每个请求新建内部 ScriptedLLM、游标恒从 0 起——同一会话多步工具调用
+    的 id 全是 call_0_0：前端按 call_id 配对工具卡、审计按 id 关联参数全部错乱。
+    """
+    llm = DemoLLM()
+    names = [{"type": "function", "function": {"name": n, "parameters": {"type": "object"}}} for n in ("get_order", "calculator")]
+    ids: list[str] = []
+    for _ in range(2):
+        async for chunk in llm.stream([user_message("查一下订单 ORD20240001")], ChatParams(tools=names)):
+            for call in chunk.tool_calls or []:
+                if call.id:
+                    ids.append(call.id)
+    assert len(ids) == 2, f"两次请求应各产生一个 tool_call id：{ids}"
+    assert len(ids) == len(set(ids)), f"跨请求 tool_call id 冲突：{ids}"
+
+
 async def test_demo_llm_issues_tool_call_then_summarizes():
     llm = DemoLLM(pricing=lookup_pricing("gpt-4o-mini"))
     names = [{"type": "function", "function": {"name": n, "parameters": {"type": "object"}}} for n in ("calculator", "get_order")]
