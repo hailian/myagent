@@ -111,7 +111,7 @@ async def test_eval_runner_offline_smoke(kernel):
     evaluator = EvalRunner(kernel.runner, principal=Principal.from_roles("eval", ["editor"]))
     report = await evaluator.run(dataset)
     assert report["cases"] == 2
-    assert report["pass_rate"] >= 0.5
+    assert report["pass_rate"] == 1.0, report["metric_failures"]
     assert {row["case_id"] for row in report["results"]} == {"calc", "chat"}
     calc = next(row for row in report["results"] if row["case_id"] == "calc")
     assert "calculator" in calc["tool_calls"]

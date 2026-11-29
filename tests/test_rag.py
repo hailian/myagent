@@ -116,6 +116,16 @@ def _ocr_model_available() -> bool:
     return probe.exists()
 
 
+@pytest.fixture(autouse=True)
+def _restore_matplotlib_rcparams():
+    """plt.rcParams 是全局态：测试退出即恢复，避免污染其他测试（审计测试卫生）。"""
+    import matplotlib
+
+    snapshot = dict(matplotlib.rcParams)
+    yield
+    matplotlib.rcParams.update(snapshot)
+
+
 def _cv2_available() -> bool:
     """OpenCV 属 ocr extra：缺依赖时 OCR 单测必须跳过而不是 ImportError（审计 P1-8）。"""
     import importlib.util

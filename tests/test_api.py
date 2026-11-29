@@ -413,7 +413,7 @@ async def test_eval_run_end_to_end(client, tmp_path: Path):
     dataset_path.write_text(json.dumps(dataset, ensure_ascii=False), encoding="utf-8")
     report = (await http.post("/api/v1/evals/run", headers=auth_headers(ADMIN_KEY), json={"dataset": "smoke"})).json()["report"]
     assert report["cases"] == 3
-    assert report["pass_rate"] >= 0.5
+    assert report["pass_rate"] == 1.0, report["metric_failures"]
     case_ids = {r["case_id"] for r in report["results"]}
     assert case_ids == {"calc", "order", "chitchat"}
     evals = (await http.get("/api/v1/evals", headers=auth_headers(ADMIN_KEY))).json()["runs"]

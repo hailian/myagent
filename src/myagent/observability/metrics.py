@@ -2,7 +2,7 @@
 
 Label cardinality is the caller's responsibility (keep label sets bounded).
 The text exposition is Prometheus-parseable so scraping needs no extra deps;
-the OTel bridge (``observability.otlp_endpoint``) forwards the same data.
+the OTel bridge exports spans only (see ``observability/tracing.py``).
 """
 
 from __future__ import annotations

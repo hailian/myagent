@@ -190,7 +190,7 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
                     event = await asyncio.wait_for(queue.get(), timeout=5.0)
                 except TimeoutError:
                     idle += 5.0
-                    if idle > 600:  # hard cap: 10 minutes per stream
+                    if idle > 600:  # 连续 10 分钟无事件即断开（非总流时长）
                         break
                     yield ": keepalive\n\n"
                     continue

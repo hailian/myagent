@@ -123,7 +123,7 @@ class EmbeddingSettings(BaseModel):
     model: str = "text-embedding-3-small"
     api_key: str | None = None
     base_url: str | None = None
-    dim: int = 256  # only used by the hash provider
+    dim: int = 256  # 预留：显式维度覆盖（当前由模型探测）
     batch_size: int = 64
     cache_size: int = 10_000
 
@@ -134,7 +134,7 @@ class VectorStoreSettings(BaseModel):
 
 
 class OCRSettings(BaseModel):
-    """扫描版 PDF 的 OCR 回退（PaddleOCR）。
+    """扫描版 PDF 的 OCR 回退（PP-OCRv6 small ONNX，无 paddle 运行时）。
 
     enabled="auto"：pypdf 提取文本少于 min_text_chars 时视为扫描件并走 OCR；
     "off"：完全禁用；"always"：PDF 一律 OCR（不推荐，慢且丢失原生文本层质量）。
@@ -145,7 +145,7 @@ class OCRSettings(BaseModel):
     min_text_chars: int = 30
     dpi: int = 200
     max_pages: int = 50
-    deskew: bool = True  # 扫描件倾斜校正（minAreaRect 估计角度，>15° 不校正）
+    deskew: bool = True  # 扫描件倾斜校正（二阶矩主轴估计角度，>15° 不校正）
     model_dir: Path | None = None  # 默认 <data_dir>/models/ppocrv6
 
 

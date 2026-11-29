@@ -6,6 +6,7 @@ Run:  python examples/supervisor.py
 from __future__ import annotations
 
 import asyncio
+import time
 import sys
 from pathlib import Path
 
@@ -39,7 +40,8 @@ async def main() -> None:
     print(f"用户> {question}\n")
     run = await state.runner.start_run(session.id, question, principal=principal, agent="supervisor")
     seen_handoffs: set[int] = set()
-    while run.status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL):
+    deadline = time.monotonic() + 180  # run 卡死时不再无限等待（审计 examples）
+    while run.status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL) and time.monotonic() < deadline:
         if run.pending_call is not None:
             print(f"  [人工审批] {run.pending_call.name} → 批准（演示）")
             await state.runner.decide_approval(run.id, "approve")

@@ -128,19 +128,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-async function requestForm<T>(path: string, form: FormData): Promise<T> {
-  // multipart：不能手动设置 Content-Type（浏览器需要写入 boundary）
-  const headers: HeadersInit = {};
-  const key = localStorage.getItem("myagent.apiKey") || "";
-  if (key) headers["X-API-Key"] = key;
-  const response = await fetch(path, { method: "POST", body: form, headers });
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({ error: { message: response.statusText } }));
-    throw new Error(body?.error?.message || `HTTP ${response.status}`);
-  }
-  return response.json() as Promise<T>;
-}
-
 /** XHR 版 multipart 上传：fetch 拿不到上传进度，大 PDF 需要进度条。 */
 function requestFormWithProgress<T>(
   path: string,
@@ -208,13 +195,6 @@ export const api = {
   cancel: (runId: string) => request<{ requested: boolean }>(`/api/v1/runs/${runId}/cancel`, { method: "POST" }),
   kbDocuments: (kb?: string) =>
     request<{ documents: KBDocument[] }>(`/api/v1/kb/documents${kb ? `?kb=${encodeURIComponent(kb)}` : ""}`),
-  kbIngestFile: (file: File, kb: string, title: string) => {
-    const form = new FormData();
-    form.append("file", file);
-    form.append("kb", kb);
-    if (title) form.append("title", title);
-    return requestForm<{ document: KBDocument }>("/api/v1/kb/ingest/file", form);
-  },
   kbIngestFileWithProgress: (file: File, kb: string, title: string, onProgress: (percent: number) => void) => {
     const form = new FormData();
     form.append("file", file);

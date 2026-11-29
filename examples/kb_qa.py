@@ -6,6 +6,7 @@ Run:  python examples/kb_qa.py
 from __future__ import annotations
 
 import asyncio
+import time
 import sys
 from pathlib import Path
 
@@ -54,7 +55,8 @@ async def main() -> None:
     question = "退货政策具体是怎么规定的？保修多久？"
     print(f"\n用户> {question}")
     run = await state.runner.start_run(session.id, question, principal=principal, agent="kb_qa")
-    while run.status is RunStatus.RUNNING:
+    deadline = time.monotonic() + 180  # run 卡死时不再无限等待（审计 examples）
+    while run.status is RunStatus.RUNNING and time.monotonic() < deadline:
         run = await state.runner.get_run(run.id) or run
         await asyncio.sleep(0.05)
     for citation in run.citations:

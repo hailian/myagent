@@ -27,18 +27,10 @@ PrincipalDep = Annotated[Principal, Depends(current_principal)]
 StateDep = Annotated[AppState, Depends(get_state)]
 
 
-def require_admin(principal: PrincipalDep) -> Principal:
-    from ..security.permissions import require
-
-    require(principal, "audit:read")
-    return principal
-
-
 __all__ = [
     "PrincipalDep",
     "StateDep",
     "current_principal",
     "get_state",
-    "require_admin",
     "AuthenticationError",
 ]

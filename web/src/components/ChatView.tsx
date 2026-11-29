@@ -13,7 +13,10 @@ import {
 marked.setOptions({ breaks: true, gfm: true });
 
 function renderMarkdown(content: string): string {
-  return DOMPurify.sanitize(marked.parse(content, { async: false }) as string);
+  // img/form 整体剔除：模型/知识库内容里的外域图片是隐私外连向量（todo 控制台残余）
+  return DOMPurify.sanitize(marked.parse(content, { async: false }) as string, {
+    FORBID_TAGS: ["img", "form", "style"],
+  });
 }
 
 interface ChatMessage {

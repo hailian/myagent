@@ -7,6 +7,7 @@ Run:  python examples/customer_service.py
 from __future__ import annotations
 
 import asyncio
+import time
 import sys
 from pathlib import Path
 
@@ -23,7 +24,8 @@ async def run_turn(state, subject: str, agent: str, question: str, auto_approve:
     principal = Principal.from_roles(subject, ["editor"])
     print(f"\n{'=' * 62}\n用户> {question}")
     run = await state.runner.start_run(session.id, question, principal=principal, agent=agent)
-    while run.status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL):
+    deadline = time.monotonic() + 180  # run 卡死时不再无限等待（审计 examples）
+    while run.status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL) and time.monotonic() < deadline:
         if run.pending_call is not None:
             print(f"  [人工审批] {run.pending_call.name} {run.pending_call.arguments} → {'批准' if auto_approve else '拒绝'}")
             await state.runner.decide_approval(run.id, "approve" if auto_approve else "deny")

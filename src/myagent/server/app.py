@@ -179,13 +179,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if (dist / "index.html").exists():
         app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
 
+        _console_headers = {
+            # 控制台无内联脚本（Vite 外链产物）；React 大量内联 style 属性 → style-src 需 unsafe-inline
+            "Content-Security-Policy": (
+                "default-src 'self'; img-src 'self' data:;"
+                " style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'"
+            ),
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        }
+
         @app.get("/", include_in_schema=False)
         async def index():
-            return FileResponse(dist / "index.html")
+            return FileResponse(dist / "index.html", headers=_console_headers)
 
         @app.get("/app/{path:path}", include_in_schema=False)
         async def spa(path: str):  # noqa: ARG001 - SPA fallback
-            return FileResponse(dist / "index.html")
+            return FileResponse(dist / "index.html", headers=_console_headers)
 
     return app
 

@@ -291,7 +291,7 @@ async def test_circuit_breaker_opens_and_half_opens():
     assert breaker.state == "open" and not breaker.allow()
     import time
 
-    time.sleep(0.06)
+    time.sleep(0.12)  # 余量放大到 70ms：真实时钟下 10ms 余量曾 flaky（审计测试卫生）
     assert breaker.state == "half_open" and breaker.allow()
     breaker.record_success()
     assert breaker.state == "closed"

@@ -175,6 +175,8 @@ async def test_manager_survives_unreachable_server():
         assert "clash__calculator" in registry.names() and registry.get("calculator") is builtin.calculator
     finally:
         await manager.disconnect_all()
+        with contextlib.suppress(Exception):
+            await clash.disconnect()  # manager2 的 stdio 子进程同样要回收（审计测试卫生）
 
 
 def test_annotation_mapping_and_content_flattening():

@@ -6,6 +6,7 @@ Run:  python examples/data_analysis.py
 from __future__ import annotations
 
 import asyncio
+import time
 import sys
 from pathlib import Path
 
@@ -31,7 +32,8 @@ async def main() -> None:
     print(f"用户> {question}\n")
     principal = Principal.from_roles("analyst", ["editor"])
     run = await state.runner.start_run(session.id, question, principal=principal, agent="data_analyst")
-    while run.status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL):
+    deadline = time.monotonic() + 180  # run 卡死时不再无限等待（审计 examples）
+    while run.status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL) and time.monotonic() < deadline:
         for event in run.events:
             if event.type == "plan.created" and event.data.get("steps"):
                 print("计划:", " → ".join(f"{s['title']}" for s in event.data["steps"]))

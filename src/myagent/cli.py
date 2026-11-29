@@ -409,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
     # args.env=None must not disable the default ".env" lookup (pydantic-settings
     # treats an explicit None as "no file"), so only override when the user asked.
     settings = Settings(_env_file=args.env) if args.env else Settings()
-    setup_logging(settings.log_level, "text")
+    setup_logging(settings.log_level, settings.log_format)
     func = args.func
     return asyncio.run(func(args, settings))
 
