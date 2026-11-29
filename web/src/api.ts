@@ -178,6 +178,7 @@ export const api = {
   session: (id: string) => request<{ session: SessionInfo & { messages: MessageInfo[] } }>(`/api/v1/sessions/${id}`),
   deleteSession: (id: string) => request<{ deleted: boolean }>(`/api/v1/sessions/${id}`, { method: "DELETE" }),
   run: (id: string) => request<{ run: RunInfo }>(`/api/v1/runs/${id}`),
+  runs: () => request<{ runs: RunInfo[] }>("/api/v1/runs?limit=50"),
   tools: () => request<{ tools: ToolInfo[] }>("/api/v1/tools"),
   agents: () => request<{ agents: AgentInfo[] }>("/api/v1/agents"),
   evals: () => request<{ runs: Record<string, unknown>[] }>("/api/v1/evals"),

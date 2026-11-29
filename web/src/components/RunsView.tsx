@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type RunEvent, type RunInfo } from "../api";
 
 const TERMINAL = new Set(["run.completed", "run.failed", "run.cancelled"]);
@@ -7,14 +7,20 @@ export function RunsView() {
   const [runs, setRuns] = useState<RunInfo[]>([]);
   const [active, setActive] = useState<RunInfo | null>(null);
   const [error, setError] = useState("");
+  const activeIdRef = useRef<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      const data = await fetch("/api/v1/runs?limit=50", { headers: authHeaders() }).then((r) => r.json());
-      setRuns(data.runs || []);
-      if (data.runs?.length) {
-        const detail = await api.run(data.runs[0].id);
-        setActive(detail.run);
+      // 统一走 api.ts（原实现绕过客户端直连 fetch 并复制 authHeaders）；轮询
+      // 期间保持用户已选中的 run，不再每 5 秒重置回第一条。
+      const { runs } = await api.runs();
+      setRuns(runs);
+      const wanted = activeIdRef.current ?? runs[0]?.id;
+      if (wanted) {
+        const { run } = await api.run(wanted);
+        setActive(run);
+      } else {
+        setActive(null);
       }
     } catch (err) {
       setError(String(err));
@@ -28,6 +34,7 @@ export function RunsView() {
   }, [refresh]);
 
   const open = async (id: string) => {
+    activeIdRef.current = id;
     const { run } = await api.run(id);
     setActive(run);
   };
@@ -137,9 +144,4 @@ function summarize(events: RunEvent[]) {
     previous = event.timestamp;
   }
   return { durationByKind, counts };
-}
-
-function authHeaders(): HeadersInit {
-  const key = localStorage.getItem("myagent.apiKey") || "";
-  return key ? { "X-API-Key": key } : {};
 }

@@ -24,8 +24,18 @@ interface ChatMessage {
   toolName?: string;
   toolArgs?: string;
   toolOk?: boolean;
+  toolCallId?: string;
   citations?: Citation[];
 }
+
+// 外链加固：模型输出/知识库内容里的 <a> 统一新窗口 + noopener（防 reverse-tabnabbing）
+document.addEventListener("click", (event) => {
+  const anchor = (event.target as HTMLElement | null)?.closest?.("a");
+  if (anchor instanceof HTMLAnchorElement && anchor.host !== window.location.host) {
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+  }
+});
 
 export function ChatView({ agents }: { agents: AgentInfo[] }) {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
@@ -97,9 +107,19 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
               stream.push({
                 role: "tool", content: "", toolName: String(data.tool),
                 toolArgs: JSON.stringify(data.arguments, null, 1),
+                toolCallId: String(data.tool_call_id ?? ""),
               });
             } else if (type === "tool.result") {
-              const card = [...stream].reverse().find((m) => m.role === "tool" && m.toolName === data.tool && m.toolOk === undefined);
+              // 按 tool_call_id 配对（同名工具并行调用时按名字会配错卡）
+              const callId = String(data.tool_call_id ?? "");
+              const card = [...stream]
+                .reverse()
+                .find(
+                  (m) =>
+                    m.role === "tool" &&
+                    m.toolOk === undefined &&
+                    (callId ? m.toolCallId === callId : m.toolName === data.tool),
+                );
               if (card) {
                 card.toolOk = Boolean(data.success);
                 card.content = String(data.output || "");
@@ -122,7 +142,9 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
       );
       // Refresh persisted transcript (session may have been created server-side).
       const items = await refreshSessions();
-      const created = items.find((s) => s.title.includes(content.slice(0, 12)) || items[0]);
+      // 先按标题匹配本次消息，匹配不到才取最新会话（原实现 `|| items[0]` 写在
+      // find 谓词内恒为真值，导致无论匹配与否都取第一条）
+      const created = items.find((s) => s.title.includes(content.slice(0, 12))) || items[0];
       if (!activeId && created) {
         setActiveId(created.id);
         const { session } = await api.session(created.id);
@@ -135,6 +157,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       abortRef.current = null;
+      runIdRef.current = ""; // run 已终态：不清空会让"停止"按钮取消到旧 run
       setLive([]);
       setApproval(null);
       setBusy(false);
@@ -146,6 +169,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     if (runIdRef.current) {
       await api.cancel(runIdRef.current).catch(() => undefined);
     }
+    runIdRef.current = "";
     setBusy(false);
     setApproval(null);
     await refreshSessions().catch(() => undefined);

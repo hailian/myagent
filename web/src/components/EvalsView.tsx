@@ -99,11 +99,14 @@ export function EvalsView() {
   };
 
   const runCompare = async () => {
-    if (!baselineId) return;
+    // 当前报告的评测 ID（localStorage 持久化的 report），不是数据集名——
+    // 后端 /evals/compare 接收的是 eval_id（原实现传数据集名必 404）
+    const currentId = report?.eval_id;
+    if (!currentId || !baselineId) return;
     setError("");
     setComparison(null);
     try {
-      const { comparison } = await api.evalCompare(dataset, baselineId);
+      const { comparison } = await api.evalCompare(currentId, baselineId);
       setComparison(comparison as unknown as Comparison);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

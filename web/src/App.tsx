@@ -20,9 +20,14 @@ export function App() {
 
   useEffect(() => {
     api.health().then((h) => setOffline(h.offline)).catch(() => setError("无法连接后端"));
+  }, []);
+
+  // 填入/更换 API key 后立即重新拉取平台信息（原实现只拉一次，401 被吞掉，
+  // 必须手动刷新页面才能看到 agents/tools）
+  useEffect(() => {
     api.agents().then((r) => setAgents(r.agents)).catch(() => undefined);
     api.tools().then((r) => setTools(r.tools)).catch(() => undefined);
-  }, []);
+  }, [apiKey]);
 
   const saveKey = (value: string) => {
     localStorage.setItem("myagent.apiKey", value);
@@ -53,7 +58,9 @@ export function App() {
         </nav>
         <input
           className="apikey"
-          placeholder="X-API-Key（本地开发可用空）"
+          type="password"
+          autoComplete="off"
+          placeholder="X-API-Key（本地开发用 myagent serve 打印的 dev key）"
           value={apiKey}
           onChange={(event) => saveKey(event.target.value)}
         />
