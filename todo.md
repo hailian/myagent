@@ -46,7 +46,7 @@
 - [ ] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）
 - [ ] Redis 二级缓存（应答缓存当前进程内存态，多副本不共享）
 - [x] OTel 导出实测 —— 已完成：OTelBridge 注入式 exporter + 回溯时间戳导出；runner 终态事件流→span 导出接线（内存 exporter 端到端测试；f94de19）。真实 collector 对接仅差配置 endpoint
-- [ ] Qdrant / pgvector 向量库后端（VectorStore 接口已预留，换实现即可）
+- [x] Qdrant / pgvector 向量库后端 —— 已完成：QdrantVectorStore（local/remote 双模式，接口与 SQLite 版对齐）+ build_vector_store 工厂按 vector_store.backend 切换（905d6f4）；pgvector 待需要时扩展
 - [ ] Reranker 接入真实 cross-encoder 服务（当前为 LLM 清单式重排）
 - [x] 知识库文档更新去重策略 —— 已完成：同 kb+title 入库即更新（replace_existing 默认 True，False 恢复追加；全链路 CLI/API 透传）（aa45961）
 - [ ] 多模态：图片理解入口（图片作为会话附件）
