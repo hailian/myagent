@@ -45,6 +45,18 @@ def test_rate_limiter_disabled_short_circuits():
         limiter.check_chat("alice")  # disabled 时不限流
 
 
+def test_snapshot_reports_bucket_subjects():
+    """snapshot 如实反映各桶 subject 数（曾悬空引用已移除的 _active_runs，调用即 AttributeError）。"""
+    limiter = RateLimiter(
+        type("S", (), {"enabled": True, "requests_per_minute": 10, "chat_per_minute": 5, "max_runs_per_session": 1})()
+    )
+    assert limiter.snapshot() == {"general_subjects": 0, "chat_subjects": 0}
+    limiter.check_general("alice")
+    limiter.check_chat("alice")
+    limiter.check_chat("bob")
+    assert limiter.snapshot() == {"general_subjects": 1, "chat_subjects": 2}
+
+
 async def test_api_returns_429_when_rate_exhausted(tmp_path: Path):
     settings = make_settings(tmp_path)
     settings.rate_limit.enabled = True

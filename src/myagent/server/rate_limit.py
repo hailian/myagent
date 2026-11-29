@@ -79,7 +79,9 @@ class RateLimiter:
                 raise RateLimitedError(f"对话请求过于频繁（每分钟上限 {self.settings.chat_per_minute} 次），请稍后再试")
 
     def snapshot(self) -> dict[str, int]:
-        return {"sessions_with_active_runs": len(self._active_runs)}
+        """运维观测用：各类桶的 subject 数（会话并发上限已由 chat 路由按非终态 run 统计，不在此处）。"""
+        with self._lock:
+            return {"general_subjects": len(self._general), "chat_subjects": len(self._chat)}
 
 
 __all__ = ["RateLimiter", "RateLimitedError"]
