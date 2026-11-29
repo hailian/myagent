@@ -594,3 +594,17 @@ async def test_ingest_file_md(tmp_path: Path, kb: KnowledgeService):
     assert doc.title == "常见问题" and doc.chunk_count >= 1
     hits = await kb.search("发票怎么开")
     assert hits and hits[0].title == "常见问题"
+
+
+async def test_ingest_text_threads_page_map(kb: KnowledgeService):
+    """page_map 透传（list.md 中-20）：文件上传（ingest_bytes）路径的页码引用不再恒为空。"""
+    first = "第一页介绍网关安装步骤与上电要求，内容足够长以撑起分块。" * 20
+    second = "第二页介绍故障排查与恢复出厂设置的方法，同样足够长。" * 20
+    text = first + "\n" + second
+    boundary = len(first) + 1
+    page_map = [(0, boundary, 1), (boundary, len(text), 2)]
+    await kb.ingest_text(text, title="网关手册", kb="pm", page_map=page_map)
+    chunks = await kb.list_chunks("pm")
+    assert chunks, "应产生多个分块"
+    pages = {c.page for c in chunks}
+    assert 1 in pages and 2 in pages, f"两页都应被映射（修复前恒 None）：{pages}"

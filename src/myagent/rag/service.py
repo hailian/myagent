@@ -105,6 +105,7 @@ class KnowledgeService:
         metadata: dict[str, Any] | None = None,
         principal: Principal | None = None,
         replace_existing: bool = True,
+        page_map: list[tuple[int, int, int]] | None = None,
     ) -> Document:
         self._require_write(principal)
         if not text or not text.strip():
@@ -113,7 +114,9 @@ class KnowledgeService:
         if replace_existing:
             await self._delete_same_title(kb, title, principal=principal)
         document_id = new_id("doc")
-        page_map = None
+        # page_map：解析器产出的"清洗后文本偏移 → 页码"映射。纯文本/API 直传为 None；
+        # ingest_bytes（文件上传）路径取到映射后透传进来，否则 PDF 页码引用恒为空
+        # （list.md 中-20：原实现硬编码 None，上传文件的引用全部丢页码）。
         chunks = chunk_with_metadata(text, size=chunk_size, overlap=chunk_overlap, title=title, page_map=page_map)
         vectors = await self.embedder.embed([c["text"] for c in chunks])
         stored = [
@@ -215,6 +218,7 @@ class KnowledgeService:
             metadata={"filename": filename},
             principal=principal,
             replace_existing=replace_existing,
+            page_map=page_map,
         )
 
     async def delete_document(self, document_id: str, *, principal: Principal | None = None) -> bool:
