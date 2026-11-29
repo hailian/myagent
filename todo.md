@@ -40,14 +40,14 @@
   - [x] 评测报告在页面刷新后保留（当前仅内存态）
   - [x] PDF 上传进度条（fetch 不给上传进度，可改 XHR）
 - [x] **Prompt 资产化** —— 已完成：prompts/agents.yaml + 内容指纹热加载 + refresh-assets API（f3e1535；同时钟粒度内同长度重写 mtime/size 均不变，指纹改为文件内容 blake2b）：persona/工具规则当前硬编码在 spec.py，抽到 YAML 可热加载，便于业务调整与评测对比
-- [ ] **低覆盖模块补测**——tools/business.py 46%、utils.py 54%、server/routers.py 73%（门槛 78 之下的主要缺口；补上后可考虑上调 fail_under）
+- [x] **低覆盖模块补测** —— 已完成：tools/business.py 46%→**100%**（订单/退款守卫/工单/邮件/日程/演示库直测）、utils.py 54%→**100%**（extract_json 平衡扫描与修复边界/token 兜底/截断）、server/routers.py 73%→**91.8%**（会话 404/归档、runs 过滤/取消/404、平台信息/记忆、KB 重嵌入/上限、评测详情/对比、运维端点）；测试基线 159→**188**，覆盖率 CI 口径 80.2%→**82.8%**、本机含 OCR 83.6%→**86.2%**；补测顺带揪出并修复两个真实缺陷（/evals/compare 路由遮蔽、停车取消竞态）
 - [x] **限流多副本** —— 已完成：`MYAGENT_RATE_LIMIT__REDIS_URL` 启用 Redis 自然分钟固定窗口（SET NX EX 原子建窗 + INCR 原子计数，跨副本共享无需 Lua），不可达 30s 退避回退进程内令牌桶（护栏不承担正确性）；fake redis 双副本共享/降级测试（8b9e768）
 
 ## P3 锦上添花
 
 - [x] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）—— 已完成：CI 三作业（ruff / 离线测试+覆盖率 / npm ci+tsc 构建，OCR 缺权重自动跳过）（9ab87de）；镜像多阶段构建（node→python:3.11-slim，可编辑安装保持 src/+prompts/+web/dist/ 布局，非 root，/health 健康检查），compose 零配置离线演示一键启动，redis/postgres 走 profile，镜像实机构建并验证（3306acc）
   - [ ] CI 在当前 Gitee 远端不执行（工作流为 GitHub Actions 格式，Gitee 会静默忽略）——补 Gitee Go 流水线或镜像到 GitHub 后才真正生效
-- [x] 覆盖率接入 —— 已完成并修正口径：`make coverage`（pytest-cov term-missing），`--cov` 来源统一由 pyproject `[tool.coverage.run]` 提供（原先 CLI 包名与配置路径双处指定会漂移），`fail_under=78` 门槛 + precision=1（0293de7、修正见随后的 fix 提交）。基线为**双口径**：CI 无 OCR 权重约 **80%**（权重缺失时 ocr_ppocrv6 268 语句计 0%）、本机含权重约 **84%**，单一"83%"数字不可复现；低点 tools/business.py 46%、utils.py 54%、server/routers.py 73%，补测优先从这三处开始
+- [x] 覆盖率接入 —— 已完成并修正口径：`make coverage`（pytest-cov term-missing），`--cov` 来源统一由 pyproject `[tool.coverage.run]` 提供（原先 CLI 包名与配置路径双处指定会漂移），`fail_under=78` 门槛 + precision=1（0293de7、修正见随后的 fix 提交）。基线为**双口径**：CI 无 OCR 权重约 **82.8%**（权重缺失时 ocr_ppocrv6 268 语句计 0%）、本机含权重约 **86.2%**，单一百分比数字随环境漂移不可复现
 - [x] Redis 二级缓存 —— 已完成：SemanticCache 两级（内存 LRU → RedisCacheBackend，命中回填内存层，不可达静默降级内存；双副本共享往返 + 故障降级测试）（d903914）
 - [x] OTel 导出实测 —— 已完成：OTelBridge 注入式 exporter + 回溯时间戳导出；runner 终态事件流→span 导出接线（内存 exporter 端到端测试；f94de19）。真实 collector 对接仅差配置 endpoint
 - [x] Qdrant / pgvector 向量库后端 —— 已完成：QdrantVectorStore（local/remote 双模式，接口与 SQLite 版对齐）+ build_vector_store 工厂按 vector_store.backend 切换（905d6f4）；pgvector 待需要时扩展 —— 后续 pgvector 实现与验证需 PostgreSQL 实例
@@ -58,6 +58,7 @@
 
 ## 技术债备忘
 
+- [ ] `AgentRunner._cancel_requested` 标志只写不读——"协作式取消"实际只有 task.cancel 一条路径；停车 run 的取消是无声 no-op（只能 approve/deny 收场，测试已钉住该契约），运行中 run 在循环步骤间也不消费该标志。要么接线（循环步骤间检查）要么删除，二选一
 - [x] `RateLimiter.snapshot()` 引用不存在的 `_active_runs`（会话并发上限已移到 chat 路由统计非终态 run，本方法成悬空引用，调用即 AttributeError）—— 已完成：改为如实报告各桶 subject 数并补测试（00b0e98）
 - [x] pytest `filterwarnings` 全局忽略 DeprecationWarning，会掩盖依赖库废弃信号（当前主要为 jieba→pkg_resources），应收窄为按来源忽略 —— 已完成：改为仅按消息忽略 pkg_resources 一条，其余 DeprecationWarning 重新可见（套件内已验证无其他来源）（8059536）
 - [x] token 计数为启发式估算（utils.estimate_tokens），长上下文场景与真实 tokenizer 偏差需量化 —— 已完成：tiktoken o200k_base 精确 BPE 优先，未安装/编码文件不可下载时回退启发式（偏高约 25-45%，保守方向对上下文裁剪安全；偏差量化记录在 utils.py docstring）（142a3d6）

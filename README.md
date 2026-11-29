@@ -111,7 +111,7 @@ src/myagent/
 
 ```bash
 make test        # 或 .venv/bin/python -m pytest tests/ -q
-make coverage    # 测试 + 覆盖率报告（门槛 78%；基线双口径：CI 无 OCR 权重约 80%，本机含权重约 84%）
+make coverage    # 测试 + 覆盖率报告（门槛 78%；基线双口径：CI 无 OCR 权重约 82.8%，本机含权重约 86.2%）
 ```
 
 7 个测试文件、140+ 用例，全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量；评测通过率。
