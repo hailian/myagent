@@ -25,14 +25,19 @@ _CONTENT_LIMIT = 60_000
 
 
 def risk_from_annotations(annotations: Any) -> RiskLevel:
-    """Conservative mapping of MCP annotations to our risk levels."""
+    """Conservative mapping of MCP annotations to our risk levels.
+
+    未知注解默认 DANGEROUS（list.md 中-23）：远端服务器对工具的副作用语义我们
+    无法验证，而默认审批策略只拦 dangerous 级——给 WRITE 等于"无注解的远端
+    工具免审批执行"。显式声明 read_only_hint 的工具才降级到 READ。
+    """
     if annotations is None:
-        return RiskLevel.WRITE  # unknown remote tool: assume it mutates something
+        return RiskLevel.DANGEROUS  # unknown remote tool: assume it mutates something
     if getattr(annotations, "destructive_hint", None) is True:
         return RiskLevel.DANGEROUS
     if getattr(annotations, "read_only_hint", None) is True:
         return RiskLevel.READ
-    return RiskLevel.WRITE
+    return RiskLevel.DANGEROUS  # 注解存在但两处 hint 都不成立：同样按最坏情况处理
 
 
 def content_to_text(result: Any) -> tuple[str, Any]:

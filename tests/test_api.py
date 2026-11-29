@@ -127,7 +127,9 @@ async def test_health_and_metrics(client):
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok" and body["offline"] is True
-    assert "customer_service" in body["agents"]
+    # /health 公开给健康检查，不暴露 agent/tool/MCP 拓扑（list.md 中-23）——
+    # 拓扑信息走需认证的 /api/v1/agents 与 /openapi.json
+    assert "agents" not in body and "tools" not in body and "mcp_servers" not in body
     metrics = await http.get("/metrics", headers=auth_headers())
     assert metrics.status_code == 200 and "myagent_app_started_total" in metrics.text
 

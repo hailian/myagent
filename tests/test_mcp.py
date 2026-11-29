@@ -184,8 +184,10 @@ def test_annotation_mapping_and_content_flattening():
 
     from myagent.core.tools.base import RiskLevel
 
-    assert risk_from_annotations(None) is RiskLevel.WRITE
-    assert risk_from_annotations(SimpleNamespace(read_only_hint=False, destructive_hint=False)) is RiskLevel.WRITE
+    # 未知/无有效 hint 的远端工具默认 DANGEROUS（list.md 中-23）：默认审批策略
+    # 只拦 dangerous 级，给 WRITE 等于无注解远端工具免审批执行
+    assert risk_from_annotations(None) is RiskLevel.DANGEROUS
+    assert risk_from_annotations(SimpleNamespace(read_only_hint=False, destructive_hint=False)) is RiskLevel.DANGEROUS
     assert risk_from_annotations(SimpleNamespace(read_only_hint=True, destructive_hint=False)) is RiskLevel.READ
     assert risk_from_annotations(SimpleNamespace(read_only_hint=False, destructive_hint=True)) is RiskLevel.DANGEROUS
     block = SimpleNamespace(type="text", text="hello")

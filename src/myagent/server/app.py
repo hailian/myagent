@@ -99,7 +99,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
-        allow_credentials=True,
+        # 通配 origins + 允许凭据是经典误配（list.md 中-23：实测任意 Origin 被反射
+        # 且带 ACAC=true）。本平台凭据走请求头（X-API-Key/Bearer），不依赖 Cookie，
+        # 通配模式下关掉凭据不影响合法客户端；显式 origin 列表才允许凭据。
+        allow_credentials="*" not in settings.cors_origins,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -164,14 +167,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ───────────────────────── routes ─────────────────────────
     @app.get("/health", tags=["ops"])
     async def health():
+        # 只暴露存活/运行形态，不暴露 agent 与工具清单——/health 必须公开（容器
+        # 健康检查依赖），不该成为拓扑探测面（list.md 中-23；拓扑信息走需认证的
+        # /api/v1/agents 与 /openapi.json）。
         return {
             "status": "ok",
             "app": settings.app_name,
             "environment": settings.environment,
             "offline": settings.offline,
-            "agents": state.services.agents.names(),
-            "tools": state.services.registry.names(),
-            "mcp_servers": [c.name for c in settings.mcp_servers],
         }
 
     @app.get("/metrics", tags=["ops"])
@@ -194,7 +197,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # 控制台无内联脚本（Vite 外链产物）；React 大量内联 style 属性 → style-src 需 unsafe-inline
             "Content-Security-Policy": (
                 "default-src 'self'; img-src 'self' data:;"
-                " style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'"
+                " style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self';"
+                " frame-ancestors 'self'"  # 防点击劫持（list.md 中-23：原无 frame-ancestors）
             ),
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
