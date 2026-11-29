@@ -79,4 +79,3 @@ data/                    # 运行时状态（数据库/模型权重/上传文件
 
 - `data/models/ppocrv6/` 的 PP-OCRv6 权重只在本地（首次从 hf-mirror.com 下载，或 `pip install -e ".[ocr]"` 后由模块按需下载），CI/新环境上 OCR 测试自动跳过，不是失败。
 - SQLite 已配 WAL + busy_timeout，并发写场景仍建议生产用 PostgreSQL（`MYAGENT_DATABASE_URL`）。
-- `tests/test_rate_limit.py` 有几条 `@pytest.mark.asyncio` 误标（非 async 函数），触发 PytestWarning，顺手可清。

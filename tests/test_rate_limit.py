@@ -11,8 +11,6 @@ from myagent.errors import RateLimitedError
 from myagent.server.rate_limit import RateLimiter
 from tests.test_api import _live_server, make_settings  # noqa: F401  (fixtures re-export)
 
-pytestmark = pytest.mark.asyncio
-
 
 def test_token_bucket_refills_and_blocks():
     limiter = RateLimiter(

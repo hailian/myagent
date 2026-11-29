@@ -349,7 +349,10 @@ class PPocrv6OCR:
 
     def recognize_pdf(self, pdf_path: Path | str) -> tuple[str, list[tuple[int, int, int]]]:
         """OCR every page of a (scanned) PDF; returns (text, [(start,end,page)])."""
-        import fitz  # pymupdf
+        try:
+            import pymupdf as fitz  # PyMuPDF ≥2 的正式模块名（fitz 别名已弃用告警）
+        except ImportError:  # 旧版仅提供 fitz 入口
+            import fitz
 
         document = fitz.open(str(pdf_path))
         try:

@@ -16,6 +16,8 @@
 
 - PromptAssets 热加载指纹由 `mtime_ns+size` 改为文件内容 blake2b——同一时钟粒度内的同长度重写此前检测不到，热加载静默失效（46a4fb2）。
 - lint 残留清理（E501/I001/F401/F841/B018，11 处）（77e37e0）。
+- 测试警告清零：移除 `test_rate_limit.py` 误标同步测试的模块级 `pytest.mark.asyncio`；显式设置 `asyncio_default_fixture_loop_scope` 消除 pytest-asyncio 弃用告警；OCR 的 PyMuPDF 导入优先用 `pymupdf` 模块名（≥2 的 `fitz` 别名触发 FutureWarning）。
+- 补上 pyproject 的 `ocr` extra 定义（onnxruntime/pymupdf/opencv-python-headless）——README 与 parsers.py 报错文案引用的 `pip install 'myagent[ocr]'` 此前实际不可用。
 
 ## [0.1.0] - 2026-11-29
 
