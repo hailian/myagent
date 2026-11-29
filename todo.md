@@ -10,7 +10,7 @@
 - 工具层：RBAC + 风险分级审批门、SSRF 防护 HTTP、沙箱内文件工具、进程隔离 Python 沙箱、只读 SQL、业务工具、MCP 双向桥
 - RAG：多格式解析（含扫描版 PDF 自动 OCR）、结构感知分块、混合检索（BM25+向量 RRF）、LLM 重排、引用溯源
 - 平台：FastAPI（SSE 对话/审批同流）、SQLAlchemy 异步仓储、审计脱敏、评测框架、Prometheus 指标、Trace、TS/React 控制台、CLI
-- 测试：150+ 离线测试全绿，lint 全绿
+- 测试：159 离线测试全绿，lint 全绿（覆盖率门槛 78，CI 口径基线 80.2%）
 
 ## P1 生产可用性
 
@@ -32,7 +32,7 @@
   - [x] 扫描件倾斜校正（deskew）提升检出率
 - [x] **评测扩展** —— 已完成：compare_reports 趋势对比 + GET /evals/{id}、/evals/compare + CLI eval-compare（71d951f）：
   - [ ] customer_service 数据集接入真实模型回归（当前主要离线冒烟；离线无法完成，需真实 API Key + 网络）
-  - [ ] 评测历史趋势对比（两次 run 的 pass_rate 差异报告）
+  - [x] 评测历史趋势对比 —— 已完成：evals/metrics.py::compare_reports + GET /evals/compare + CLI eval-compare（71d951f，与父项同一提交，子项漏勾）
   - [ ] LLM judge 在真实模型下跑通并校准阈值（当前仅离线验证解析逻辑；离线无法校准，需真实 API Key + 网络）
 - [x] **控制台** —— 已完成：评测对比面板、会话重命名、历史工具卡片（02146c4）+ 历史消息工具卡片（assistant(tool_calls) 与 tool 结果按 call_id 合并成卡，success 随消息 metadata 持久化）+ 评测报告持久化（localStorage 保留上次报告 + 点击历史行回看任意一次报告）+ PDF 上传进度条（XHR onprogress）：
   - [x] 历史消息的工具调用卡片渲染（当前工具卡片仅流式阶段显示）
@@ -40,11 +40,13 @@
   - [x] 评测报告在页面刷新后保留（当前仅内存态）
   - [x] PDF 上传进度条（fetch 不给上传进度，可改 XHR）
 - [x] **Prompt 资产化** —— 已完成：prompts/agents.yaml + 内容指纹热加载 + refresh-assets API（f3e1535；同时钟粒度内同长度重写 mtime/size 均不变，指纹改为文件内容 blake2b）：persona/工具规则当前硬编码在 spec.py，抽到 YAML 可热加载，便于业务调整与评测对比
+- [ ] **低覆盖模块补测**——tools/business.py 46%、utils.py 54%、server/routers.py 73%（门槛 78 之下的主要缺口；补上后可考虑上调 fail_under）
 - [x] **限流多副本** —— 已完成：`MYAGENT_RATE_LIMIT__REDIS_URL` 启用 Redis 自然分钟固定窗口（SET NX EX 原子建窗 + INCR 原子计数，跨副本共享无需 Lua），不可达 30s 退避回退进程内令牌桶（护栏不承担正确性）；fake redis 双副本共享/降级测试（8b9e768）
 
 ## P3 锦上添花
 
 - [x] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）—— 已完成：CI 三作业（ruff / 离线测试+覆盖率 / npm ci+tsc 构建，OCR 缺权重自动跳过）（9ab87de）；镜像多阶段构建（node→python:3.11-slim，可编辑安装保持 src/+prompts/+web/dist/ 布局，非 root，/health 健康检查），compose 零配置离线演示一键启动，redis/postgres 走 profile，镜像实机构建并验证（3306acc）
+  - [ ] CI 在当前 Gitee 远端不执行（工作流为 GitHub Actions 格式，Gitee 会静默忽略）——补 Gitee Go 流水线或镜像到 GitHub 后才真正生效
 - [x] 覆盖率接入 —— 已完成并修正口径：`make coverage`（pytest-cov term-missing），`--cov` 来源统一由 pyproject `[tool.coverage.run]` 提供（原先 CLI 包名与配置路径双处指定会漂移），`fail_under=78` 门槛 + precision=1（0293de7、修正见随后的 fix 提交）。基线为**双口径**：CI 无 OCR 权重约 **80%**（权重缺失时 ocr_ppocrv6 268 语句计 0%）、本机含权重约 **84%**，单一"83%"数字不可复现；低点 tools/business.py 46%、utils.py 54%、server/routers.py 73%，补测优先从这三处开始
 - [x] Redis 二级缓存 —— 已完成：SemanticCache 两级（内存 LRU → RedisCacheBackend，命中回填内存层，不可达静默降级内存；双副本共享往返 + 故障降级测试）（d903914）
 - [x] OTel 导出实测 —— 已完成：OTelBridge 注入式 exporter + 回溯时间戳导出；runner 终态事件流→span 导出接线（内存 exporter 端到端测试；f94de19）。真实 collector 对接仅差配置 endpoint
