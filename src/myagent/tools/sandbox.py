@@ -18,6 +18,7 @@ and keep network egress disabled there.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import shutil
 import signal
@@ -29,6 +30,8 @@ from pathlib import Path
 from ..core.tools.base import Artifact, RiskLevel, ToolAnnotations, ToolContext, ToolResult, tool
 from ..utils import truncate_text
 from .builtin import sandbox_root
+
+logger = logging.getLogger(__name__)
 
 _MAX_OUTPUT_CHARS = 20_000
 _ARTIFACT_EXTENSIONS = {".png", ".jpg", ".jpeg", ".svg", ".csv", ".xlsx", ".json", ".html", ".txt", ".pdf", ".md"}
@@ -128,6 +131,44 @@ def _kill_tree(process: subprocess.Popen) -> None:
         os.killpg(process.pid, signal.SIGKILL)
 
 
+_UNSHARE_PATH: str | None | bool = None  # None=未探测；False=不可用；str=可执行文件路径
+
+
+def _unshare_path() -> str | None:
+    """探测 `unshare -r -n` 是否可用（结果缓存）。独立网络命名空间是沙箱代码
+    无法绕过 SSRF 防护外联的唯一可靠手段（审计 P1-2）。"""
+    global _UNSHARE_PATH
+    if _UNSHARE_PATH is None:
+        unshare = shutil.which("unshare")
+        if unshare is None:
+            _UNSHARE_PATH = False
+        else:
+            try:
+                probe = subprocess.run(  # noqa: S603 - fixed argv probe
+                    [unshare, "-r", "-n", "true"], capture_output=True, timeout=5
+                )
+                _UNSHARE_PATH = unshare if probe.returncode == 0 else False
+            except Exception:
+                _UNSHARE_PATH = False
+    return _UNSHARE_PATH or None
+
+
+def _netns_prefix(isolate_net: str) -> tuple[list[str], str | None]:
+    """返回（argv 前缀, 降级警告）。``auto`` 可用则隔离、不可用降级并告警；
+    ``on`` 强制隔离（不可用即抛错）；``off`` 不隔离。"""
+    if isolate_net == "off":
+        return [], None
+    unshare = _unshare_path()
+    if unshare is not None:
+        return [unshare, "-r", "-n"], None
+    if isolate_net == "on":
+        raise RuntimeError(
+            "sandbox_isolate_net=on 但 `unshare -r -n` 不可用（缺 util-linux 或内核禁用 user namespaces）；"
+            "请安装 unshare / 启用 userns，或显式改为 auto/off"
+        )
+    return [], "unshare 不可用，沙箱代码将可访问宿主网络（sandbox_isolate_net=auto 降级直跑）"
+
+
 def _limits_script(cpu: int, mem: int, fsize: int) -> str:
     return _LIMITS.format(cpu=cpu, mem=mem, fsize=fsize)
 
@@ -148,8 +189,16 @@ def _child_env(home: Path) -> dict[str, str]:
     return env
 
 
-def run_python(code: str, cwd: Path, *, timeout: float = 60.0, memory_mb: int = 1024) -> dict:
-    """Execute ``code`` in a fresh interpreter inside ``cwd``. Returns stdout/stderr/exit code."""
+def run_python(code: str, cwd: Path, *, timeout: float = 60.0, memory_mb: int = 1024, isolate_net: str = "auto") -> dict:
+    """Execute ``code`` in a fresh interpreter inside ``cwd``. Returns stdout/stderr/exit code.
+
+    ``isolate_net``（审计 P1-2）：``auto`` —— 有可用 unshare 时在独立网络命名空间
+    运行（沙箱代码无法外联，包括 127.0.0.1/云元数据），不可用则降级直跑；
+    ``on`` —— 强制隔离，unshare 不可用即报错；``off`` —— 不隔离（旧行为）。
+    """
+    prefix, degraded = _netns_prefix(isolate_net)
+    if degraded:
+        logger.warning("%s", degraded)
     cwd.mkdir(parents=True, exist_ok=True)
     script = Path(tempfile.mkstemp(prefix="run_", suffix=".py", dir=cwd)[1])
     script.write_text(
@@ -161,7 +210,7 @@ def run_python(code: str, cwd: Path, *, timeout: float = 60.0, memory_mb: int = 
     )
     try:
         process = subprocess.Popen(  # noqa: S603 - fixed argv, user code lives in the file
-            [sys.executable, "-I", "-B", str(script)],
+            [*prefix, sys.executable, "-I", "-B", str(script)],
             cwd=cwd,
             env=_child_env(cwd),
             stdout=subprocess.PIPE,
@@ -239,8 +288,10 @@ def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: i
     root = sandbox_root(ctx)
     settings = ctx.services.settings if ctx.services else None
     timeout = float(settings.tools.python_timeout) if settings else 60.0
+    # duck-typed：旧 Settings 快照可能没有该字段（AGENTS 约定）
+    isolate_net = getattr(getattr(settings, "tools", None), "sandbox_isolate_net", "auto") if settings else "auto"
     before = _snapshot(root)
-    result = run_python(code, root, timeout=timeout)
+    result = run_python(code, root, timeout=timeout, isolate_net=isolate_net)
     report = []
     if result["stdout"].strip():
         report.append("STDOUT:\n" + truncate_text(result["stdout"].strip(), _MAX_OUTPUT_CHARS))

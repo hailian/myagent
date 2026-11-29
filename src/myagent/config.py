@@ -182,6 +182,11 @@ class ToolsSettings(BaseModel):
     enabled: list[str] | None = None  # None/[] = every built-in tool
     disabled: list[str] = Field(default_factory=list)
     sandbox_dir: Path | None = None  # defaults to <data_dir>/sandbox
+    # 沙箱网络隔离（审计 P1-2）：unshare -r -n 起独立网络命名空间，沙箱代码
+    # 无法外联（SSRF 防护只护 http_request，python_execute 必须靠它兜底）。
+    # auto=可用则隔离（unshare 不可用时降级直跑并告警）；on=强制，不可用即报错；
+    # off=不隔离（旧行为）。生产强对抗场景仍建议容器级隔离。
+    sandbox_isolate_net: Literal["auto", "on", "off"] = "auto"
     http_allowed_hosts: list[str] = Field(default_factory=list)  # empty = block private nets only
     http_timeout: float = 20.0
     search_backend: Literal["auto", "none", "tavily", "static"] = "auto"

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import socket
 import sqlite3
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -356,6 +358,62 @@ async def test_sandbox_normal_exit_leaves_no_straggler(settings):
     result = sandbox.run_python(code, ctx.services.workspace_for("straggler2"), timeout=10)
     assert result["exit_code"] == 0
     assert _wait_marker_gone(), f"setsid 孤儿进程未被清理：{_marker_pids()}"
+
+
+# ───────────────────────── sandbox network isolation (审计 P1-2) ─────────────────────────
+class _ProbeHandler(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802 - stdlib signature
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"REACHED-HOST-LOOPBACK")
+
+    def log_message(self, *args):  # silence
+        pass
+
+
+async def test_sandbox_network_isolation_blocks_loopback(settings):
+    """沙箱代码连宿主回环必须失败——SSRF 防护只护 http_request，python_execute 靠 netns 兜底（审计 P1-2）。"""
+    if sandbox._unshare_path() is None:  # noqa: SLF001 - 探测函数供测试复用
+        pytest.skip("unshare/user namespaces 不可用，auto 模式会降级直跑")
+    ctx = _ctx(settings, session_id="netprobe")
+    srv = HTTPServer(("127.0.0.1", 0), _ProbeHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        code = (
+            "import urllib.request\n"
+            "try:\n"
+            f"    urllib.request.urlopen('http://127.0.0.1:{port}/probe', timeout=3).read()\n"
+            "    print('REACHED')\n"
+            "except Exception as exc:\n"
+            "    print('BLOCKED', type(exc).__name__)\n"
+        )
+        result = await sandbox.python_execute.run({"code": code}, ctx)
+    finally:
+        srv.shutdown()
+    assert "BLOCKED" in result.output, f"沙箱代码摸到了宿主回环：{result.output}"
+
+
+async def test_sandbox_network_isolation_off_restores_old_behavior(settings):
+    """sandbox_isolate_net=off 显式关闭隔离：沙箱代码可达宿主回环（旧行为）。"""
+    ctx = _ctx(settings, session_id="netprobe2")
+    ctx.services.settings.tools.sandbox_isolate_net = "off"
+    srv = HTTPServer(("127.0.0.1", 0), _ProbeHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        code = (
+            "import urllib.request\n"
+            "try:\n"
+            f"    urllib.request.urlopen('http://127.0.0.1:{port}/probe', timeout=3).read()\n"
+            "    print('REACHED')\n"
+            "except Exception as exc:\n"
+            "    print('BLOCKED', type(exc).__name__)\n"
+        )
+        result = await sandbox.python_execute.run({"code": code}, ctx)
+    finally:
+        srv.shutdown()
+    assert "REACHED" in result.output, result.output
 
 
 # ───────────────────────── read-only SQL ─────────────────────────
