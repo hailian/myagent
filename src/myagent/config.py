@@ -6,7 +6,9 @@ delimiter, e.g. ``MYAGENT_LLM__API_KEY`` or ``MYAGENT_ROUTING__POLICY=cost``.
 
 from __future__ import annotations
 
+import logging
 import os
+import secrets
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,6 +16,8 @@ from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .core.llm.pricing import Pricing
+
+logger = logging.getLogger(__name__)
 
 Tier = Literal["small", "medium", "large"]
 
@@ -31,6 +35,16 @@ _KEY_FALLBACKS: dict[str, str | None] = {
     "DASHSCOPE_API_KEY": "https://dashscope.aliyuncs.com/compatible-mode/v1",
 }
 _DEV_ADMIN_KEY = "change-me-admin-key"
+
+
+def _default_admin_key() -> str:
+    """零配置开发模式的 admin key：每进程随机生成（审计 P1-1）。
+
+    固定值（源码/.env.example 里可读到）配 0.0.0.0 监听 = 任何读过仓库的人
+    都是 admin。随机 key 启动时由 `myagent serve` 打印到 stdout；生产必须显式
+    配置 MYAGENT_AUTH__API_KEYS（校验见 Settings._validate）。
+    """
+    return "dev-" + secrets.token_urlsafe(18)
 
 
 class ModelSpec(BaseModel):
@@ -243,7 +257,7 @@ class RateLimitSettings(BaseModel):
 class AuthSettings(BaseModel):
     enabled: bool = True
     api_keys: dict[str, ApiKeySpec] = Field(
-        default_factory=lambda: {"admin": ApiKeySpec(key=_DEV_ADMIN_KEY, subject="admin", roles=["admin"])}
+        default_factory=lambda: {"admin": ApiKeySpec(key=_default_admin_key(), subject="admin", roles=["admin"])}
     )
     jwt_secret: str | None = None
     jwt_algorithm: str = "HS256"
@@ -280,7 +294,10 @@ class Settings(BaseSettings):
     debug: bool = False
     log_level: str = "INFO"
     log_format: Literal["auto", "json", "text"] = "auto"
-    host: str = "0.0.0.0"
+    # 默认仅监听回环（README/Makefile 的 127.0.0.1 即此默认）；容器/对外部署
+    # 显式传 --host 0.0.0.0（Dockerfile CMD 已如此）（审计 P1-1：原默认 0.0.0.0
+    # 叠加源码可读的 dev key = 局域网内任意人是 admin）
+    host: str = "127.0.0.1"
     port: int = 8000
     api_prefix: str = "/api/v1"
     cors_origins: list[str] = Field(default_factory=lambda: ["*"])
@@ -319,6 +336,10 @@ class Settings(BaseSettings):
         if self.environment == "production":
             if self.auth.enabled:
                 # auth 专属核查：显式、非默认、足够强的 API key
+                if "api_keys" not in self.auth.model_fields_set:
+                    raise ValueError(
+                        "production requires explicit MYAGENT_AUTH__API_KEYS（未配置时的开发 key 随进程随机，不可用于生产）"
+                    )
                 if not self.auth.api_keys:
                     raise ValueError("production requires at least one API key in MYAGENT_AUTH__API_KEYS")
                 for name, spec in self.auth.api_keys.items():
@@ -351,6 +372,16 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "refusing to start in production with the default sandbox directory; "
                     "set MYAGENT_SANDBOX_DIR to a dedicated volume path"
+                )
+        elif self.auth.enabled and self.host not in ("127.0.0.1", "localhost", "::1"):
+            # 非 production + 自动生成的 dev key + 非回环监听：明确告警（审计 P1-1）
+            auto_keys = [name for name, spec in self.auth.api_keys.items() if spec.key.startswith("dev-")]
+            if auto_keys:
+                logger.warning(
+                    "development 模式监听 %s 且使用自动生成的 dev API key（%s）——仅限本机演示；"
+                    "对外暴露请显式配置 MYAGENT_AUTH__API_KEYS 与监听地址",
+                    self.host,
+                    ", ".join(auto_keys),
                 )
         return self
 

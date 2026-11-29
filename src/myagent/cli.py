@@ -112,6 +112,13 @@ async def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
         await engine.dispose()
 
     app = create_app(settings)
+    # 零配置开发模式：随机 dev key 打印到 stdout（用户从这里拿 key 进控制台，
+    # 审计 P1-1——key 不再是源码/.env.example 里的固定值）
+    if settings.environment != "production" and settings.auth.enabled:
+        for name, spec in settings.auth.api_keys.items():
+            if spec.key.startswith("dev-"):
+                print(f"[dev] API key '{name}': {spec.key}")
+                print("[dev] 该 key 重启后会变；生产部署请显式配置 MYAGENT_AUTH__API_KEYS")
     config = uvicorn.Config(
         app, host=args.host or settings.host, port=args.port or settings.port, log_level=settings.log_level.lower()
     )

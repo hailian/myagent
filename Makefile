@@ -21,8 +21,8 @@ lint: ## 代码检查
 format: ## 自动修复
 	$(PYTHON) -m ruff check --fix src tests
 
-run: ## 启动 API + 控制台 (127.0.0.1:8000)
-	$(PYTHON) -m myagent.cli serve --host 0.0.0.0 --port 8000
+run: ## 启动 API + 控制台 (127.0.0.1:8000，配置默认监听回环)
+	$(PYTHON) -m myagent.cli serve --port 8000
 
 web-dev: ## 控制台前端开发模式 (5173, 代理到 8000)
 	cd web && npm run dev

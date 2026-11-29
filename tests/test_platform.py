@@ -240,9 +240,12 @@ def test_production_config_guardrails(tmp_path: Path):
 
     base = {"auth": {"api_keys": {"prod": {"key": "x" * 32, "subject": "prod", "roles": ["admin"]}}}}
 
-    # 默认 dev key 拒绝
-    with pytest.raises(ValueError, match="default API key"):
+    # 未显式配置 API keys 拒绝（开发 key 随进程随机，不满足生产确定性要求）（审计 P1-1）
+    with pytest.raises(ValueError, match="MYAGENT_AUTH__API_KEYS"):
         build()
+    # 照抄 .env.example 的固定 dev key 拒绝
+    with pytest.raises(ValueError, match="default API key"):
+        build(auth={"api_keys": {"prod": {"key": "change-me-admin-key", "subject": "prod", "roles": ["admin"]}}})
     # 弱 key 拒绝
     with pytest.raises(ValueError, match="too weak"):
         build(auth={"api_keys": {"prod": {"key": "test-weak-key", "subject": "prod", "roles": ["admin"]}}})
@@ -276,6 +279,18 @@ def test_production_config_guardrails(tmp_path: Path):
     # 合规配置通过
     ok = build(cors_origins=["https://console.example.com"], sandbox_dir=tmp_path / "sandbox", **base)
     assert ok.environment == "production"
+
+
+def test_dev_admin_key_is_random_and_host_defaults_loopback(tmp_path: Path):
+    """零配置 dev key 每进程随机 + 默认仅监听回环（审计 P1-1）。"""
+    from myagent.config import Settings
+
+    s1 = Settings(_env_file=None, data_dir=tmp_path / "a")
+    s2 = Settings(_env_file=None, data_dir=tmp_path / "b")
+    key1 = s1.auth.api_keys["admin"].key
+    assert key1.startswith("dev-") and len(key1) >= 16
+    assert key1 != s2.auth.api_keys["admin"].key  # 不再是源码可读的固定值
+    assert s1.host == "127.0.0.1"
 
 
 def test_fallback_key_pairs_with_vendor_endpoint(monkeypatch, tmp_path: Path):
