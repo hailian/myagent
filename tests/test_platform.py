@@ -129,7 +129,7 @@ async def test_cache_ttl_expiry():
 
 
 class _FakeRedis:
-    """最小 redis-like client（get/setex/expire），验证二级缓存链路。"""
+    """最小 redis-like client（get/setex/expire/scan_iter/delete），验证二级缓存链路。"""
 
     def __init__(self) -> None:
         self.store: dict[str, bytes] = {}
@@ -147,6 +147,16 @@ class _FakeRedis:
 
     def expire(self, key, ttl):
         pass
+
+    def scan_iter(self, pattern):
+        import fnmatch
+
+        for key in list(self.store):
+            if fnmatch.fnmatch(key, pattern):
+                yield key
+
+    def delete(self, key):
+        self.store.pop(key, None)
 
 
 async def test_redis_backend_two_level_roundtrip():
@@ -227,6 +237,42 @@ async def test_cache_invalidate_by_agent():
     await cache.put("kb", "q2", "a2", metadata={"agent": "kb"})
     assert cache.invalidate("cs") == 1
     assert cache.stats()["entries"] == 1
+
+
+async def test_cache_isolates_subjects_and_agents():
+    """应答缓存按 subject 与 agent 隔离：A 用户/其他 agent 的答案不外借（审计 P1-7）。"""
+    cache = SemanticCache(FakeEmbedder(128), semantic_enabled=True, semantic_threshold=0.5, ttl_seconds=600)
+    await cache.put("cs", "退货政策是什么", "alice 的答案", subject="alice")
+    # 同 agent 同问题、不同 subject：exact 层不命中；语义层也不命中
+    assert await cache.get("cs", "退货政策是什么", subject="bob") is None
+    assert await cache.get("cs", "退货政策是什么", subject="alice") is not None
+    # 同文本不同 agent：exact key 含 agent 不命中，语义层按 agent 过滤后命中本 agent 条目
+    await cache.put("cs", "同一个问题文本", "cs 的答案", subject="alice")
+    await cache.put("kb", "同一个问题文本", "kb 的答案", subject="alice")
+    hit = await cache.get("kb", "同一个问题文本", subject="alice")
+    assert hit is not None and "kb 的答案" in hit.answer
+
+
+async def test_cache_invalidate_clears_redis_layer():
+    """invalidate 透传 Redis 共享层——只清内存层会让其他副本继续返回旧答案（审计 P1-7）。"""
+    from myagent.core.cache import RedisCacheBackend, SemanticCache
+
+    fake = _FakeRedis()
+    backend = RedisCacheBackend.__new__(RedisCacheBackend)
+    backend.prefix = "test:"
+    backend.ttl = 600
+    backend._client = fake
+    backend._available = True
+
+    cache = SemanticCache(embedder=None, redis_url=None)
+    cache.redis_backend = backend
+    await cache.put("cs", "退货政策", "7 天无理由退货", metadata={"agent": "cs"})
+    assert fake.store, "应写入 Redis"
+    assert cache.invalidate("cs") == 1
+    assert not fake.store, "Redis 层也应被清理"
+    cache2 = SemanticCache(embedder=None, redis_url=None)  # 模拟另一副本
+    cache2.redis_backend = backend
+    assert await cache2.get("cs", "退货政策") is None
 
 
 # ───────────────────────── database store ─────────────────────────

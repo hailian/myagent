@@ -350,7 +350,9 @@ class AgentRunner:
                     run.events = list(loop.events.events)
                     await self.store.update_run(run)
                     return
-            cached = await self._cache_lookup(cache, spec.name, content) if cache is not None else None
+            cached = (
+                await self._cache_lookup(cache, spec.name, content, subject=subject) if cache is not None else None
+            )
             if cached is not None:
                 answer = Message(
                     role=Role.ASSISTANT,
@@ -472,7 +474,13 @@ class AgentRunner:
                 await loop.events.emit(EventType.MEMORY_SAVED, {"extracted": True})
         if cache is not None and result.final.content:
             with contextlib.suppress(Exception):
-                await cache.put(spec.name, content, result.final.content, metadata={"agent": spec.name, "layer": "exact"})
+                await cache.put(
+                    spec.name,
+                    content,
+                    result.final.content,
+                    metadata={"agent": spec.name, "layer": "exact"},
+                    subject=subject,
+                )
         with contextlib.suppress(Exception):
             self._export_otel_spans(run, loop.events.events)
         run.events = list(loop.events.events)
@@ -511,9 +519,9 @@ class AgentRunner:
         except Exception:  # noqa: BLE001 - observability must never break persistence
             logger.debug("otel export failed", exc_info=True)
 
-    async def _cache_lookup(self, cache: Any, agent: str, content: str) -> Any:
+    async def _cache_lookup(self, cache: Any, agent: str, content: str, *, subject: str | None = None) -> Any:
         try:
-            return await cache.get(agent, content)
+            return await cache.get(agent, content, subject=subject)
         except Exception:  # noqa: BLE001 - a broken cache must not break runs
             return None
 

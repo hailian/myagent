@@ -8,6 +8,7 @@ show provenance. Writes happen only for completed, guardrail-clean answers.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import time
 from dataclasses import dataclass, field
@@ -82,6 +83,32 @@ class RedisCacheBackend:
         except Exception:  # noqa: BLE001
             self._available = False
 
+    def invalidate(self, agent: str | None = None) -> int:
+        """清理本前缀下的缓存键；agent 给定时按条目 metadata 过滤（逐键读取）。"""
+        if not self._available:
+            return 0
+        removed = 0
+        try:
+            keys = list(self._client.scan_iter(f"{self.prefix}*"))
+            for key in keys:
+                if agent is None:
+                    self._client.delete(key)
+                    removed += 1
+                    continue
+                raw = self._client.get(key)
+                if raw is None:
+                    continue
+                try:
+                    if self._deserialize(raw).metadata.get("agent") == agent:
+                        self._client.delete(key)
+                        removed += 1
+                except Exception:  # noqa: BLE001 - 单键损坏跳过
+                    continue
+            return removed
+        except Exception:  # noqa: BLE001 - Redis 不可达 → 静默降级
+            self._available = False
+            return removed
+
 
 class SemanticCache:
     def __init__(
@@ -110,9 +137,11 @@ class SemanticCache:
                 self.redis_backend = None
 
     # ───────────────────────── lookup ─────────────────────────
-    async def get(self, agent: str, query: str, *, model_tier: str | None = None) -> CacheEntry | None:
+    async def get(
+        self, agent: str, query: str, *, subject: str | None = None, model_tier: str | None = None
+    ) -> CacheEntry | None:
         now = time.time()
-        exact_key = self._exact_key(agent, query)
+        exact_key = self._exact_key(agent, query, subject)
         entry = self._entries.get(exact_key)
         if entry is not None and now - entry.created_at <= self.ttl:
             entry.hits += 1
@@ -132,6 +161,13 @@ class SemanticCache:
             for candidate in self._entries.values():
                 if candidate.embedding is None or now - candidate.created_at > self.ttl:
                     continue
+                # 语义层同样按属主与 agent 隔离：A 用户/B agent 的缓存答案
+                # 不得回给另一用户/另一 agent（审计 P1-7）
+                if subject is not None and candidate.metadata.get("subject") != subject:
+                    continue
+                entry_agent = candidate.metadata.get("agent")
+                if entry_agent is not None and entry_agent != agent:
+                    continue
                 denom = float(np.linalg.norm(query_vec) * np.linalg.norm(candidate.embedding))
                 if not denom:
                     continue
@@ -145,16 +181,21 @@ class SemanticCache:
         self._metric("miss")
         return None
 
-    async def put(self, agent: str, query: str, answer: str, *, metadata: dict[str, Any] | None = None) -> None:
+    async def put(
+        self, agent: str, query: str, answer: str, *, metadata: dict[str, Any] | None = None, subject: str | None = None
+    ) -> None:
         if not answer.strip():
             return
         embedding = await self.embedder.embed_one(query) if self.semantic_enabled else None
+        merged = {**(metadata or {})}
+        if subject is not None:
+            merged.setdefault("subject", subject)
         entry = CacheEntry(
-            query_hash=self._exact_key(agent, query),
+            query_hash=self._exact_key(agent, query, subject),
             query=query,
             embedding=embedding,
             answer=answer,
-            metadata=metadata or {},
+            metadata=merged,
         )
         self._entries[entry.query_hash] = entry
         if self.redis_backend is not None:
@@ -167,19 +208,25 @@ class SemanticCache:
         if agent is None:
             count = len(self._entries)
             self._entries.clear()
-            return count
-        stale = [key for key, entry in self._entries.items() if entry.metadata.get("agent") == agent]
-        for key in stale:
-            self._entries.pop(key, None)
-        return len(stale)
+        else:
+            stale = [key for key, entry in self._entries.items() if entry.metadata.get("agent") == agent]
+            for key in stale:
+                self._entries.pop(key, None)
+            count = len(stale)
+        if self.redis_backend is not None:
+            # 透传共享层：只清内存层会让其他副本继续返回旧答案（审计 P1-7）
+            with contextlib.suppress(Exception):
+                self.redis_backend.invalidate(agent)
+        return count
 
     def stats(self) -> dict[str, Any]:
         return {"entries": len(self._entries), "semantic_enabled": self.semantic_enabled, "ttl_seconds": self.ttl}
 
     @staticmethod
-    def _exact_key(agent: str, query: str) -> str:
+    def _exact_key(agent: str, query: str, subject: str | None = None) -> str:
         normalized = " ".join(query.lower().split())
-        return hashlib.sha256(f"{agent}:{normalized}".encode()).hexdigest()
+        scope = f"{subject}@" if subject else ""
+        return hashlib.sha256(f"{scope}{agent}:{normalized}".encode()).hexdigest()
 
     def _metric(self, result: str, layer: str | None = None) -> None:
         if self.metrics is not None:
