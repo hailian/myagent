@@ -414,6 +414,15 @@ async def kb_documents(state: StateDep, principal: PrincipalDep, kb: str | None 
     return {"documents": [d.public() for d in docs]}
 
 
+@kb_router.post("/reembed")
+async def kb_reembed(state: StateDep, principal: PrincipalDep, kb: str | None = None):
+    """按当前 embedding 模型原地重嵌入维度不匹配的知识块（模型切换后的迁移）。"""
+    require(principal, "kb:write")
+    report = await state.services.knowledge.reembed_mismatched(kb=kb, principal=principal)
+    await state.store.audit(actor=principal.subject, action="kb.reembed", outcome="ok", detail=report)
+    return {"report": report}
+
+
 @kb_router.delete("/documents/{document_id}")
 async def kb_delete(document_id: str, state: StateDep, principal: PrincipalDep):
     require(principal, "kb:write")

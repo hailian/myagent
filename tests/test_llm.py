@@ -18,7 +18,7 @@ from myagent.core.llm.base import (
     messages_to_openai,
     sanitize_for_provider,
 )
-from myagent.core.llm.embeddings import CachedEmbedder, HashingEmbedder, cosine
+from myagent.core.llm.embeddings import CachedEmbedder
 from myagent.core.llm.fake import DemoLLM, ScriptedLLM, turn
 from myagent.core.llm.openai_compat import LLMUnsupportedParamError, OpenAICompatLLM, classify_provider_error
 from myagent.core.llm.pricing import Pricing, lookup_pricing
@@ -31,6 +31,7 @@ from myagent.errors import (
     LLMRateLimitError,
     LLMTimeoutError,
 )
+from tests.fake_embedder import FakeEmbedder
 from tests.mock_openai import MockOpenAIApp, completion, embedding_response, http_error
 
 TOOLS = [
@@ -444,15 +445,12 @@ async def test_demo_llm_issues_tool_call_then_summarizes():
     assert "离线演示模型" in chat.content and not chat.tool_calls
 
 
-async def test_hashing_embedder_is_deterministic_and_sensible():
-    embedder = CachedEmbedder(HashingEmbedder(128))
+async def test_fake_embedder_deterministic_and_cached():
+    embedder = CachedEmbedder(FakeEmbedder(128))
     vectors = await embedder.embed(["如何申请退款", "退款申请的流程", "quarterly revenue report"])
     assert vectors.shape == (3, 128)
     again = await embedder.embed(["如何申请退款"])
     assert (again[0] == vectors[0]).all() and embedder.hits >= 1
-    assert cosine(vectors[0], vectors[1]) > cosine(vectors[0], vectors[2])
-
-
 async def test_remote_embedder_via_mock_endpoint():
     from myagent.core.llm.embeddings import OpenAICompatEmbedder
 

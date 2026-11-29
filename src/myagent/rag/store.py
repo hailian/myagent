@@ -167,6 +167,25 @@ class VectorStore:
         self._conn.commit()
         return len(chunks)
 
+    def update_embedding(self, chunk_id: str, embedding: np.ndarray) -> None:
+        """In-place vector refresh (re-embed migration, keeps text/index intact)."""
+        self._conn.execute(
+            "UPDATE chunks SET embedding = ? WHERE id = ?",
+            (embedding.astype(np.float32).tobytes(), chunk_id),
+        )
+        self._conn.commit()
+
+    def dim_histogram(self, kb: str | None = None) -> dict[int, int]:
+        """Vector byte-size histogram — dims*4 per chunk (0 = chunk without vector)."""
+        query = "SELECT length(embedding), COUNT(*) FROM chunks"
+        params: tuple = ()
+        if kb:
+            query += " WHERE kb = ?"
+            params = (kb,)
+        query += " GROUP BY length(embedding)"
+        rows = self._conn.execute(query, params).fetchall()
+        return {int(row[0] or 0) // 4: int(row[1]) for row in rows}
+
     def all_chunks(self, kb: str | None = None) -> list[StoredChunk]:
         if kb:
             rows = self._conn.execute(

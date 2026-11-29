@@ -98,7 +98,7 @@ class RoutingSettings(BaseModel):
 
 
 class EmbeddingSettings(BaseModel):
-    provider: Literal["auto", "openai", "hash", "fastembed"] = "auto"
+    provider: Literal["auto", "openai", "fastembed"] = "auto"
     model: str = "text-embedding-3-small"
     api_key: str | None = None
     base_url: str | None = None
@@ -302,7 +302,7 @@ class Settings(BaseSettings):
         # Only use a remote embedding API when it was configured explicitly;
         # chat endpoints (DeepSeek, GLM...) generally do not serve /embeddings.
         configured = bool(self.embeddings.model_fields_set & {"api_key", "base_url"})
-        return "openai" if configured and not self.offline else "hash"
+        return "openai" if configured and not self.offline else "fastembed"
 
     def resolve_model_specs(self) -> dict[str, ModelSpec]:
         """Model table used by the router: explicit ``models`` or the single ``llm`` config."""

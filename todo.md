@@ -5,7 +5,7 @@
 
 ## 已完成概览
 
-- LLM 层：OpenAI 兼容流式 Provider、重试/熔断/降级链、模型路由、Embedding（fastembed 本地 BGE / hash / openai 可切换）
+- LLM 层：OpenAI 兼容流式 Provider、重试/熔断/降级链、模型路由、Embedding（fastembed 本地 BGE / openai 可切换，hash 方案已移除）
 - Agent 内核：ReAct / Plan-and-Execute / Supervisor(Handoff) 三种循环，Runner 支持 SSE 事件流、人工审批暂停恢复、预算硬约束、协作取消
 - 工具层：RBAC + 风险分级审批门、SSRF 防护 HTTP、沙箱内文件工具、进程隔离 Python 沙箱、只读 SQL、业务工具、MCP 双向桥
 - RAG：多格式解析（含扫描版 PDF 自动 OCR）、结构感知分块、混合检索（BM25+向量 RRF）、LLM 重排、引用溯源

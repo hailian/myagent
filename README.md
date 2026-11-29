@@ -133,6 +133,6 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 - 扫描版 PDF 的 OCR 依赖官方 PP-OCRv6 small ONNX 权重（首次使用自动从 hf-mirror 下载到 `data/models/ppocrv6/`，约 30MB）；纯图片型手写字/艺术字识别精度有限
 
 - token 计数为启发式估算（无本地 tokenizer）；接真实模型时以 usage 字段为准
-- 语义缓存阈值针对真实 embedding 调优（0.93）；离线 hash embedding 下建议关闭 `CACHE__SEMANTIC_ENABLED`
+- 语义缓存阈值针对真实 embedding 调优（0.93）；fastembed 本地 BGE 下同样建议先离线验证命中质量
 - 定价表为快照，可用 `MYAGENT_MODELS` 覆盖
 - 沙箱是进程级隔离，多租户强对抗场景需容器级隔离

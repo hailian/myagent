@@ -249,6 +249,52 @@ class KnowledgeService:
         return await _to_thread(_kbs)
 
     # ───────────────────────── admin ─────────────────────────
+    async def reembed_mismatched(
+        self,
+        *,
+        kb: str | None = None,
+        batch_size: int = 32,
+        principal: Principal | None = None,
+    ) -> dict[str, Any]:
+        """Re-embed chunks whose vector dimension differs from the current model.
+
+        切换 embedding 模型后旧向量维度不匹配（检索时会按维度过滤、静默降级
+        BM25），本方法用块内已存的文本原地重算向量——分块结构与 BM25 索引
+        保持不变，源文档无需重新解析。
+        """
+        self._require_write(principal)
+        dims = await _to_thread(self.store.dim_histogram, kb)
+        probe = (await self.embedder.embed(["dimension probe"]))[0]
+        current_dim = int(probe.shape[0])
+        mismatched_bytes = sum(count for dim, count in dims.items() if dim != 0 and dim != current_dim)
+        report: dict[str, Any] = {
+            "current_dim": current_dim,
+            "dim_histogram": dims,
+            "mismatched": mismatched_bytes,
+            "re_embedded": 0,
+            "kbs": sorted(await self._all_kbs()) if kb is None else [kb],
+        }
+        if mismatched_bytes == 0:
+            return report
+        chunks: list[StoredChunk] = []
+        for name in report["kbs"]:
+            for chunk in await _to_thread(self.store.all_chunks, name):
+                emb = chunk.embedding
+                if emb is not None and int(emb.shape[0]) != current_dim:
+                    chunks.append(chunk)
+        for start in range(0, len(chunks), batch_size):
+            batch = chunks[start : start + batch_size]
+            vectors = await self.embedder.embed([chunk.text for chunk in batch])
+            for chunk, vector in zip(batch, vectors, strict=False):
+                await _to_thread(self.store.update_embedding, chunk.id, vector)
+            report["re_embedded"] += len(batch)
+        if self.metrics is not None:
+            self.metrics.incr("kb_reembed_total", {"dim": current_dim}, report["re_embedded"])
+        return report
+
+    async def list_chunks(self, kb: str | None = None) -> list[StoredChunk]:
+        return await _to_thread(self.store.all_chunks, kb)
+
     async def list_documents(self, kb: str | None = None) -> list[Document]:
         return await _to_thread(self.store.list_documents, kb)
 

@@ -129,6 +129,27 @@ async def cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+async def cmd_reembed(args: argparse.Namespace, settings: Settings) -> int:
+    """Re-embed chunks whose vectors come from a different embedding model."""
+    from .security.permissions import Principal
+
+    state = _build_state(settings)
+    knowledge = state.services.knowledge
+    report = await knowledge.reembed_mismatched(
+        kb=args.kb if args.kb != "all" else None,
+        principal=Principal.from_roles("cli", ["editor"]),
+    )
+    print(f"当前 embedding 维度: {report['current_dim']}")
+    print(f"各维度块数: {report['dim_histogram']}")
+    if report["mismatched"] == 0:
+        print("没有维度不匹配的块，无需迁移。")
+        await state.services.aclose()
+        return 0
+    print(f"已重嵌入 {report['re_embedded']}/{report['mismatched']} 个块（知识库: {', '.join(report['kbs'])}）")
+    await state.services.aclose()
+    return 0
+
+
 async def cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
     from .evals.dataset import EvalDataset
     from .evals.metrics import LLMJudge
@@ -245,6 +266,10 @@ def build_parser() -> argparse.ArgumentParser:
     eval_cmd.add_argument("--judge", action="store_true", help="启用 LLM 评审（需要真实模型）")
     eval_cmd.add_argument("--output", default=None, help="report JSON output path")
     eval_cmd.set_defaults(func=cmd_eval)
+
+    reembed = sub.add_parser("kb-reembed", help="按当前 embedding 模型重嵌入维度不匹配的知识块")
+    reembed.add_argument("--kb", default="all", help="仅处理指定知识库（默认全部）")
+    reembed.set_defaults(func=cmd_reembed)
 
     mcp = sub.add_parser("mcp", help="MCP 集成")
     mcp_sub = mcp.add_subparsers(dest="mcp_command", required=True)

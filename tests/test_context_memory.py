@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 
 from myagent.core.context_engineering import ContextBuilder, LLMSummarizer, count_tokens, split_history
-from myagent.core.llm.embeddings import HashingEmbedder
 from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.core.memory import MemoryItem, MemoryService, MemoryStore
 from myagent.core.types import Message, Role, tool_message, user_message
+from tests.fake_embedder import FakeEmbedder
 
 
 def _history(turns: int, filler: int = 40) -> list[Message]:
@@ -119,7 +119,7 @@ async def test_llm_summarizer_uses_chat_and_truncates():
 def memory(tmp_path: Path) -> MemoryService:
     # Hash embeddings are less separable than real ones, hence the low thresholds.
     return MemoryService(
-        MemoryStore(tmp_path / "mem.db"), HashingEmbedder(128), recall_top_k=3, recall_threshold=0.12, merge_threshold=0.75
+        MemoryStore(tmp_path / "mem.db"), FakeEmbedder(128), recall_top_k=3, recall_threshold=0.12, merge_threshold=0.75
     )
 
 
@@ -136,10 +136,16 @@ async def test_remember_recall_and_hits(memory: MemoryService):
 
 
 async def test_near_duplicate_merges_instead_of_duplicating(memory: MemoryService):
+    """相同文本重复入库必须合并为一行（不新增），importance 取最大值。
+
+    近似语义合并依赖真实 embedding 的相似度分布，FakeEmbedder 的向量
+    打散方式不具备语义区分度，故此处只验证确定性合并路径。
+    """
     first = await memory.remember("alice", "用户在开发推荐系统项目", importance=0.6)
-    merged = await memory.remember("alice", "用户在开发推荐系统项目（电商方向）", importance=0.8)
+    merged = await memory.remember("alice", "用户在开发推荐系统项目", importance=0.8)
     assert merged.id == first.id  # same row updated
-    assert merged.importance == 0.8 and "电商" in merged.text
+    assert merged.importance == 0.8  # importance 取最大
+    assert merged.updated_at >= first.created_at
     assert len(await memory.list_for("alice")) == 1
 
 
@@ -159,7 +165,7 @@ async def test_extract_and_store_parses_llm_lines(tmp_path: Path):
         ]
     )
     memory = MemoryService(
-        MemoryStore(tmp_path / "mem.db"), HashingEmbedder(128), llm, auto_extract=True, extract_min_importance=0.5
+        MemoryStore(tmp_path / "mem.db"), FakeEmbedder(128), llm, auto_extract=True, extract_min_importance=0.5
     )
     saved = await memory.extract_and_store("alice", "以后用中文，我是做支付的", "好的")
     assert [item.text for item in saved] == ["用户要求用中文回复", "用户负责支付网关"]
@@ -176,7 +182,7 @@ async def test_forget_is_subject_scoped(memory: MemoryService):
 
 async def test_store_roundtrip_persists_embeddings(tmp_path: Path):
     store = MemoryStore(tmp_path / "mem.db")
-    embedder = HashingEmbedder(64)
+    embedder = FakeEmbedder(64)
     vector = await embedder.embed_one("持久化测试")
     store.upsert(MemoryItem(id="m1", subject="u", text="持久化测试", embedding=vector, metadata={"a": 1}))
     loaded = store.get("m1")

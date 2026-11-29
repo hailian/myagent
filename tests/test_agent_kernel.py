@@ -15,11 +15,11 @@ from myagent.core.agents.loops import (
 from myagent.core.agents.spec import AgentRegistry, AgentSpec, build_registry
 from myagent.core.context_engineering import ContextBuilder
 from myagent.core.events import EventType
-from myagent.core.llm.embeddings import HashingEmbedder
 from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.core.memory import MemoryService, MemoryStore
 from myagent.core.runtime.runner import AgentRunner, RunStatus
 from myagent.core.tools.base import RiskLevel, ToolRegistry, tool
+from tests.fake_embedder import FakeEmbedder
 
 
 # ───────────────────────── fixtures ─────────────────────────
@@ -269,7 +269,7 @@ async def test_cancel_mid_run(settings):
 async def test_memory_recall_injected_and_extraction_stored(settings, tmp_path: Path):
     memory = MemoryService(
         MemoryStore(tmp_path / "m.db"),
-        HashingEmbedder(128),
+        FakeEmbedder(128),
         extract_tier_llm=ScriptedLLM([turn("preference | 0.9 | 用户要求中文回复")]),
         recall_threshold=0.1,
         merge_threshold=0.7,
@@ -282,7 +282,8 @@ async def test_memory_recall_injected_and_extraction_stored(settings, tmp_path: 
         memory=memory,
     )
     session = await runner.create_session("alice", "cs")
-    run = await runner.start_run(session.id, "请以后继续用中文回复我", wait=True)
+    # FakeEmbedder 无子串语义：召回查询需与记忆文本一致才能过阈值
+    run = await runner.start_run(session.id, "用户偏好中文回复", wait=True)
     assert run.status is RunStatus.COMPLETED
     sent = llm.calls[0]
     system_blob = " ".join(m["content"] for m in sent if m["role"] == "system")

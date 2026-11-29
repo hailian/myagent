@@ -1,14 +1,14 @@
 """Embedding providers behind one small interface.
 
-``OpenAICompatEmbedder`` talks to any ``/v1/embeddings`` endpoint; the
-``HashingEmbedder`` is a dependency-free, deterministic fallback (signed feature
-hashing of word / CJK-bi-gram features) so RAG and semantic memory work offline.
+``FastEmbedEmbedder`` runs official BGE ONNX models locally (no torch, no
+paddle); ``OpenAICompatEmbedder`` talks to any ``/v1/embeddings`` endpoint.
+Both are wrapped by ``CachedEmbedder`` (LRU + TTL) at build time.
 """
 
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import os
 import re
 from collections import OrderedDict
 from collections.abc import Sequence
@@ -39,48 +39,6 @@ class Embedder:
         return (await self.embed([text]))[0]
 
 
-class HashingEmbedder(Embedder):
-    """Deterministic offline embeddings.
-
-    Each word / Chinese character bi-gram is hashed into ``seeds`` signed
-    buckets of a ``dim``-wide vector; the result is L2-normalised, so cosine
-    similarity approximates n-gram overlap (a cheap Jaccard).
-    """
-
-    def __init__(self, dim: int = 256, *, seeds: Sequence[int] = (1, 7, 13)) -> None:
-        if dim < 16:
-            raise ValueError("embedding dim must be >= 16")
-        self.name = f"hash-{dim}"
-        self.dim = dim
-        self.seeds = tuple(seeds)
-
-    @staticmethod
-    def _features(text: str) -> list[str]:
-        lowered = text.lower()
-        features = ["w:" + word for word in _WORD_RE.findall(lowered)]
-        for run in _CJK_RUN_RE.findall(lowered):
-            if len(run) == 1:
-                features.append("c:" + run)
-            features.extend("c:" + run[i : i + 2] for i in range(len(run) - 1))
-        return features
-
-    def embed_sync(self, texts: Sequence[str]) -> np.ndarray:
-        vectors = np.zeros((len(texts), self.dim), dtype=np.float32)
-        for row, text in enumerate(texts):
-            vector = vectors[row]
-            for feature in self._features(text or " "):
-                for seed in self.seeds:
-                    digest = hashlib.blake2b(f"{seed}:{feature}".encode(), digest_size=8).digest()
-                    hashed = int.from_bytes(digest, "big")
-                    vector[hashed % self.dim] += 1.0 if hashed >> 63 else -1.0
-        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        return (vectors / norms).astype(np.float32)
-
-    async def embed(self, texts: Sequence[str]) -> np.ndarray:
-        return await asyncio.to_thread(self.embed_sync, list(texts))
-
-
 class FastEmbedEmbedder(Embedder):
     """Local embeddings via fastembed (ONNX, no torch).
 
@@ -91,6 +49,8 @@ class FastEmbedEmbedder(Embedder):
     """
 
     def __init__(self, model: str = "BAAI/bge-small-zh-v1.5", *, cache_dir: str | None = None, max_length: int = 512) -> None:
+        # huggingface.co 直连常不可达；仅当用户未显式配置时才默认镜像
+        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
         self.model_name = model
         self.name = f"fastembed:{model.split('/')[-1]}"
         self._cache_dir = cache_dir
@@ -230,12 +190,10 @@ class CachedEmbedder(Embedder):
 def build_embedder(settings: Any, metrics: Any | None = None) -> Embedder:
     """Build the configured embedder from :class:`myagent.config.Settings`."""
     cfg = settings.embeddings
-    if settings.embedding_provider == "hash":
-        return CachedEmbedder(HashingEmbedder(cfg.dim), max_entries=cfg.cache_size, metrics=metrics)
     if settings.embedding_provider == "fastembed":
         local = FastEmbedEmbedder(
             cfg.model if cfg.model != "text-embedding-3-small" else "BAAI/bge-small-zh-v1.5",
-            cache_dir=str(Path(settings.data_dir) / "models"),
+            cache_dir=str(Path("data") / "models"),  # 相对 cwd，与运行时数据目录一致
         )
         return CachedEmbedder(local, max_entries=cfg.cache_size, metrics=metrics)
     api_key = cfg.api_key or settings.llm.api_key

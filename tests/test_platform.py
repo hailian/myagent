@@ -7,12 +7,12 @@ import json
 from myagent.core.cache import SemanticCache
 from myagent.core.events import EventEmitter
 from myagent.core.guardrails import Guardrail
-from myagent.core.llm.embeddings import HashingEmbedder
 from myagent.core.runtime.runner import RunRecord, RunStatus
 from myagent.core.types import Message, Role, ToolCall, tool_message, user_message
 from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
 from myagent.observability.metrics import Metrics, NullMetrics
 from myagent.observability.tracing import TraceRecorder
+from tests.fake_embedder import FakeEmbedder
 
 
 # ───────────────────────── metrics ─────────────────────────
@@ -97,7 +97,7 @@ def test_guardrail_masks_pii_and_truncates_output():
 
 # ───────────────────────── semantic cache ─────────────────────────
 async def test_cache_exact_hit_and_miss():
-    cache = SemanticCache(HashingEmbedder(64), semantic_enabled=False)
+    cache = SemanticCache(FakeEmbedder(64), semantic_enabled=False)
     assert await cache.get("cs", "退货政策是什么") is None
     await cache.put("cs", "退货政策是什么", "7 天无理由退货", metadata={"agent": "cs"})
     hit = await cache.get("cs", "退货政策是什么")
@@ -107,7 +107,7 @@ async def test_cache_exact_hit_and_miss():
 
 
 async def test_cache_semantic_hit_above_threshold():
-    cache = SemanticCache(HashingEmbedder(128), semantic_enabled=True, semantic_threshold=0.999, ttl_seconds=600)
+    cache = SemanticCache(FakeEmbedder(128), semantic_enabled=True, semantic_threshold=0.999, ttl_seconds=600)
     await cache.put("cs", "退货政策是什么", "7 天无理由退货")
     identical = await cache.get("cs", "退货政策是什么 ")  # normalized → same hash → exact hit
     assert identical is not None
