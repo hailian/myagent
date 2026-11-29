@@ -63,7 +63,11 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "-q"
-filterwarnings = ["ignore::DeprecationWarning"]
+filterwarnings = [
+    # 仅忽略 jieba→pkg_resources 的废弃提示（第三方，等上游迁移后移除）；
+    # 其余 DeprecationWarning 保持可见，避免掩盖依赖库的废弃信号。
+    "ignore:pkg_resources is deprecated as an API.*:DeprecationWarning",
+]
 
 [tool.ruff]
 line-length = 130
