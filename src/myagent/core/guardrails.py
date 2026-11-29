@@ -89,18 +89,24 @@ class Guardrail:
         return GuardrailVerdict(True, sanitized=text)
 
     def check_output(self, text: str) -> GuardrailVerdict:
+        # 截断/脱敏只做"软修复"，不得短路 block 规则（list.md 中-13：原两处提前
+        # return 让命中 block 规则的内容以 allowed 放行）
+        note: tuple[str, str] | None = None
         if len(text) > self.max_output_chars:
             text = text[: self.max_output_chars] + "\n…[输出超长已截断]"
-            return GuardrailVerdict(True, rule="output_truncated", message="输出超过长度上限，已截断", sanitized=text)
+            note = ("output_truncated", "输出超过长度上限，已截断")
         if self.mask_pii_in_output:
             masked = redact_text(text)
             if masked != text:
-                return GuardrailVerdict(True, rule="pii_masked", message="输出中包含疑似敏感信息，已脱敏", sanitized=masked)
+                text = masked
+                note = ("pii_masked", "输出中包含疑似敏感信息，已脱敏")
         for rule in self.rules:
             if rule.scope != "both":
                 continue
             if rule.pattern.search(text):
                 return GuardrailVerdict(False, rule=rule.name, message=rule.message or f"触发规则 {rule.name}")
+        if note is not None:
+            return GuardrailVerdict(True, rule=note[0], message=note[1], sanitized=text)
         return GuardrailVerdict(True, sanitized=text)
 
 

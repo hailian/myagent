@@ -831,6 +831,9 @@ class AgentRunner:
         run.pending_call = None
         run.finished_at = time.time()
         emitter = EventEmitter(run.id)
+        # 终态事件要推给在等 SSE 流的订阅者（list.md 中-12：原 emitter 无任何
+        # sink，停车取消后 SSE 只能等 600s 空闲超时才断）
+        self._attach_fanout(emitter, run.id)
         # 重放历史事件再追加终态事件：seq 连续，SSE/持久化重放按原序看到取消
         for event in run.events:
             emitter.seq = max(emitter.seq, event.seq)

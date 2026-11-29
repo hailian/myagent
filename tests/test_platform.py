@@ -98,6 +98,20 @@ def test_guardrail_masks_pii_and_truncates_output():
     assert input_verdict.allowed is False and input_verdict.rule == "input_too_long"
 
 
+def test_guardrail_block_rules_run_after_truncation_and_masking():
+    """截断/PII 脱敏不得短路 block 规则（list.md 中-13）：原两处提前 return 让
+    命中 block 规则的内容以 allowed 放行。"""
+    guardrail = Guardrail(blocked_patterns=[("secret", r"内部密钥")])
+    # 含 PII + block 规则 → block（修复前：脱敏后放行）
+    verdict = guardrail.check_output("内部密钥是 13800138000，请查收。")
+    assert verdict.allowed is False and verdict.rule == "secret"
+    # 超长且 block 词在截断区内 → block（修复前：截断后放行）
+    assert guardrail.check_output("内部密钥" + "x" * 20_000).allowed is False
+    # 仅 PII → 仍脱敏放行（行为保持）
+    ok = guardrail.check_output("联系方式 13800138000。")
+    assert ok.allowed is True and ok.rule == "pii_masked"
+
+
 # ───────────────────────── semantic cache ─────────────────────────
 async def test_cache_exact_hit_and_miss():
     cache = SemanticCache(FakeEmbedder(64), semantic_enabled=False)

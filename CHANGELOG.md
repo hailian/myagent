@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- 输出护栏的截断/PII 脱敏不再短路 block 规则（list.md 中-13）：`check_output` 的超长截断与 PII 脱敏两处提前 return，让命中 block 规则的内容以 `allowed=True` 放行。现在软修复照做、block 规则照查——命中规则的输出仍被拦截，仅 PII/超长的正常输出行为不变。回归测试：PII+规则→block、超长+规则→block、仅 PII→脱敏放行。
+- 停车取消的终态事件推送给在等 SSE 的订阅者（list.md 中-12）：`_cancel_parked` 的新 emitter 无任何 sink——用户取消停车 run 后，控制台/SSE 流只能等 600s 空闲超时才断。现在 fanout 接线到取消 emitter（与高-5 的"先落库后通知"一致）。回归测试：订阅者能在取消后收到 `run.cancelled`。
 - 演示模型 tool_call id 跨请求唯一（list.md 中-16）：`DemoLLM.stream` 每个请求新建内部 ScriptedLLM、游标恒从 0 起——同一会话多步工具调用的 id 全是 `call_0_0`，前端按 call_id 配对工具卡、审计按 id 关联参数全部错乱。ScriptedLLM 新增 `call_no_offset`，DemoLLM 维持实例级递增偏移。回归测试：两次请求的 tool_call id 互不相同。
 - 启动孤儿收口开关化（list.md 高-10）：`reconcile_orphan_runs` 是全局收口，多 worker/多副本滚动发布会把**其他存活进程**正在跑的 run 误标 failed。新增 `MYAGENT_RECONCILE_RUNS_ON_STARTUP`（默认 true 不改变单副本行为），README 配置速查注明多副本必须置 false。
 - 熔断 half-open 探针被消费者取消后永久卡死（list.md 高-9）：探针在途时用户"停止"/断连，`record_success`/`record_failure` 都不会被调用，`_probing` 永不复位——该模型被永久跳过，单模型部署从此全部报 `no model available` 且无任何日志。`CircuitBreaker` 新增 `record_aborted()`（仅释放闸门、不计成功/失败），chat 与 stream 两条路径的消费者取消分支都调用它（stream 在 `finally` 里按 aborted 标记分派）。回归测试：breaker 级闸门释放 + ResilientLLM.stream 探针取消后再放行。

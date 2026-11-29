@@ -608,6 +608,33 @@ async def test_parked_cancel_claims_atomically(settings):
     assert (await runner.get_run(run.id)).status.value == "cancelled"
 
 
+async def test_parked_cancel_pushes_terminal_event_to_subscribers(settings):
+    """停车取消必须把 run.cancelled 推给在等的 SSE 订阅者（list.md 中-12）。
+
+    原 _cancel_parked 的新 emitter 无任何 sink——订阅者只能等 600s 空闲超时才断。
+    """
+    runner, llm = make_kernel(
+        [turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]), turn(content="好。")],
+        settings,
+        specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=3)],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款", wait=False)
+    run = await _wait_parked(runner, run.id)
+    queue = runner.subscribe(run.id)  # 模拟 SSE 订阅
+    try:
+        assert await runner.request_cancel(run.id) is True
+        types: list[str] = []
+        for _ in range(20):
+            event = await asyncio.wait_for(queue.get(), timeout=2.0)
+            types.append(event.type)
+            if event.type == "run.cancelled":
+                break
+        assert "run.cancelled" in types, f"订阅者应收到终态事件，实际 {types}"
+    finally:
+        runner.unsubscribe(run.id, queue)
+
+
 # ───────────────────────── plan-and-execute ─────────────────────────
 PLAN_JSON = json.dumps(
     {
