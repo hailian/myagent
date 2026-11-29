@@ -200,7 +200,7 @@ async def test_http_guard_blocks_private_networks(settings, monkeypatch):
 
 async def test_http_tool_round_trip(settings):
     """The tool itself (redirect handling, size caps) against a public-looking server."""
-    import httpx
+    import httpx2 as httpx  # 与 builtin 同款 HTTP 栈（API 兼容，monkeypatch 目标一致）
 
     calls: list[str] = []
 

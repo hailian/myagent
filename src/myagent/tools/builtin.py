@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import httpx
+import httpx2
 from pydantic import BaseModel
 
 from ..core.tools.base import RiskLevel, ToolAnnotations, ToolContext, ToolResult, tool
@@ -135,8 +135,8 @@ def check_host(host: str, allowed_hosts: list[str] | tuple[str, ...] = ()) -> No
             raise PermissionError(f"host '{host}' resolves to a non-public address ({ip}); blocked to prevent SSRF")
 
 
-def _split_url(url: str) -> httpx.URL:
-    parsed = httpx.URL(url)
+def _split_url(url: str) -> httpx2.URL:
+    parsed = httpx2.URL(url)
     if parsed.scheme not in ("http", "https") or not parsed.host:
         raise ValueError("only http(s) URLs are allowed")
     return parsed
@@ -169,7 +169,7 @@ async def http_request(
         request_headers.update(headers)
     if payload is not None:
         request_headers.setdefault("Content-Type", "application/json")
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+    async with httpx2.AsyncClient(timeout=timeout, follow_redirects=False) as client:
         target = _split_url(url)
         for _hop in range(4):  # manual redirects so every hop is re-checked
             await asyncio.to_thread(check_host, target.host, allowed)
@@ -214,7 +214,7 @@ class TavilySearchBackend(SearchBackend):
         self.timeout = timeout
 
     async def search(self, query: str, max_results: int = 5) -> list[SearchHit]:
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx2.AsyncClient(timeout=self.timeout) as client:
             response = await client.post(
                 "https://api.tavily.com/search",
                 json={"api_key": self.api_key, "query": query, "max_results": max_results, "include_answer": False},

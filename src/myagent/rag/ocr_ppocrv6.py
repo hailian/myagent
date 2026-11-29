@@ -51,11 +51,11 @@ _DESKEW_MAX_ANGLE = 15.0  # 大于此视为非扫描件（照片/海报），不
 
 
 def _download(url: str, target: Path) -> None:
-    import httpx
+    import httpx2  # HTTP 栈与 openai/mcp SDK 同款（httpx 不再是一等依赖）
 
     logger.info("downloading %s -> %s", url, target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with httpx.Client(timeout=300, follow_redirects=True) as client, client.stream("GET", url) as response:
+    with httpx2.Client(timeout=300, follow_redirects=True) as client, client.stream("GET", url) as response:
         response.raise_for_status()
         with target.open("wb") as handle:
             for chunk in response.iter_bytes(1024 * 256):
