@@ -67,6 +67,11 @@
 - evals 事件类型比较改用 `EventType.TOOL_CALL` 枚举——与 loops/runner 发射点同源（字符串字面量此前仅因 str-Enum 相等性碰巧成立）（52a46ef）。
 - 运行时资产随包分发：`prompts/agents.yaml` 与评测数据集进 wheel（hatch force-include 至 `myagent/assets/`）与 sdist；`utils.resolve_asset` 按 CWD 相对优先 → 包内副本兜底接线 state/routers/cli——此前 wheel 安装缺热加载资产与数据集，且 prompts 为纯 CWD 相对路径、非仓库根启动即静默缺失；临时 venv 实装验证（75bba97）。
 
+### Fixed（2026-11-29 真实模型回归）
+
+- LLM judge 单条 system 消息数组被 provider 拒绝：GLM 实测 400 "messages 参数非法"，真实模型下 judge 100% 失败而离线 `ScriptedLLM` 不校验消息形状故测试全绿——评审消息拆为 system（评分规则）+ user（待评内容），并补消息形状断言测试（097ed40）。
+- LLM judge `max_tokens=200` 被推理模型的思考 token 计入输出预算吃光，JSON 截断在半截（实测 `finish=length`，`content='{"score": 0.'`）评分丢失——提至 1024，完整输出仅 ~275 tok（5d3147b）。
+
 ### Security（2026-11-29 全库审计修复）
 
 - 沙箱网络隔离：`python_execute` 默认经 `unshare -r -n` 在独立网络命名空间运行（`MYAGENT_TOOLS__SANDBOX_ISOLATE_NET=auto/on/off`）——沙箱代码无法再绕过 SSRF 防护外联/访问云元数据；unshare 不可用降级告警（009119f）。
@@ -82,6 +87,7 @@
 - todo.md 整合全库审计发现 29 条（P1 安全 11 / P2 质量 12 / P3 1 / 技术债 5，条目附 文件:行 证据并标【实测】/【读码】）（84804a4），修复后逐条回勾（fd8b466、ba40916）。
 - README/AGENTS 与实现对齐：断线重放改为 `GET /runs/{id}/events?after_seq=N` 真实语义并删除 chat 不可达的 Last-Event-ID 分支；评测集如实为 JSON；追踪描述按实际（OTel run/tool span）；CLI 9 个子命令；demo 4 个场景；测试 12 文件 200+；PII 脱敏范围收窄；`make dev` 补齐全部 extras（05dbb8d）。
 - 外审②收尾：todo.md 增外审②区块 8 条（7 修 1 评估不改）、勾选修复后漏回勾的注释漂移条、发布完整性条残余收窄为仅 git tag；README 补 `MYAGENT_LLM__STREAM_IDLE_TIMEOUT`/`MYAGENT_OPS_PUBLIC` 配置速查、运维端点认证与资产随包分发说明，测试基线更新为 216 + 控制台 11；AGENTS 增 `web-test`/`web-lint` 命令与基线同步（12aa7e4）。
+- 真实模型回归：配置真实 GLM（glm-5.3-flash）后全链路实测——直连 chat/流式、SSE 真流式（毫秒级逐帧）、工具调用、审批停车（approval.required 实时帧）→ 同流批准恢复、业务守卫（金额不符拒退）、fastembed 检索、评测真实回归（smoke 3/3，customer_service 3/4，唯一失败项为 judge 对幻觉风险的合理严格判定）；LLM judge 校准完成（4/4 出分带理由，阈值联动正常），两个 judge 缺陷见上方 Fixed；todo.md 两项"需真实 API Key"条目闭环（12aa7e4 后续批次）。
 
 ## [0.1.0] - 2026-11-29
 

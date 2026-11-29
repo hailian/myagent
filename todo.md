@@ -11,7 +11,7 @@
 - 工具层：RBAC + 风险分级审批门、SSRF 防护 HTTP、沙箱内文件工具、进程隔离 Python 沙箱、只读 SQL、业务工具、MCP 双向桥
 - RAG：多格式解析（含扫描版 PDF 自动 OCR）、结构感知分块、混合检索（BM25+向量 RRF）、LLM 重排、引用溯源
 - 平台：FastAPI（SSE 对话/审批同流）、SQLAlchemy 异步仓储、审计脱敏、评测框架、Prometheus 指标、Trace、TS/React 控制台、CLI
-- 测试：216 离线测试全绿，lint 全绿（覆盖率门槛 78；本机 86.0%，CI 口径随可选依赖跳过略有漂移）；控制台另有 11 个 vitest 用例 + eslint
+- 测试：217 离线测试全绿，lint 全绿（覆盖率门槛 78；本机 86.0%，CI 口径随可选依赖跳过略有漂移）；控制台另有 11 个 vitest 用例 + eslint；2026-11-29 真实 GLM 回归通过（见 P2 评测扩展子项）
 
 ## P1 生产可用性
 
@@ -44,9 +44,9 @@
   - [x] det 输入尺寸按页面文字密度自适应（当前固定短边 736）
   - [x] 扫描件倾斜校正（deskew）提升检出率
 - [x] **评测扩展** —— 已完成：compare_reports 趋势对比 + GET /evals/{id}、/evals/compare + CLI eval-compare（71d951f）：
-  - [ ] customer_service 数据集接入真实模型回归（当前主要离线冒烟；离线无法完成，需真实 API Key + 网络）
+  - [x] customer_service 数据集接入真实模型回归 —— 已完成：真实 GLM（glm-5.3-flash coding 端点）跑通 4 用例 **3/4（75%）**，失败项为 judge 阈值判定（judge 对无来源核实的订单细节给 0.5 分<0.6，合理严格而非缺陷）；同日顺带实证全链路：工具调用（get_order/knowledge_search/create_ticket）、业务守卫（金额不符拒退——899 元申请被按实付 259 元纠正）、审批停车（approval.required **实时帧**推送）→ 批准 → process_refund 执行 → 带引用输出的退款确认；模型主动文本核对后才调 DANGEROUS 工具（好行为）；fastembed 本地 BGE 检索真实工作（异维历史块降级 BM25 警告符合设计）（2026-11-29）
   - [x] 评测历史趋势对比 —— 已完成：evals/metrics.py::compare_reports + GET /evals/compare + CLI eval-compare（71d951f，与父项同一提交，子项漏勾）
-  - [ ] LLM judge 在真实模型下跑通并校准阈值（当前仅离线验证解析逻辑；离线无法校准，需真实 API Key + 网络）
+  - [x] LLM judge 在真实模型下跑通并校准阈值 —— 已完成：回归抓出两个真实缺陷并修复——①单条 system 消息数组被 GLM 拒绝（实测 400 "messages 参数非法"）→ 拆 system（规则）+ user（待评内容）并补消息形状断言测试（097ed40）；②max_tokens=200 被推理模型的思考 token 吃光致 JSON 截断（实测 finish=length，content='{"score": 0.'）→ 提至 1024（完整输出仅 ~275 tok）（5d3147b）；修复后 4/4 用例出分（0.5/0.85/0.9/0.9）带理由、阈值 0.6 联动判定正常（2026-11-29）
 - [x] **控制台** —— 已完成：评测对比面板、会话重命名、历史工具卡片（02146c4）+ 历史消息工具卡片（assistant(tool_calls) 与 tool 结果按 call_id 合并成卡，success 随消息 metadata 持久化）+ 评测报告持久化（localStorage 保留上次报告 + 点击历史行回看任意一次报告）+ PDF 上传进度条（XHR onprogress）：
   - [x] 历史消息的工具调用卡片渲染（当前工具卡片仅流式阶段显示）
   - [x] 会话重命名入口（后端已有 PATCH，前端缺）
