@@ -1,4 +1,4 @@
-.PHONY: install dev test lint format run demo eval clean
+.PHONY: install dev test coverage lint format run demo eval clean
 
 PYTHON ?= .venv/bin/python
 
@@ -11,6 +11,9 @@ dev: ## 安装（含全部可选依赖）
 
 test: ## 全量测试（离线）
 	$(PYTHON) -m pytest tests/ -q
+
+coverage: ## 测试 + 覆盖率报告（基线见 todo.md 技术债备忘）
+	$(PYTHON) -m pytest tests/ --cov=myagent --cov-report=term-missing -q
 
 lint: ## 代码检查
 	$(PYTHON) -m ruff check src tests

@@ -45,7 +45,7 @@
 ## P3 锦上添花
 
 - [ ] Docker Compose 一键部署 + GitHub Actions CI（lint + 离线测试）
-- [ ] 覆盖率接入：pytest-cov 已在 dev extras 但未使用，加 `make coverage` 并记录基线数字（对 13k 行源码的实际覆盖程度目前不可见）
+- [x] 覆盖率接入 —— 已完成：`make coverage`（pytest-cov term-missing），基线 **83%**（7195 语句 / 1189 未覆盖）；低点 tools/business.py 46%、utils.py 54%、server/routers.py 73%，补测优先从这三处开始
 - [x] Redis 二级缓存 —— 已完成：SemanticCache 两级（内存 LRU → RedisCacheBackend，命中回填内存层，不可达静默降级内存；双副本共享往返 + 故障降级测试）（d903914）
 - [x] OTel 导出实测 —— 已完成：OTelBridge 注入式 exporter + 回溯时间戳导出；runner 终态事件流→span 导出接线（内存 exporter 端到端测试；f94de19）。真实 collector 对接仅差配置 endpoint
 - [x] Qdrant / pgvector 向量库后端 —— 已完成：QdrantVectorStore（local/remote 双模式，接口与 SQLite 版对齐）+ build_vector_store 工厂按 vector_store.backend 切换（905d6f4）；pgvector 待需要时扩展 —— 后续 pgvector 实现与验证需 PostgreSQL 实例
