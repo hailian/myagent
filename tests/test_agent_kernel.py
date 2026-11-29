@@ -370,6 +370,86 @@ async def test_knowledge_block_and_citations(settings):
     assert "退货政策" in " ".join(m["content"] for m in sent if m["role"] == "system")
 
 
+class _CountingKnowledge:
+    """记录 search 调用次数的知识库桩（召回次数回归测试用）。"""
+
+    calls = 0
+
+    async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+        _CountingKnowledge.calls += 1
+        return [
+            SimpleNamespace(
+                document_id="d1", title="政策", source="p.pdf", page=1, chunk_id="c1", score=0.9, content="七天无理由。"
+            )
+        ]
+
+
+async def test_react_recalls_knowledge_once_per_run(settings):
+    """召回提升到循环外：两步 ReAct 只检索一次、citations 与 RETRIEVAL 事件不重复（list.md 高-1）。
+
+    原实现把 memory/knowledge 召回放在 while 循环内——每步重复检索（可能含 LLM 重排），
+    citations 逐步重复追加成 N 份。
+    """
+    _CountingKnowledge.calls = 0
+    runner, llm = make_kernel(
+        [turn(tool_calls=[("get_order", {"order_id": "ORD1"})]), turn(content="订单已发货。")],
+        settings,
+        specs=[AgentSpec(name="kb", mode="react", use_knowledge=True, max_steps=3)],
+        knowledge=_CountingKnowledge(),
+    )
+    session = await runner.create_session("alice", "kb")
+    run = await runner.start_run(session.id, "查订单 ORD1", wait=True)
+    assert run.status is RunStatus.COMPLETED
+    assert _CountingKnowledge.calls == 1  # 两个模型步骤只召回一次
+    assert [c["index"] for c in run.citations] == [1]  # 不重复追加
+    retrieval_events = [e for e in run.events if e.type == EventType.RETRIEVAL.value]
+    assert len(retrieval_events) == 1
+
+
+async def test_knowledge_failure_is_logged_not_silent(settings, caplog):
+    """知识检索故障必须留痕：run 正常完成 + WARNING 日志（list.md 高-1，原裸 except 静默）。"""
+    from myagent.core.agents.loops import logger as loops_logger
+
+    class BrokenKnowledge:
+        async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+            raise RuntimeError("vector store down")
+
+    runner, llm = make_kernel(
+        [turn(content="直接回答。")],
+        settings,
+        specs=[AgentSpec(name="kb", mode="react", use_knowledge=True, max_steps=2)],
+        knowledge=BrokenKnowledge(),
+    )
+    session = await runner.create_session("alice", "kb")
+    with caplog.at_level("WARNING", logger=loops_logger.name):
+        run = await runner.start_run(session.id, "退货政策", wait=True)
+    assert run.status is RunStatus.COMPLETED  # 检索故障不阻断对话
+    assert any("knowledge search failed" in r.message for r in caplog.records)
+
+
+async def test_plan_execute_empty_progress_shows_placeholder(settings):
+    """空进度占位符"（无）"真实生效（list.md 高-1：原 `+ … or "（无）"` 因优先级恒不触发）。"""
+    runner, llm = make_kernel(
+        [
+            turn(content=PLAN_JSON),  # planner
+            turn(tool_calls=[("get_order", {"order_id": "ORD20240001"})]),  # 步骤 1 工具调用（此时 progress 为空）
+            turn(content="步骤1结果：订单已发货。"),  # 步骤 1 结果
+            turn(content="步骤2结果：环比增长 12%。"),  # 步骤 2 结果（prompt 里应已含步骤 1 的进度）
+            turn(content="最终结论：订单已发货，销售额环比增长 12%。"),  # synthesis
+        ],
+        settings,
+        specs=[AgentSpec(name="analyst", mode="plan_execute", max_steps=8)],
+    )
+    session = await runner.create_session("alice", "analyst")
+    run = await runner.start_run(session.id, "分析本月销售", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    step1_prompt = "\n".join(m["content"] for m in llm.calls[1] if m["role"] == "user")
+    assert "已完成步骤的结果：\n（无）" in step1_prompt
+    # 非空进度时正常拼接（兜底不误伤）
+    step2_prompt = "\n".join(m["content"] for m in llm.calls[3] if m["role"] == "user")
+    assert "步骤1结果：订单已发货。" in step2_prompt and "（无）" not in step2_prompt
+
+
 # ───────────────────────── plan-and-execute ─────────────────────────
 PLAN_JSON = json.dumps(
     {

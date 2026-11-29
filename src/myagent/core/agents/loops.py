@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,6 +30,8 @@ from ..llm.base import BaseLLM, ChatParams
 from ..llm.router import RouteHint
 from ..types import Message, Role, ToolCall, Usage, tool_message, user_message
 from .spec import PLAN_PROMPT, REPLAN_PROMPT, AgentSpec
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..context_engineering import ContextBuilder
@@ -252,6 +255,7 @@ class BaseLoop:
         try:
             return await self.services.memory.recall_block(subject, query)
         except Exception:  # noqa: BLE001 - memory is an enhancement, never a blocker
+            logger.warning("memory recall failed (subject=%s) — continuing without memory block", subject, exc_info=True)
             return ""
 
     async def knowledge_block(self, query: str, ctx: Any) -> tuple[str, list[dict[str, Any]]]:
@@ -259,7 +263,8 @@ class BaseLoop:
             return "", []
         try:
             hits = await self.services.knowledge.search(query, principal=ctx.principal, top_k=self.spec.knowledge_top_k)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 检索故障不阻断对话，但必须留痕（严格引用代理静默无知识作答曾无迹可循）
+            logger.warning("knowledge search failed (query=%.80s) — continuing without knowledge block", query, exc_info=True)
             return "", []
         if not hits:
             return "", []
@@ -299,13 +304,15 @@ class ReActLoop(BaseLoop):
         citations: list[dict[str, Any]] = []
         routed: str | None = None
         last_user = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
+        # 记忆/知识召回每 run 一次（list.md 高-1：原在 while 内每步重复——每步多一次
+        # 嵌入检索与知识检索（可能含 LLM 重排），citations 也被逐步重复追加成 N 份）
+        memory = await self.memory_block(subject, last_user)
+        knowledge, found = await self.knowledge_block(last_user, ctx)
+        citations.extend(found)
         while True:
             budget.check()
             step_no = budget.next_step()
             await self.events.emit(EventType.STEP_STARTED, {"step": step_no, "mode": "react"})
-            memory = await self.memory_block(subject, last_user)
-            knowledge, found = await self.knowledge_block(last_user, ctx)
-            citations.extend(found)
             messages, context_budget, new_summary = await self.services.context_builder.build(
                 system=self._system_messages(subject),
                 history=state.messages,
@@ -372,8 +379,8 @@ class PlanExecuteLoop(BaseLoop):
                 *state.messages[-4:],
                 user_message(
                     f"当前步骤 [{step['id']}] {step['title']}\n{step.get('detail', '')}\n\n已完成步骤的结果：\n"
-                    + "\n".join(p["result"] for p in progress)
-                    or "（无）"
+                    # 括号限定 or 的作用域：原写法 f-string 前缀恒非空，"（无）" 兜底永不触发
+                    + ("\n".join(p["result"] for p in progress) or "（无）")
                 ),
             ]
             try:

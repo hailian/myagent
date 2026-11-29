@@ -11,6 +11,7 @@
 
 ### Fixed
 
+- 循环层三项修复真正落地（list.md 高-1：todo.md 原勾选引用的 e1544b5 并不包含 loops.py，属虚假勾选）：ReAct 的记忆/知识召回提升到循环外——每 run 一次替代每步重复检索，citations 不再逐步重复追加；memory/knowledge 裸 except 补 WARNING 日志（检索故障留痕，"严格引用"代理静默无知识作答可排查）；plan_execute 步骤提示词的 `"（无）"` 空进度兜底修复运算符优先级（原 f-string 前缀恒非空，兜底永不触发）。回归测试：召回次数、故障日志、空进度占位符三例。
 - 客服退款链路加固（live-approval-259 事故复盘）：`process_refund` 新增必填 `confirmed_item` 参数（用户明确选定要退的商品名，不得代推断），与订单商品不符时确定性拒绝——「商品不一致」从提示词软约束升级为工具硬防线（通俗叫法按包含关系归一，兼容离线演示模型）；工具描述改为「调用即完成退款，不是提交申请」消除"调用后另有审批"的误读；客服 persona（agents.yaml 与内置默认）补商品不一致拒绝规则、确认语义与 confirmed_item 要求；评测集新增商品不一致拒绝用例；离线演示模型退款 intent 同步传商品词。真实模型回归实测：事故原话两轮均拒绝且不发起退款，商品一致后正常走审批。
 - 审计链两处失真修复：agent 循环内的 `tool.invoke` 审计改为只在真实执行（TOOL_RESULT）后落行——原实现订阅 TOOL_CALL，审批停车/被拒的调用从未执行却记成 ok，审批恢复还会让同一次执行落双行（审计表看似"先执行后审批"）；`run.approval` 审计先于执行落库并带上工具名与参数（原实现读 decide_approval 返回后已置空的 pending_call，tool 恒为 null）。
 - 启动孤儿收口只处理 running：`waiting_approval` 是合法停车（pending_call 与会话历史已持久化，可跨进程审批/取消），重启不再把它收口成 failed——此前进程重启会静默取消所有待审批 run；卡死的停车仍可显式取消。
