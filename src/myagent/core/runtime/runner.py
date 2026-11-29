@@ -356,6 +356,29 @@ class AgentRunner:
         finally:
             self._tasks.pop(run_id, None)
 
+    async def _persist_session(self, session: SessionRecord, state_messages: list[Any]) -> None:
+        """会话持久化（list.md 高-7）：以库内现行为基线按消息 id 合并，本 run 只追加新消息。
+
+        同会话并发 run（上限 3）原先在收尾时用各自的 state 快照整体替换会话历史
+        ——A 收尾抹掉 B 的消息、B 收尾再抹掉 A 的，静默丢历史。改为先读库内
+        最新消息，把 state 中库内没有的消息（本 run 的问答）追加到尾部：无并发
+        时与原行为完全一致，有并发时互不覆盖（顺序可能交错但不丢数据）。
+        """
+        try:
+            fresh = await self.store.get_session(session.id)
+        except Exception:  # noqa: BLE001 - 存储不可用时退回原行为，由 save_session 报错
+            fresh = None
+        if fresh is not None:
+            known = {m.id for m in fresh.messages}
+            merged = list(fresh.messages)
+            for message in state_messages:
+                if message.id not in known:
+                    merged.append(message)
+            session.messages = merged
+        else:
+            session.messages = list(state_messages)
+        await self.store.save_session(session)
+
     async def _execute(
         self, run: RunRecord, session: SessionRecord, loop: Any, spec: AgentSpec, principal: Principal, content: str
     ) -> None:
@@ -378,8 +401,7 @@ class AgentRunner:
                         role=Role.ASSISTANT, content=REFUSAL_MESSAGE, agent=spec.name, metadata={"guardrail": verdict.rule}
                     )
                     state.add(refusal)
-                    session.messages = state.messages
-                    await self.store.save_session(session)
+                    await self._persist_session(session, state.messages)
                     run.status = RunStatus.COMPLETED
                     run.output = refusal.content
                     run.usage = {**budget.usage.model_dump(), "steps": budget.steps, "tool_calls": 0, "tool_errors": 0}
@@ -388,9 +410,10 @@ class AgentRunner:
                     await loop.events.emit(
                         EventType.MESSAGE_COMPLETED, {"content": refusal.content, "citations": [], "blocked": True}
                     )
-                    await loop.events.emit(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
+                    staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
                     run.events = list(loop.events.events)
                     await self.store.update_run(run)
+                    await loop.events.flush(staged)
                     return
             cached = (
                 await self._cache_lookup(cache, spec.name, content, subject=subject) if cache is not None else None
@@ -403,8 +426,7 @@ class AgentRunner:
                     metadata={"cache": cached.metadata.get("layer", "exact"), **cached.metadata},
                 )
                 state.add(answer)
-                session.messages = state.messages
-                await self.store.save_session(session)
+                await self._persist_session(session, state.messages)
                 run.status = RunStatus.COMPLETED
                 run.output = answer.content
                 run.usage = {
@@ -417,9 +439,10 @@ class AgentRunner:
                 run.finished_at = time.time()
                 await loop.events.emit(EventType.CACHE_HIT, {"layer": cached.metadata.get("layer", "exact")})
                 await loop.events.emit(EventType.MESSAGE_COMPLETED, {"content": answer.content, "citations": [], "cached": True})
-                await loop.events.emit(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage, "cached": True})
+                staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage, "cached": True})
                 run.events = list(loop.events.events)
                 await self.store.update_run(run)
+                await loop.events.flush(staged)
                 return
             with bind(run_id=run.id, session_id=session.id, user_id=subject, agent=spec.name):
                 # Recall for memory happens inside the loop; extraction after it.
@@ -429,8 +452,7 @@ class AgentRunner:
             run.pending_call = exc.tool_call
             # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
             # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
-            session.messages = state.messages
-            await self.store.save_session(session)
+            await self._persist_session(session, state.messages)
             # Persist *before* fanning out: the client may POST its decision the
             # moment the event arrives, and the endpoint must already see the parked status.
             await self.store.update_run(run)
@@ -454,35 +476,40 @@ class AgentRunner:
                 run.status = RunStatus.CANCELLED
                 run.output = "(run cancelled)"
                 run.finished_at = time.time()
+                staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while parking"})
                 run.events = list(loop.events.events)
                 await self.store.update_run(run)
+                await loop.events.flush(staged)
                 return
             return
         except RunCancelled:
             run.status = RunStatus.CANCELLED
             run.output = "(run cancelled)"
             run.finished_at = time.time()
-            await loop.events.emit(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
+            staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
             run.events = list(loop.events.events)
             await self.store.update_run(run)
+            await loop.events.flush(staged)
             return
         except asyncio.CancelledError:
             run.status = RunStatus.CANCELLED
             run.output = "(run cancelled)"
             run.finished_at = time.time()
-            await loop.events.emit(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
+            staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
             run.events = list(loop.events.events)
             await self.store.update_run(run)
+            await loop.events.flush(staged)
             return
         except Exception as exc:  # noqa: BLE001 - any loop failure fails the run visibly
             run.status = RunStatus.FAILED
             run.error = f"{exc.__class__.__name__}: {exc}"
             run.finished_at = time.time()
-            await loop.events.emit(EventType.RUN_FAILED, {"error": run.error})
+            staged = loop.events.stage(EventType.RUN_FAILED, {"error": run.error})
             run.events = list(loop.events.events)
             with contextlib.suppress(Exception):
                 self._export_otel_spans(run, run.events)
             await self.store.update_run(run)
+            await loop.events.flush(staged)
             return
         await self._finalize_success(
             run=run,
@@ -537,11 +564,18 @@ class AgentRunner:
         }
         run.finished_at = time.time()
         # Persist the conversation (request already in history; add the answer).
-        session.messages = state.messages
         session.rolling_summary = state.rolling_summary
-        await self.store.save_session(session)
-        await self.store.update_run(run)  # terminal status visible before any event
-        await loop.events.emit(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
+        await self._persist_session(session, state.messages)
+        # 终态原子落库（list.md 高-5）：终态事件先与状态同一事务写入、持久化完成后
+        # 才推给订阅者。原实现先落状态、事件等记忆抽取/缓存写完再落——轮询客户端
+        # （examples/CLI）看到 completed 即退出并 aclose()，收尾任务被取消，事件永久
+        # 丢失；改成"emit 后再落库"又会让客户端在落库前收到终态帧。stage →
+        # update_run → flush 让"轮询看到终态即事件完整"与"收到终态帧即状态可见"
+        # 两个契约同时成立。
+        staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
+        run.events = list(loop.events.events)
+        await self.store.update_run(run)
+        await loop.events.flush(staged)
         # Auto-extract durable facts from this exchange (never blocks the answer).
         if self.memory is not None:
             with contextlib.suppress(Exception):
@@ -695,8 +729,7 @@ class AgentRunner:
             run.pending_call = exc.tool_call
             # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
             # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
-            session.messages = state.messages
-            await self.store.save_session(session)
+            await self._persist_session(session, state.messages)
             # Persist *before* fanning out: the client may POST its decision the
             # moment the event arrives, and the endpoint must already see the parked status.
             await self.store.update_run(run)
@@ -715,24 +748,29 @@ class AgentRunner:
         except RunCancelled:
             run.status = RunStatus.CANCELLED
             run.finished_at = time.time()
-            await loop.events.emit(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
+            staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
             run.events = list(loop.events.events)
             await self.store.update_run(run)
+            await loop.events.flush(staged)
             return
         except asyncio.CancelledError:
             run.status = RunStatus.CANCELLED
             run.finished_at = time.time()
-            await loop.events.emit(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
+            staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
             run.events = list(loop.events.events)
             await self.store.update_run(run)
+            await loop.events.flush(staged)
             return
         except Exception as exc:  # noqa: BLE001
             run.status = RunStatus.FAILED
             run.error = f"{exc.__class__.__name__}: {exc}"
             run.finished_at = time.time()
-            await loop.events.emit(EventType.RUN_FAILED, {"error": run.error})
+            staged = loop.events.stage(EventType.RUN_FAILED, {"error": run.error})
             run.events = list(loop.events.events)
+            with contextlib.suppress(Exception):
+                self._export_otel_spans(run, run.events)
             await self.store.update_run(run)
+            await loop.events.flush(staged)
             return
         await self._finalize_success(
             run=run,

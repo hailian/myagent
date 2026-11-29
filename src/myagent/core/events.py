@@ -88,22 +88,32 @@ class EventEmitter:
 
         return _unsubscribe
 
-    async def emit(self, type: EventType | str, data: dict[str, Any] | None = None, *, agent: str | None = None) -> AgentEvent:
+    def stage(self, type: EventType | str, data: dict[str, Any] | None = None, *, agent: str | None = None) -> AgentEvent:
+        """追加事件到内存序列但**不**通知订阅者（终态原子落库专用）。
+
+        终态事件需要与终态状态在同一笔事务里落库、落库完成后才推给订阅者：
+        直接 emit 会让客户端在落库前收到终态帧（GET /runs/{id} 还是旧状态），
+        先落状态后补事件又会让轮询客户端看到终态时事件尚未持久化。runner 对
+        终态事件改用 ``stage → update_run → flush`` 顺序，两个契约同时满足。
+        """
         self.seq += 1
-        event = AgentEvent(
-            type=str(type),
-            seq=self.seq,
-            run_id=self.run_id,
-            agent=agent,
-            data=data or {},
-        )
+        event = AgentEvent(type=str(type), seq=self.seq, run_id=self.run_id, agent=agent, data=data or {})
         self.events.append(event)
         if len(self.events) > self.keep:
             del self.events[: len(self.events) - self.keep]
-        for sink in list(self._sinks):
-            result = sink(event)
-            if result is not None and hasattr(result, "__await__"):
-                await result
+        return event
+
+    async def flush(self, *events: AgentEvent) -> None:
+        """把 stage 的事件按序通知所有订阅者（其对应状态此时应已持久化）。"""
+        for event in events:
+            for sink in list(self._sinks):
+                result = sink(event)
+                if result is not None and hasattr(result, "__await__"):
+                    await result
+
+    async def emit(self, type: EventType | str, data: dict[str, Any] | None = None, *, agent: str | None = None) -> AgentEvent:
+        event = self.stage(type, data, agent=agent)
+        await self.flush(event)
         return event
 
     def of_type(self, *types: str) -> list[AgentEvent]:

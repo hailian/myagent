@@ -11,6 +11,8 @@
 
 ### Fixed
 
+- run 终态原子持久化（list.md 高-5）：原实现先落状态、事件等记忆抽取/缓存写完再落——轮询客户端（examples/CLI demo）看到 completed 即退出并 `aclose()` 取消收尾任务，事件永久丢失（运行态库 50 个 run 中 5 个经审批的 completed run 无终结事件、9 个完全无事件）。`EventEmitter` 新增 `stage`/`flush`（`emit` 重构为二者组合），全部终态路径（成功/护栏拦截/缓存命中/失败/取消）改为 **stage → 状态与全部事件同一事务落库 → flush 通知订阅者**："轮询看到终态即事件完整"与"收到终态帧即状态可见"两个契约同时成立；停车窗口被取消的路径补发此前缺失的 `run.cancelled` 事件；审批恢复的失败路径补齐 OTel 导出。回归测试：终态落库必须携带 `run.completed`。
+- 同会话并发 run 不再互相覆盖历史（list.md 高-7）：原实现各 run 收尾用各自的 state 快照整体替换会话消息（A 收尾抹掉 B 的、B 收尾再抹掉 A 的），与"每会话并发 3 个 run"组合即静默丢历史。新增 `AgentRunner._persist_session`：以库内现行为基线按消息 id 合并、只追加本 run 新增消息——无并发时与原行为一致，有并发时互不覆盖（顺序可能交错但不丢数据）。回归测试：并发写入互不抹除、重复持久化不产生重复消息。
 - 流式路径的成本计价补齐（list.md 高-6）：`Usage.from_openai` 只填 token 不填 cost，而生产路径走流式——`max_cost_per_run` 成本预算对真实 Provider 恒不触发、`run.usage.cost` 与评测 `total_cost_usd` 恒 0（离线 `ScriptedLLM` 自带计价，测试全绿掩盖了缺陷）。现在 provider 流式 usage 落地时即按定价快照计价（`openai_compat.stream`），Provider 不回报 usage 的估算兜底路径同样计价（`loops.call_model`）。测试加强：流式断言从"外部计算正确"收紧为"usage 自带 cost"，新增估算兜底计价用例。
 - 混合检索的 BM25 词法腿接线（list.md 高-8）：KnowledgeService 构造 HybridRetriever 时从不传 `bm25`，检索的词法腿恒为空索引——"BM25+向量 RRF 融合"名存实亡、精确词（订单号/型号/错误码）无法命中、"异维块降级 BM25"实为彻底丢失。现在单库检索传每 KB 索引、跨库检索传全库合并视图（新增 `_ensure_all_index`，入库/删除同步维护）；顺带修复首次入库把新块 df 翻倍的双重 add。回归测试：异维块经词法腿召回、跨库合并视图、同标题替换与删除后的索引一致性。
 - 循环层三项修复真正落地（list.md 高-1：todo.md 原勾选引用的 e1544b5 并不包含 loops.py，属虚假勾选）：ReAct 的记忆/知识召回提升到循环外——每 run 一次替代每步重复检索，citations 不再逐步重复追加；memory/knowledge 裸 except 补 WARNING 日志（检索故障留痕，"严格引用"代理静默无知识作答可排查）；plan_execute 步骤提示词的 `"（无）"` 空进度兜底修复运算符优先级（原 f-string 前缀恒非空，兜底永不触发）。回归测试：召回次数、故障日志、空进度占位符三例。

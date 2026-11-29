@@ -469,6 +469,77 @@ async def test_usage_estimate_carries_cost(settings):
     assert run.usage["input_tokens"] > 0 and run.usage["output_tokens"] > 0
 
 
+async def test_terminal_persist_includes_events_atomically(settings):
+    """终态原子落库：completed 状态与 run.completed 事件同一笔写入（list.md 高-5）。
+
+    原实现先落状态、事件等记忆抽取/缓存完成后再落——轮询客户端（examples/CLI
+    demo）看到 completed 即退出并 aclose()，收尾任务被取消，事件永久丢失。
+    """
+    runner, llm = make_kernel(
+        [turn(content="回答。")],
+        settings,
+        specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=2)],
+    )
+    terminal_calls: list[tuple[str, list[str]]] = []
+    orig_update = runner.store.update_run
+
+    async def traced(record):
+        if record.status.value in ("completed", "failed", "cancelled"):
+            terminal_calls.append((record.status.value, [e.type for e in record.events]))
+        await orig_update(record)
+
+    runner.store.update_run = traced  # type: ignore[method-assign]
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "你好", wait=True)
+    assert run.status is RunStatus.COMPLETED
+    completed = [types for status, types in terminal_calls if status == "completed"]
+    assert completed, "至少一笔 completed 终态落库"
+    assert any("run.completed" in types for types in completed), (
+        f"第一笔 completed 落库就必须携带 run.completed 事件；实际 {completed}"
+    )
+    # 库内可立即取到完整事件（重放契约）
+    stored = await runner.store.get_run(run.id)
+    assert stored is not None and any(e.type == "run.completed" for e in stored.events)
+
+
+async def test_overlapping_runs_do_not_erase_each_other(settings):
+    """同会话并发 run 收尾按消息 id 合并，互不覆盖（list.md 高-7）。
+
+    原实现用各自 state 快照整体替换会话历史：A 收尾抹掉 B 的消息、B 收尾再抹掉 A 的。
+    """
+    from myagent.core.types import Message, Role, user_message
+
+    runner, llm = make_kernel(
+        [turn(content="A 的回答。")],
+        settings,
+        specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=2)],
+    )
+    session = await runner.create_session("alice", "cs")
+    # 模拟 run B 在 A 进行中追加了自己的消息（库内现行为基线）
+    fresh = await runner.store.get_session(session.id)
+    assert fresh is not None
+    b_user = user_message("B 的问题")
+    fresh.messages.append(b_user)
+    await runner.store.save_session(fresh)
+
+    # run A 收尾：state 只含自己的快照与问答（不含 B 的追加）
+    state_messages = [
+        Message(role=Role.USER, content="A 的问题", id="msg_a_user"),
+        Message(role=Role.ASSISTANT, content="A 的回答", id="msg_a_answer"),
+    ]
+    await runner._persist_session(session, state_messages)
+
+    stored = await runner.store.get_session(session.id)
+    assert stored is not None
+    contents = [m.content for m in stored.messages]
+    assert "B 的问题" in contents, "B 的消息被 A 的收尾抹掉"
+    assert "A 的回答" in contents, "A 的回答未落库"
+    # 无并发时行为不变：重复 persist 相同 state 不产生重复消息
+    await runner._persist_session(session, state_messages)
+    stored2 = await runner.store.get_session(session.id)
+    assert stored2 is not None and len(stored2.messages) == len(stored.messages)
+
+
 # ───────────────────────── plan-and-execute ─────────────────────────
 PLAN_JSON = json.dumps(
     {
