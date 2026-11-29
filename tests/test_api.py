@@ -384,3 +384,175 @@ async def test_run_replay_after_disconnect(client):
         await http.get(f"/api/v1/runs/{run_id}/events", headers=auth_headers(EDITOR_KEY), params={"after_seq": seqs[0]})
     ).json()
     assert all(e["seq"] > seqs[0] for e in partial["events"])
+
+
+# ───────────────────────── sessions: 404 / 归档 ─────────────────────────
+async def test_session_404_and_archive(client):
+    http, _state = client
+    for method, path, kwargs in (
+        ("get", "/api/v1/sessions/missing", {}),
+        ("patch", "/api/v1/sessions/missing", {"json": {"title": "x"}}),
+        ("delete", "/api/v1/sessions/missing", {}),
+    ):
+        response = await getattr(http, method)(path, headers=auth_headers(ADMIN_KEY), **kwargs)
+        assert response.status_code == 404, path
+    created = (await http.post("/api/v1/sessions", headers=auth_headers(EDITOR_KEY), json={"agent": "general"})).json()["session"]
+    archived = (
+        await http.patch(f"/api/v1/sessions/{created['id']}", headers=auth_headers(EDITOR_KEY), json={"archived": True})
+    ).json()
+    assert archived["session"]["archived"] is True
+    # 默认列表不含归档会话，include_archived 才返回
+    default_list = (await http.get("/api/v1/sessions", headers=auth_headers(EDITOR_KEY))).json()["sessions"]
+    assert all(s["id"] != created["id"] for s in default_list)
+    with_archived = (
+        await http.get("/api/v1/sessions", headers=auth_headers(EDITOR_KEY), params={"include_archived": True})
+    ).json()
+    assert any(s["id"] == created["id"] for s in with_archived["sessions"])
+
+
+# ───────────────────────── runs: 列表过滤 / 取消 / 404 ─────────────────────────
+async def _start_refund_and_wait_approval(http) -> tuple[str, str]:
+    """发起退款流并停在 approval.required，返回 (run_id, session_id)。"""
+    session = (await http.post("/api/v1/sessions", headers=auth_headers(EDITOR_KEY), json={"agent": "customer_service"})).json()[
+        "session"
+    ]
+    run_id = None
+    async with http.stream(
+        "POST",
+        "/api/v1/chat",
+        headers=auth_headers(EDITOR_KEY),
+        json={"content": "给订单 ORD20240002 退款 259 元", "session_id": session["id"]},
+    ) as response:
+        buffer = ""
+        async for chunk in response.aiter_text():
+            buffer += chunk
+            while "\n\n" in buffer:
+                block, buffer = buffer.split("\n\n", 1)
+                for line in block.splitlines():
+                    if line.startswith("id: "):
+                        run_id = line[4:].split(":")[0]
+                if "approval.required" in block:
+                    return run_id, session["id"]
+
+
+async def test_runs_listing_filter_and_missing_404(client):
+    http, _state = client
+    session = (await http.post("/api/v1/sessions", headers=auth_headers(EDITOR_KEY), json={"agent": "general"})).json()["session"]
+    await http.post("/api/v1/chat", headers=auth_headers(EDITOR_KEY), json={"content": "你好", "session_id": session["id"]})
+    runs = (await http.get("/api/v1/runs", headers=auth_headers(EDITOR_KEY), params={"session_id": session["id"]})).json()["runs"]
+    assert runs and all(r["session_id"] == session["id"] for r in runs)
+    for path in ("/api/v1/runs/missing", "/api/v1/runs/missing/events"):
+        assert (await http.get(path, headers=auth_headers(ADMIN_KEY))).status_code == 404
+    assert (await http.post("/api/v1/runs/missing/cancel", headers=auth_headers(ADMIN_KEY))).status_code == 404
+    assert (
+        await http.post("/api/v1/runs/missing/feedback", headers=auth_headers(ADMIN_KEY), json={"rating": 1})
+    ).status_code == 404
+
+
+async def test_cancel_run_waiting_for_approval(client):
+    """停车中的 run：取消端点如实返回 requested=false（任务已结束，取消标志当前不被消费）。
+
+    已知边界（见 todo 技术债）：_cancel_requested 只写不读，停车 run 只能
+    approve/deny 收场；这里钉住现状并验证审计与 slot 释放。
+    """
+    http, state = client
+    run_id, session_id = await _start_refund_and_wait_approval(http)
+    assert run_id, "应先收到 approval.required"
+    cancelled = await http.post(f"/api/v1/runs/{run_id}/cancel", headers=auth_headers(EDITOR_KEY))
+    assert cancelled.status_code == 200
+    assert cancelled.json()["requested"] is False  # 停车 run 无存活任务可取消
+    still = (await http.get(f"/api/v1/runs/{run_id}", headers=auth_headers(EDITOR_KEY))).json()["run"]
+    assert still["status"] == "waiting_approval"
+    audit = (await http.get("/api/v1/audit", headers=auth_headers(ADMIN_KEY), params={"action": "run.cancel"})).json()
+    assert any(r["resource"] == run_id for r in audit["records"])
+    # 收场仍需人工决定：deny 后 run 到终态，slot 释放可再次发起
+    denied = await http.post(
+        f"/api/v1/runs/{run_id}/approval", headers=auth_headers(EDITOR_KEY), json={"decision": "deny", "tool_call_id": None}
+    )
+    assert denied.status_code == 200
+    for _ in range(60):
+        run = (await http.get(f"/api/v1/runs/{run_id}", headers=auth_headers(EDITOR_KEY))).json()["run"]
+        if run["status"] in ("completed", "cancelled"):
+            break
+        await asyncio.sleep(0.5)
+    assert run["status"] == "completed", run.get("error")
+    again = await http.post(
+        "/api/v1/chat", headers=auth_headers(EDITOR_KEY), json={"content": "随便说点什么", "session_id": session_id}
+    )
+    assert again.status_code == 200
+
+
+# ───────────────────────── 平台信息 / 记忆 ─────────────────────────
+async def test_platform_info_and_memory_endpoints(client):
+    http, _state = client
+    agents = (await http.get("/api/v1/agents", headers=auth_headers(EDITOR_KEY))).json()["agents"]
+    names = {a["name"] for a in agents}
+    assert {"general", "customer_service"} <= names and all("mode" in a and "max_steps" in a for a in agents)
+    models = (await http.get("/api/v1/models", headers=auth_headers(EDITOR_KEY))).json()["models"]
+    assert models, "路由器应描述模型表"
+    memory = (await http.get("/api/v1/memory", headers=auth_headers(EDITOR_KEY))).json()
+    assert memory == {"items": []}  # 尚无记忆写入
+    missing = await http.delete("/api/v1/memory/none", headers=auth_headers(EDITOR_KEY))
+    assert missing.status_code == 404
+
+
+# ───────────────────────── KB：重嵌入 / 删除 404 / 上传上限 ─────────────────────────
+async def test_kb_reembed_delete_404_and_upload_size_cap(client):
+    http, _state = client
+    reembed = await http.post("/api/v1/kb/reembed", headers=auth_headers(EDITOR_KEY))
+    assert reembed.status_code == 200 and "report" in reembed.json()
+    missing = await http.delete("/api/v1/kb/documents/none", headers=auth_headers(EDITOR_KEY))
+    assert missing.status_code == 404
+    big = b"x" * (20 * 1024 * 1024 + 1)
+    too_large = await http.post(
+        "/api/v1/kb/ingest/file",
+        headers=auth_headers(EDITOR_KEY),
+        data={"kb": "support"},
+        files={"file": ("big.md", big, "text/markdown")},
+    )
+    assert too_large.status_code == 413
+
+
+# ───────────────────────── 评测：详情 / 对比 / 数据集 404 ─────────────────────────
+async def _run_one_eval(http, state) -> str:
+    dataset = {"name": "cmp", "cases": [{"id": "c1", "query": "帮我算 2+3", "agent": "general", "expected_contains": ["5"]}]}
+    path = Path(state.settings.examples_dir) / "cmp.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dataset, ensure_ascii=False), encoding="utf-8")
+    report = (await http.post("/api/v1/evals/run", headers=auth_headers(ADMIN_KEY), json={"dataset": "cmp"})).json()["report"]
+    assert report["cases"] == 1
+    return report["eval_id"]
+
+
+async def test_eval_results_compare_and_dataset_404(client):
+    http, state = client
+    first_id = await _run_one_eval(http, state)
+    second_id = await _run_one_eval(http, state)
+    results = (await http.get(f"/api/v1/evals/{first_id}", headers=auth_headers(ADMIN_KEY))).json()["results"]
+    assert len(results) == 1 and results[0]["case_id"] == "c1"
+    compare_resp = await http.get(
+        "/api/v1/evals/compare", headers=auth_headers(ADMIN_KEY), params={"current": second_id, "baseline": first_id}
+    )
+    assert compare_resp.status_code == 200, compare_resp.text
+    comparison = compare_resp.json()["comparison"]
+    assert comparison["current_eval_id"] == second_id and comparison["baseline_eval_id"] == first_id
+    assert comparison["pass_rate"]["current"] == comparison["pass_rate"]["baseline"]  # 同一数据集两次全过
+    assert comparison["pass_rate"]["delta"] == 0.0 and comparison["verdict"] == "unchanged"
+    assert comparison["transitions"]["still_passing"] == ["c1"]
+    assert (await http.post("/api/v1/evals/run", headers=auth_headers(ADMIN_KEY), json={"dataset": "nope"})).status_code == 404
+
+
+# ───────────────────────── 运维端点：审计清理 / 热加载 / MCP / 缓存 ─────────────────────────
+async def test_admin_ops_endpoints(client):
+    http, _state = client
+    purge = await http.post("/api/v1/audit/purge", headers=auth_headers(ADMIN_KEY))
+    assert purge.status_code == 200 and "report" in purge.json()
+    refreshed = await http.post("/api/v1/agents/refresh-assets", headers=auth_headers(ADMIN_KEY))
+    assert refreshed.status_code == 200 and "general" in refreshed.json()["agents"]
+    mcp = await http.get("/api/v1/mcp", headers=auth_headers(ADMIN_KEY))
+    assert mcp.status_code == 200 and mcp.json()["servers"] == []  # 未配置 MCP
+    assert (await http.post("/api/v1/mcp/nope/reload", headers=auth_headers(ADMIN_KEY))).status_code == 404
+    cache_stats = await http.get("/api/v1/cache", headers=auth_headers(ADMIN_KEY))
+    assert cache_stats.status_code == 200 and cache_stats.json()["cache"] is None  # 测试设置禁用缓存
+    invalidate = await http.post("/api/v1/cache/invalidate", headers=auth_headers(ADMIN_KEY))
+    assert invalidate.status_code == 200 and invalidate.json() == {"invalidated": 0}

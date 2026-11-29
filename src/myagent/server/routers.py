@@ -489,14 +489,8 @@ async def evals_list(state: StateDep, principal: PrincipalDep):
     return {"runs": await state.store.list_eval_runs()}
 
 
-@admin_router.get("/evals/{eval_id}")
-async def eval_results(eval_id: str, state: StateDep, principal: PrincipalDep):
-    require(principal, "eval:run")
-    if state.store is None:
-        return {"results": []}
-    return {"results": await state.store.get_eval_results(eval_id)}
-
-
+# 注意：/evals/compare 必须声明在 /evals/{eval_id} 之前，否则 "compare" 会被
+# 当作 eval_id 吞掉（路由遮蔽，对比端点不可达）。
 @admin_router.get("/evals/compare")
 async def evals_compare(
     state: StateDep,
@@ -529,6 +523,14 @@ async def evals_compare(
         }
 
     return {"comparison": compare_reports(fake_agg(current_results, current), fake_agg(baseline_results, baseline))}
+
+
+@admin_router.get("/evals/{eval_id}")
+async def eval_results(eval_id: str, state: StateDep, principal: PrincipalDep):
+    require(principal, "eval:run")
+    if state.store is None:
+        return {"results": []}
+    return {"results": await state.store.get_eval_results(eval_id)}
 
 
 @admin_router.get("/audit")
