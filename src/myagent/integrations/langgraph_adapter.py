@@ -82,7 +82,7 @@ class LangGraphReActAgent:
         last = state["messages"][-1]
         if not last.tool_calls:
             return {"tool_trace": state.get("tool_trace", [])}
-        ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
+        ctx = ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
         trace: list[dict[str, Any]] = []
         for call in last.tool_calls:
             result = await self.services.registry.invoke(call, ctx=ctx)
@@ -99,7 +99,7 @@ class LangGraphReActAgent:
     # ───────────────────────── public API ─────────────────────────
     async def run(self, user_input: str, *, approved: set[str] | None = None) -> dict[str, Any]:
         """Run to completion; returns the final message and telemetry."""
-        ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
+        ctx = ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
         ctx.approved = approved or set()
         started = time.perf_counter()
         final_state = await self.graph.ainvoke(
@@ -278,7 +278,6 @@ class LangGraphSupervisorAgent:
         decision = state.get("decision", {})
         items = [i for i in decision.get("fanout", []) if isinstance(i, dict) and str(i.get("agent", "")) in self.subagents]
         reports, handoffs = [], []
-        ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
 
         async def run_one(name: str, instruction: str) -> tuple[dict[str, Any], dict[str, Any]]:
             agent = LangGraphReActAgent(
