@@ -33,6 +33,21 @@
 - pyproject 显式声明 `httpx2`（MCP Streamable HTTP 传输与测试直用，此前仅为传递依赖）（82002c3）。
 - 可选依赖测试补 skipif：cv2×4 / opentelemetry-sdk / langgraph 未安装时跳过而非 ImportError——CI 不装 extras 也能全绿（0fd62d1）。
 
+### Added（2026-11-29 第二轮）
+
+- 审计链闭环：agent 循环内的工具调用（含审批后执行的 dangerous 调用）经事件 sink 落审计表（参数仓储侧脱敏）；对话发起审计 `chat.send`；周期审计清理任务 `MYAGENT_AUDIT__PURGE_INTERVAL_HOURS`（cab0967）。
+- 测试禁网机制：`make test-offline`（`MYAGENT_TEST_NET_BLOCK=1` 阻断非本机连接，下载尝试大声失败走离线回退）——黄金法则 1 由纪律变机制（e3f96e8）。
+
+### Fixed（2026-11-29 第二轮）
+
+- 审批恢复分支与首轮对齐：提取 `_finalize_success` 共享收尾——恢复路径此前缺输出护栏/PII 脱敏/记忆抽取/应答缓存/OTel；并行工具批内 safe 结果先落历史再停车并持久化会话，恢复不再丢结果（40b5f02）。
+- 限流与应答缓存的 Redis 调用经 `asyncio.to_thread` 离载，socket 往返不再阻塞事件循环；`SemanticCache.invalidate`/`check_general`/`check_chat` 改 async（49d1948）。
+- 循环层：memory/knowledge 裸 except 加日志（检索故障不再静默）；ReAct 记忆/知识召回提升到循环外（每 run 一次而非每步）；并行批内 safe 结果保留（40b5f02、e1544b5）。
+- 控制台加固：index/SPA 加 CSP/nosniff/Referrer-Policy；模型输出剔除外域 `<img>`/表单；`myagent serve` 入口日志格式尊重 `log_format`（JSON 此前永不生效）（e1544b5）。
+- 死代码与注释漂移清理：require_admin/kbIngestFile 移除；config.py PaddleOCR/minAreaRect、EmbeddingSettings.dim、metrics docstring、SSE 600s 语义注释修正（e1544b5）。
+- 测试套件卫生：熔断测试余量放大、matplotlib rcParams 自恢复 fixture、MCP clash 连接回收、`pass_rate >= 0.5` 收紧为 `== 1.0`（e1544b5）。
+- examples：五脚本轮询加 180s 上限；`.env.example` 嵌入 provider 改 auto（openai 直填绕过离线回退）（e1544b5）。
+
 ### Docs
 
 - todo.md 整合全库审计发现 29 条（P1 安全 11 / P2 质量 12 / P3 1 / 技术债 5，条目附 文件:行 证据并标【实测】/【读码】）（84804a4），修复后逐条回勾（fd8b466、ba40916）。
