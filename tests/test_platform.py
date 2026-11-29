@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import json
+
+import pytest
 
 from myagent.core.cache import SemanticCache
 from myagent.core.events import EventEmitter
@@ -134,6 +137,46 @@ async def test_cache_invalidate_by_agent():
 
 
 # ───────────────────────── database store ─────────────────────────
+def test_production_config_guardrails(tmp_path: Path):
+    """production 环境启动前的安全配置核查（逐项拒绝不安全组合）。"""
+    from myagent.config import Settings
+
+    def build(**overrides):
+        overrides.setdefault("data_dir", tmp_path / "pd")
+        return Settings(environment="production", _env_file=None, **overrides)
+
+    base = {"auth": {"api_keys": {"prod": {"key": "x" * 32, "subject": "prod", "roles": ["admin"]}}}}
+
+    # 默认 dev key 拒绝
+    with pytest.raises(ValueError, match="default API key"):
+        build()
+    # 弱 key 拒绝
+    with pytest.raises(ValueError, match="too weak"):
+        build(auth={"api_keys": {"prod": {"key": "test-weak-key", "subject": "prod", "roles": ["admin"]}}})
+    # 空配置拒绝
+    with pytest.raises(ValueError, match="at least one API key"):
+        build(auth={"api_keys": {}})
+    # debug 拒绝
+    with pytest.raises(ValueError, match="debug=true"):
+        build(debug=True, **base)
+    # CORS 全开放拒绝
+    with pytest.raises(ValueError, match="CORS"):
+        build(cors_origins=["*"], **base)
+    compliant_cors = {"cors_origins": ["https://console.example.com"]}
+    # 审计关闭拒绝
+    with pytest.raises(ValueError, match="audit disabled"):
+        build(audit={"enabled": False}, **compliant_cors, **base)
+    # 限流关闭拒绝
+    with pytest.raises(ValueError, match="rate limiting disabled"):
+        build(rate_limit={"enabled": False}, **compliant_cors, **base)
+    # 默认沙箱目录拒绝（data_dir 需保持默认值使 sandbox_dir 落在 data/sandbox）
+    with pytest.raises(ValueError, match="sandbox"):
+        build(data_dir=Path("data"), **compliant_cors, **base)
+    # 合规配置通过
+    ok = build(cors_origins=["https://console.example.com"], sandbox_dir=tmp_path / "sandbox", **base)
+    assert ok.environment == "production"
+
+
 async def test_database_store_sessions_runs_and_events(settings, tmp_path):
     settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'api.db'}"
     engine = make_engine(settings.database_url)

@@ -294,11 +294,38 @@ class Settings(BaseSettings):
             if spec.pricing is None:
                 spec.pricing = _lookup_pricing(spec.model)
         if self.environment == "production" and self.auth.enabled:
+            if not self.auth.api_keys:
+                raise ValueError("production requires at least one API key in MYAGENT_AUTH__API_KEYS")
             for name, spec in self.auth.api_keys.items():
                 if spec.key == _DEV_ADMIN_KEY:
                     raise ValueError(
                         f"refusing to start in production with the default API key '{name}'; set MYAGENT_AUTH__API_KEYS"
                     )
+            weak = [
+                name
+                for name, spec in self.auth.api_keys.items()
+                if len(spec.key) < 16 or spec.key.lower().startswith(("test", "change", "dev", "secret"))
+            ]
+            if weak:
+                raise ValueError(
+                    f"production API keys too weak（需 ≥16 字符且不以 test/change/dev/secret 开头）: {', '.join(weak)}"
+                )
+            if self.debug:
+                raise ValueError("refusing to start in production with debug=true")
+            if "*" in self.cors_origins:
+                raise ValueError(
+                    "refusing to start in production with CORS allow-all; "
+                    "set MYAGENT_CORS_ORIGINS to an explicit origin list"
+                )
+            if self.audit.enabled is False:
+                raise ValueError("refusing to start in production with audit disabled (compliance requirement)")
+            if self.rate_limit.enabled is False:
+                raise ValueError("refusing to start in production with rate limiting disabled")
+            if self.sandbox_dir == Path("data/sandbox"):
+                raise ValueError(
+                    "refusing to start in production with the default sandbox directory; "
+                    "set MYAGENT_SANDBOX_DIR to a dedicated volume path"
+                )
         return self
 
     # ───────────────────────── derived values ─────────────────────────
