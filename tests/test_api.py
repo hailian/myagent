@@ -449,6 +449,43 @@ async def test_runs_listing_filter_and_missing_404(client):
     ).status_code == 404
 
 
+async def test_cancel_run_during_parking_window(client, monkeypatch):
+    """取消落在停车写入窗口：run 终态化为 cancelled，而不是永久卡 waiting_approval。
+
+    曾是一个真实缺陷：CancelledError 在 except ApprovalRequired 块内上抛时
+    同层 handler 接不住，任务带异常死亡，DB 停在 waiting_approval——并发
+    slot 泄漏，同会话累计 3 次即被永久 429。这里拖慢第二次停车写入，让取消
+    必定落在窗口内。
+    """
+    http, state = client
+    runner = state.runner
+    original_update = runner.store.update_run
+    parking_writes = {"n": 0}
+
+    async def slow_parking_update(record):
+        parking_writes["n"] += 1
+        if parking_writes["n"] == 2:  # 该 run 的第二次 update_run = 停车收尾写入
+            await asyncio.sleep(0.5)
+        return await original_update(record)
+
+    monkeypatch.setattr(runner.store, "update_run", slow_parking_update)
+    run_id, session_id = await _start_refund_and_wait_approval(http)
+    assert run_id, "应先收到 approval.required"
+    cancelled = await http.post(f"/api/v1/runs/{run_id}/cancel", headers=auth_headers(EDITOR_KEY))
+    assert cancelled.status_code == 200 and cancelled.json()["requested"] is True
+    for _ in range(40):
+        run = (await http.get(f"/api/v1/runs/{run_id}", headers=auth_headers(EDITOR_KEY))).json()["run"]
+        if run["status"] == "cancelled":
+            break
+        await asyncio.sleep(0.25)
+    assert run["status"] == "cancelled", "窗口期取消应终态化为 cancelled"
+    # slot 已释放：同会话可再次发起
+    again = await http.post(
+        "/api/v1/chat", headers=auth_headers(EDITOR_KEY), json={"content": "随便说点什么", "session_id": session_id}
+    )
+    assert again.status_code == 200
+
+
 async def test_cancel_run_waiting_for_approval(client):
     """停车中的 run：取消端点如实返回 requested=false（任务已结束，取消标志当前不被消费）。
 
@@ -458,6 +495,13 @@ async def test_cancel_run_waiting_for_approval(client):
     http, state = client
     run_id, session_id = await _start_refund_and_wait_approval(http)
     assert run_id, "应先收到 approval.required"
+    # 停车收尾写入（aiosqlite 线程跳转）完成前取消会落进收尾窗口（另一测试覆盖），
+    # 这里等任务真正结束后再取消，钉住"已停车"契约。
+    for _ in range(100):
+        task = state.runner._tasks.get(run_id)  # noqa: SLF001
+        if task is not None and task.done():
+            break
+        await asyncio.sleep(0.05)
     cancelled = await http.post(f"/api/v1/runs/{run_id}/cancel", headers=auth_headers(EDITOR_KEY))
     assert cancelled.status_code == 200
     assert cancelled.json()["requested"] is False  # 停车 run 无存活任务可取消

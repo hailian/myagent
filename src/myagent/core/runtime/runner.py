@@ -374,17 +374,29 @@ class AgentRunner:
             # Persist *before* fanning out: the client may POST its decision the
             # moment the event arrives, and the endpoint must already see the parked status.
             await self.store.update_run(run)
-            await loop.events.emit(
-                EventType.APPROVAL_REQUIRED,
-                {
-                    "tool": exc.tool_call.name,
-                    "arguments": exc.tool_call.arguments,
-                    "tool_call_id": exc.tool_call.id,
-                    "reason": exc.reason,
-                },
-            )
-            run.events = list(loop.events.events)
-            await self.store.update_run(run)
+            try:
+                await loop.events.emit(
+                    EventType.APPROVAL_REQUIRED,
+                    {
+                        "tool": exc.tool_call.name,
+                        "arguments": exc.tool_call.arguments,
+                        "tool_call_id": exc.tool_call.id,
+                        "reason": exc.reason,
+                    },
+                )
+                run.events = list(loop.events.events)
+                await self.store.update_run(run)
+            except asyncio.CancelledError:
+                # 停车写入窗口被 request_cancel 的 task.cancel() 打断：此处已离开
+                # 上方 try 的 except 链，CancelledError 直接上抛会让任务带异常终止、
+                # DB 永远停在 waiting_approval（并发 slot 泄漏，会话可被楔死）。
+                # 按取消意图终态化（对齐下方 RunCancelled/CancelledError 处理）。
+                run.status = RunStatus.CANCELLED
+                run.output = "(run cancelled)"
+                run.finished_at = time.time()
+                run.events = list(loop.events.events)
+                await self.store.update_run(run)
+                return
             return
         except RunCancelled:
             run.status = RunStatus.CANCELLED
