@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from myagent.errors import RateLimitedError
-from myagent.server.rate_limit import RateLimiter
+from myagent.server.rate_limit import RateLimiter, RedisWindowStore
 from tests.test_api import _live_server, make_settings  # noqa: F401  (fixtures re-export)
 
 
@@ -55,6 +55,61 @@ def test_snapshot_reports_bucket_subjects():
     limiter.check_chat("alice")
     limiter.check_chat("bob")
     assert limiter.snapshot() == {"general_subjects": 1, "chat_subjects": 2}
+
+
+class _FakeRedis:
+    """最小 redis-like client（set nx/ex + incr），验证共享限流与降级路径，全程离线。"""
+
+    def __init__(self) -> None:
+        self.store: dict[str, int] = {}
+        self.fail = False
+
+    def set(self, name: str, value: int, nx: bool = False, ex: int | None = None) -> bool:
+        if self.fail:
+            raise ConnectionError("redis down")
+        if nx and name in self.store:
+            return False
+        self.store[name] = value
+        return True
+
+    def incr(self, name: str) -> int:
+        if self.fail:
+            raise ConnectionError("redis down")
+        self.store[name] = int(self.store.get(name, 0)) + 1
+        return self.store[name]
+
+
+def _rl_settings(**over):
+    base: dict = {"enabled": True, "requests_per_minute": 120, "chat_per_minute": 20, "max_runs_per_session": 3, "redis_url": None}
+    base.update(over)
+    return type("S", (), base)()
+
+
+def test_redis_backend_two_replicas_share_quota(monkeypatch):
+    """两个副本共享同一 Redis 配额：合计超限即拒（进程内令牌桶做不到这点）。"""
+    fake = _FakeRedis()
+    monkeypatch.setattr(RedisWindowStore, "_build_client", staticmethod(lambda url: fake))
+    replica_a = RateLimiter(_rl_settings(redis_url="redis://x/0", chat_per_minute=2))
+    replica_b = RateLimiter(_rl_settings(redis_url="redis://x/0", chat_per_minute=2))
+    replica_a.check_chat("alice")
+    replica_b.check_chat("alice")  # 另一副本消耗同一份配额
+    with pytest.raises(RateLimitedError):
+        replica_b.check_chat("alice")
+    assert fake.store, "应写入 Redis 计数键"
+
+
+def test_redis_unreachable_falls_back_to_process_bucket(monkeypatch):
+    """Redis 不可达 → 30s 退避，期间进程内令牌桶继续兜底限流。"""
+    fake = _FakeRedis()
+    fake.fail = True
+    monkeypatch.setattr(RedisWindowStore, "_build_client", staticmethod(lambda url: fake))
+    limiter = RateLimiter(_rl_settings(redis_url="redis://x/0", chat_per_minute=2))
+    assert limiter._redis.hit("chat", "alice", 2) is None  # 首次故障即进入退避（三态）
+    limiter.check_chat("alice")
+    limiter.check_chat("alice")
+    with pytest.raises(RateLimitedError):
+        limiter.check_chat("alice")  # 进程内兜底仍然生效
+    limiter.check_general("alice")  # general 走自己的兜底桶，互不影响
 
 
 async def test_api_returns_429_when_rate_exhausted(tmp_path: Path):

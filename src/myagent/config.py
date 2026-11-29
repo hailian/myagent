@@ -214,15 +214,18 @@ class ApiKeySpec(BaseModel):
 
 
 class RateLimitSettings(BaseModel):
-    """按 subject 的令牌桶限流（进程内存实现，多副本部署时换 Redis 后端）。
+    """按 subject 的限流：默认进程内令牌桶，配 Redis 后共享固定窗口配额。
 
     enabled=False 时完全关闭；chat 端点单独走更严格的 burst（LLM 成本高）。
+    redis_url 设置后多副本共享每分钟配额（自然分钟固定窗口；Redis 不可达
+    自动退避回退进程内令牌桶，限流只是护栏不承担正确性）。
     """
 
     enabled: bool = True
     requests_per_minute: int = 120
     chat_per_minute: int = 20
     max_runs_per_session: int = 3  # 每会话同时进行的 run 数上限
+    redis_url: str | None = None  # 设置后启用 Redis 共享限流（MYAGENT_RATE_LIMIT__REDIS_URL）
 
 
 class AuthSettings(BaseModel):
