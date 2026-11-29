@@ -1,29 +1,33 @@
 # 零配置一键启动（离线演示模型，无需任何 Key）：
 #   docker compose up -d --build          # http://127.0.0.1:8000
-# 配置注入：把 MYAGENT_* 环境变量写进 .env 后取消 app.env_file 注释，
-# 或 docker compose --env-file .env up -d --build。
+#
+# 配置注入（审计 P2：compose 的 --env-file 只替换本文件里的 ${VAR}，不注入
+# 容器环境；容器环境统一走 env_file，缺 .env 不报错——compose v2.24+）：
+#   把 MYAGENT_* 写进 .env 即被 app 读取；生产请同时覆盖 POSTGRES_PASSWORD。
 #
 # 可选共享组件按 profile 启动（不会随默认 up 拉起）：
 #   docker compose --profile redis up -d --build     # 共享限流/应答缓存
-#     → app 环境加: MYAGENT_RATE_LIMIT__REDIS_URL=redis://redis:6379/0
-#                   MYAGENT_CACHE__REDIS_URL=redis://redis:6379/0
+#     → .env 加: MYAGENT_RATE_LIMIT__REDIS_URL=redis://redis:6379/0
+#                MYAGENT_CACHE__REDIS_URL=redis://redis:6379/0
 #   docker compose --profile postgres up -d --build  # 生产数据库
-#     → app 环境加: MYAGENT_DATABASE_URL=postgresql+asyncpg://myagent:change-me@postgres:5432/myagent
+#     → .env 加: MYAGENT_DATABASE_URL=postgresql+asyncpg://myagent:<口令>@postgres:5432/myagent
 services:
   app:
     build:
       context: .
       args:
-        INSTALL_EXTRAS: "rag,data" # 需要扫描件 OCR 改为 "rag,data,ocr"
+        # 预装 postgres/redis extras：profile 拉起的可选组件开箱即用；
+        # 需要扫描件 OCR 改为 "rag,data,postgres,redis,ocr"
+        INSTALL_EXTRAS: "rag,data,postgres,redis"
     image: myagent:latest
     ports:
       - "8000:8000"
     volumes:
       - ./data:/app/data
     restart: unless-stopped
-    # env_file:
-    #   - path: .env
-    #     required: false # compose v2.24+；老版本请用 --env-file .env
+    env_file:
+      - path: .env
+        required: false # compose v2.24+；更老版本请手动 export MYAGENT_*
 
   redis:
     image: redis:7-alpine
@@ -38,10 +42,15 @@ services:
     environment:
       POSTGRES_DB: myagent
       POSTGRES_USER: myagent
-      POSTGRES_PASSWORD: change-me
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me} # 生产必须覆盖
     volumes:
       - pg-data:/var/lib/postgresql/data
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U myagent -d myagent"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   redis-data:
