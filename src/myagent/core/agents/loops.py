@@ -202,7 +202,7 @@ class BaseLoop:
         else:
             results = [await self._invoke_one(call, ctx, budget, agent_name=agent_name) for call in calls]
         for call, (result, latency_ms) in zip(calls, results, strict=True):
-            state.add(tool_message(call.id, result.output, name=call.name, latency_ms=latency_ms))
+            state.add(tool_message(call.id, result.output, name=call.name, latency_ms=latency_ms, success=result.success))
             await self.events.emit(
                 EventType.TOOL_RESULT,
                 {
@@ -442,7 +442,7 @@ class PlanExecuteLoop(BaseLoop):
                 )
                 result = await self.services.registry.invoke(call, ctx=ctx)
                 budget.tool_calls += 1
-                messages.append(tool_message(call.id, result.output, name=call.name))
+                messages.append(tool_message(call.id, result.output, name=call.name, success=result.success))
                 await self.events.emit(
                     EventType.TOOL_RESULT,
                     {

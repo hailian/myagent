@@ -15,6 +15,8 @@ export interface MessageInfo {
   content: string;
   reasoning?: string | null;
   agent?: string | null;
+  name?: string | null; // tool 消息：产生该结果的工具名
+  metadata?: Record<string, unknown> | null; // tool 消息：{latency_ms, success}
   tool_calls?: { id: string; name: string; arguments: unknown }[];
   tool_call_id?: string | null;
   created_at: number;
@@ -139,6 +141,35 @@ async function requestForm<T>(path: string, form: FormData): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+/** XHR 版 multipart 上传：fetch 拿不到上传进度，大 PDF 需要进度条。 */
+function requestFormWithProgress<T>(
+  path: string,
+  form: FormData,
+  onProgress: (percent: number) => void,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", path);
+    const key = localStorage.getItem("myagent.apiKey") || "";
+    if (key) xhr.setRequestHeader("X-API-Key", key);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
+    };
+    xhr.onload = () => {
+      let body: { error?: { message?: string }; document?: T } = {};
+      try {
+        body = JSON.parse(xhr.responseText);
+      } catch {
+        /* 非 JSON 响应（如网关错误页） */
+      }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(body.document as T);
+      else reject(new Error(body?.error?.message || `HTTP ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("网络错误，上传失败"));
+    xhr.send(form);
+  });
+}
+
 export const api = {
   health: () => request<{ status: string; offline: boolean; agents: string[] }>("/health"),
   sessions: () => request<{ sessions: SessionInfo[] }>("/api/v1/sessions"),
@@ -182,6 +213,13 @@ export const api = {
     form.append("kb", kb);
     if (title) form.append("title", title);
     return requestForm<{ document: KBDocument }>("/api/v1/kb/ingest/file", form);
+  },
+  kbIngestFileWithProgress: (file: File, kb: string, title: string, onProgress: (percent: number) => void) => {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("kb", kb);
+    if (title) form.append("title", title);
+    return requestFormWithProgress<KBDocument>("/api/v1/kb/ingest/file", form, onProgress);
   },
   kbIngestText: (text: string, kb: string, title: string, chunkSize = 500, chunkOverlap = 80) =>
     request<{ document: KBDocument }>("/api/v1/kb/ingest/text", {

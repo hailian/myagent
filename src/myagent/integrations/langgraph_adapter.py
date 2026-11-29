@@ -87,7 +87,7 @@ class LangGraphReActAgent:
         for call in last.tool_calls:
             result = await self.services.registry.invoke(call, ctx=ctx)
             trace.append({"tool": call.name, "success": result.success, "output": result.output[:500]})
-            state["messages"].append(tool_message(call.id, result.output, name=call.name))
+            state["messages"].append(tool_message(call.id, result.output, name=call.name, success=result.success))
         return {"messages": [], "tool_trace": trace}
 
     def _route(self, state: AgentState) -> str:

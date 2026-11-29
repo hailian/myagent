@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import {
@@ -198,6 +198,61 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     setBusy(false);
   };
 
+  // 历史消息渲染节点：assistant(tool_calls) 与其后 tool 结果按 call_id 合并为
+  // 一张卡片（与流式终态一致），无主的结果单独成卡。
+  const historyNodes = (() => {
+    const results = new Map<string, MessageInfo>();
+    for (const message of messages) {
+      if (message.role === "tool" && message.tool_call_id) results.set(message.tool_call_id, message);
+    }
+    const claimed = new Set([...results.keys()].filter((id) => messages.some((m) => m.tool_calls?.some((c) => c.id === id))));
+    const nodes: ReactNode[] = [];
+    for (const message of messages) {
+      if (message.role === "tool") {
+        // 已并入对应调用卡片的不再单独渲染（孤立的 tool 结果仍显示）
+        if (message.tool_call_id && claimed.has(message.tool_call_id)) continue;
+        nodes.push(
+          <MessageBubble
+            key={message.id}
+            role="tool"
+            content={message.content}
+            toolName={message.name || undefined}
+            toolOk={message.metadata?.success === undefined ? undefined : Boolean(message.metadata.success)}
+          />,
+        );
+        continue;
+      }
+      for (const call of message.tool_calls || []) {
+        const result = results.get(call.id);
+        nodes.push(
+          <MessageBubble
+            key={`${message.id}-${call.id}`}
+            role="tool"
+            content={result?.content || ""}
+            toolName={call.name}
+            toolArgs={JSON.stringify(call.arguments, null, 1)}
+            toolOk={result?.metadata?.success === undefined ? undefined : Boolean(result.metadata.success)}
+          />,
+        );
+      }
+      if (message.role === "assistant" && (message.content || message.reasoning)) {
+        nodes.push(
+          <MessageBubble
+            key={message.id}
+            role={message.role}
+            content={message.content}
+            reasoning={message.reasoning || undefined}
+            agentTag={message.agent || undefined}
+            citations={(message.metadata?.citations as Citation[] | undefined) || undefined}
+          />,
+        );
+      } else if (message.role === "user") {
+        nodes.push(<MessageBubble key={message.id} role="user" content={message.content} />);
+      }
+    }
+    return nodes;
+  })();
+
   return (
     <div className="chat-layout">
       <aside className="session-list">
@@ -254,19 +309,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
           )}
         </div>
         <div className="messages">
-          {messages.map((message) => (
-            <MessageBubble
-              key={message.id}
-              role={message.role}
-              content={message.content}
-              reasoning={message.reasoning || undefined}
-              agentTag={message.agent || undefined}
-              toolName={message.tool_calls?.[0]?.name}
-              toolArgs={
-                message.role === "tool" ? undefined : message.tool_calls ? JSON.stringify(message.tool_calls.map((c) => c.arguments)) : undefined
-              }
-            />
-          ))}
+          {historyNodes}
           {live.map((message, index) => (
             <MessageBubble
               key={`live-${index}`}
