@@ -86,7 +86,7 @@
 
 ## 技术债备忘
 
-- [ ] `AgentRunner._cancel_requested` 标志只写不读——"协作式取消"实际只有 task.cancel 一条路径；停车 run 的取消是无声 no-op（只能 approve/deny 收场，测试已钉住该契约），运行中 run 在循环步骤间也不消费该标志。要么接线（循环步骤间检查）要么删除，二选一
+- [x] `AgentRunner._cancel_requested` 标志只写不读——"协作式取消"实际只有 task.cancel 一条路径；停车 run 的取消是无声 no-op（只能 approve/deny 收场，测试已钉住该契约），运行中 run 在循环步骤间也不消费该标志。要么接线（循环步骤间检查）要么删除，二选一 —— 已完成：随 run 生命周期收口删除该标志；停车 run 改为可直接取消（2acdb3d）
 - [x] `RateLimiter.snapshot()` 引用不存在的 `_active_runs`（会话并发上限已移到 chat 路由统计非终态 run，本方法成悬空引用，调用即 AttributeError）—— 已完成：改为如实报告各桶 subject 数并补测试（00b0e98）
 - [x] pytest `filterwarnings` 全局忽略 DeprecationWarning，会掩盖依赖库废弃信号（当前主要为 jieba→pkg_resources），应收窄为按来源忽略 —— 已完成：改为仅按消息忽略 pkg_resources 一条，其余 DeprecationWarning 重新可见（套件内已验证无其他来源）（8059536）
 - [x] token 计数为启发式估算（utils.estimate_tokens），长上下文场景与真实 tokenizer 偏差需量化 —— 已完成：tiktoken o200k_base 精确 BPE 优先，未安装/编码文件不可下载时回退启发式（偏高约 25-45%，保守方向对上下文裁剪安全；偏差量化记录在 utils.py docstring）（142a3d6）
@@ -98,4 +98,4 @@
 - [ ] **（审计）注释与实现漂移**【读码】：config.py OCRSettings docstring 写"PaddleOCR"（实际 PP-OCRv6 ONNX）、deskew 注释写"minAreaRect 估计角度"（实际二阶矩，ocr_ppocrv6.py 已声明弃用 minAreaRect）；EmbeddingSettings.dim 注释"only used by the hash provider"（hash 方案已移除）；FastEmbedEmbedder 全局改 os.environ["HF_ENDPOINT"] 不恢复；chat SSE 的 600s 注释写"per stream"实为"无事件上限"；observability/metrics.py docstring 称 OTel bridge 转发同样数据（实际只导出 span）
 - [ ] **（审计）测试套件质量**【读码】：test_llm 熔断半开测试 reset 0.05s 对 sleep 0.06s 仅 10ms 余量且同步 time.sleep（flaky）；test_rag 三处全局改 plt.rcParams 不恢复；test_mcp clash 连接未 disconnect（stdio 子进程可能泄漏）；test_platform/test_evals_adapter engine dispose 不在 finally；pass_rate>=0.5 断言（2 处）半数失败也通过；test_score_case_all_metrics 的 stub usage 无 latency_ms 却整体通过——把"延迟断言恒通过"钉成了预期；名不副实测试（"subagent missing" 实际已注册、"parity" 无对比、"parallel" 未验证并发）；RateLimiter/RedisCacheBackend 的 fake 未覆盖"30s 退避"与窗口过期语义
 - [ ] **（审计）循环层小缺陷**【读码】：memory_block/knowledge_block 裸 except 静默吞异常、无日志无事件（检索故障时"严格引用"代理静默无知识作答）；并行工具调用与危险工具同批时，已执行的 safe 工具结果随 ApprovalRequired 丢弃；ReAct 每步用同一 query 重复召回 memory/knowledge
-- [ ] **（审计）发布与包完整性**【读码】：CHANGELOG 落后 8+ 实质提交（Docker/CI/Redis 限流/evals 路由遮蔽 fix/取消竞态 fix/覆盖率口径等）且 [0.1.0] 无对应 git tag；wheel/sdist 只含 src，prompts/agents.yaml 不随包分发（依赖可编辑安装的目录布局）；.env.example 的 EMBEDDINGS__PROVIDER=openai 照抄会绕过离线回退（嵌入发往真实端点）；全仓 httpx 与 httpx2 双 HTTP 客户端并存
+- [ ] **（审计）发布与包完整性**【读码】：CHANGELOG 落后 8+ 实质提交（Docker/CI/Redis 限流/evals 路由遮蔽 fix/取消竞态 fix/覆盖率口径等）且 [0.1.0] 无对应 git tag；wheel/sdist 只含 src，prompts/agents.yaml 不随包分发（依赖可编辑安装的目录布局）；.env.example 的 EMBEDDINGS__PROVIDER=openai 照抄会绕过离线回退（嵌入发往真实端点）；全仓 httpx 与 httpx2 双 HTTP 客户端并存；进展：CHANGELOG 已补记审计批次（a844426）；残余：无 git tag、prompts/agents.yaml 不随包分发、.env.example EMBEDDINGS__PROVIDER=openai 离线旁路、httpx/httpx2 双客户端并存
