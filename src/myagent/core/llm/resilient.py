@@ -132,6 +132,16 @@ class CircuitBreaker:
         # 探针结束（成功或失败都会离开 half_open），下一个窗口重新放行单探针
         self._probing = False
 
+    def record_aborted(self) -> None:
+        """请求被消费者取消（用户"停止"/断连）：非提供方故障，不计成功也不计失败。
+
+        仅复位 half-open 探针闸门，让下一个窗口重新放行探针。原实现消费者取消
+        时 record_success/record_failure 都不调——探针在途被取消后 `_probing`
+        永不复位，该模型被永久跳过（单模型部署从此全部 no model available，
+        且无任何日志）（list.md 高-9）。
+        """
+        self._probing = False
+
 
 def _breaker_for(llm: BaseLLM) -> CircuitBreaker:
     # Stored on the backing instance so every wrapper sharing a model shares its breaker.
@@ -222,6 +232,11 @@ class ResilientLLM(BaseLLM):
                 try:
                     async with asyncio.timeout(self.timeout):
                         response = await llm.chat(messages, params)
+                except asyncio.CancelledError:
+                    # 消费者取消（run 停止/SSE 断开）不是提供方故障：不计熔断失败，
+                    # 仅释放 half-open 探针闸门（list.md 高-9，与 stream 路径对齐）
+                    breaker.record_aborted()
+                    raise
                 except Exception as exc:  # noqa: BLE001 - normalized below
                     last_error = exc
                     breaker.record_failure()
@@ -359,8 +374,13 @@ class ResilientLLM(BaseLLM):
                 error.details = {**(error.details or {}), "mid_stream": True, "model": llm.model}
                 raise error from exc
             finally:
-                if not completed and not failed and not aborted:
-                    breaker.record_failure()  # consumer abandoned the stream early
+                if not completed and not failed:
+                    if aborted:
+                        # 消费者取消（用户"停止"/SSE 断开）：非提供方故障，不计失败，
+                        # 仅释放探针闸门——否则 half-open 探针被取消后熔断器永久卡死
+                        breaker.record_aborted()
+                    else:
+                        breaker.record_failure()  # consumer abandoned the stream early
                 closer = getattr(source, "aclose", None)
                 if callable(closer):
                     await closer()

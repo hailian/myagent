@@ -319,6 +319,40 @@ async def test_half_open_admits_a_single_probe():
     assert breaker.allow() is True and breaker.allow() is False
 
 
+def test_breaker_record_aborted_releases_probe():
+    """探针被消费者取消：只释放闸门，不计成功也不计失败（list.md 高-9）。
+
+    原实现取消时两个 record 都不调——half-open 的 _probing 永不复位，
+    该模型被永久跳过（单模型部署从此全部 no model available）。
+    """
+    import time
+
+    breaker = CircuitBreaker("m", failure_threshold=1, reset_timeout=0.05)
+    breaker.record_failure()
+    time.sleep(0.12)
+    assert breaker.allow() is True and breaker.allow() is False  # 单探针闸门
+    breaker.record_aborted()
+    assert breaker.state == "half_open"  # 不因取消重开
+    assert breaker.allow() is True  # 闸门已释放，可再次探针（修复前永久 False）
+
+
+async def test_half_open_probe_cancelled_releases_gate():
+    """ResilientLLM.stream 集成：half-open 探针在途被消费者取消后，模型不被永久跳过（list.md 高-9）。"""
+    import time
+
+    inner = _SlowStream()
+    breaker = CircuitBreaker("slow", failure_threshold=1, reset_timeout=0.05)
+    inner.circuit_breaker = breaker
+    llm = ResilientLLM(inner, retry=_fast_retry())
+    breaker.record_failure()
+    assert not breaker.allow()
+    time.sleep(0.12)  # 进入 half_open
+    gen = llm.stream([user_message("q")])
+    assert (await gen.__anext__()).delta_content == "a"  # 探针在途
+    await gen.aclose()  # 消费者取消
+    assert breaker.allow() is True, "探针取消后闸门必须释放，否则模型被永久跳过"
+
+
 def test_is_retryable_matches_real_transport_types():
     """传输层异常按真实类型匹配——同名异类不再误判（外审：类名字符串匹配脆弱）。"""
     import httpx2
