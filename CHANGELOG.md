@@ -38,6 +38,19 @@
 - 审计链闭环：agent 循环内的工具调用（含审批后执行的 dangerous 调用）经事件 sink 落审计表（参数仓储侧脱敏）；对话发起审计 `chat.send`；周期审计清理任务 `MYAGENT_AUDIT__PURGE_INTERVAL_HOURS`（cab0967）。
 - 测试禁网机制：`make test-offline`（`MYAGENT_TEST_NET_BLOCK=1` 阻断非本机连接，下载尝试大声失败走离线回退）——黄金法则 1 由纪律变机制（e3f96e8）。
 
+### Fixed（2026-11-29 外审②）
+
+- LLM 流式 idle 超时：`asyncio.timeout` 此前只护首 chunk，provider 首包后挂起会无限悬挂 run（loop 预算只在步骤间检查）。逐 chunk 设 idle 超时（`MYAGENT_LLM__STREAM_IDLE_TIMEOUT` / `MYAGENT_MODELS.*.stream_idle_timeout`，默认 120s，`None` 关闭恢复旧行为）；挂起按提供方故障计入熔断、`mid_stream` 标记上抛（fc97138）。
+- 运维端点收口：`/metrics` `/docs` `/redoc` `/openapi.json` 默认需认证（此前仅 /agents 收口，三个端点对匿名暴露模型清单/成本指标/schema/拓扑）。OpsAuthGateMiddleware 纯 ASGI 门卫居 CORS 内侧、限流外侧，401 统一信封；auth 关闭的零配置演示放行；可信边界 `MYAGENT_OPS_PUBLIC=true` 豁免；`/health` 保持公开（0196e64）。
+- 韧性层：熔断 half-open 改单探针闸门（docstring 声称 one probe 但 `allow()` 曾并发全放行）；`is_retryable` 传输异常改真实类型匹配（类名字符串匹配对 SDK 重命名脆弱、同名业务异常曾误判可重试）；stream 跳过打开的熔断器补 LOG 事件并与 chat 措辞统一（4fa77d7）。
+- HTTP 栈统一：builtin HTTP 工具与 OCR 权重下载改用 httpx2（与 openai/mcp SDK 同款，API 兼容 fork）；httpx 移出一等依赖（退为 RAG 传递依赖：qdrant-client/huggingface_hub）（ee6a960）。
+- evals 事件类型比较改用 `EventType.TOOL_CALL` 枚举——与 loops/runner 发射点同源（字符串字面量此前仅因 str-Enum 相等性碰巧成立）（52a46ef）。
+- 运行时资产随包分发：`prompts/agents.yaml` 与评测数据集进 wheel（hatch force-include 至 `myagent/assets/`）与 sdist；`utils.resolve_asset` 按 CWD 相对优先 → 包内副本兜底接线 state/routers/cli——此前 wheel 安装缺热加载资产与数据集，且 prompts 为纯 CWD 相对路径、非仓库根启动即静默缺失；临时 venv 实装验证（75bba97）。
+
+### Added（2026-11-29 外审②）
+
+- 控制台测试与 lint：vitest + jsdom 11 用例（markdown XSS/外域 img 过滤、ErrorBoundary 白屏兜底与恢复、api 客户端错误信封/请求头/URL 编码）+ eslint 9 平面配置（react-hooks/react-refresh/typescript-eslint）；`renderMarkdown` 抽为纯模块 `web/src/lib/markdown.ts`（构建产物 hash 不变）；Makefile 增 `web-test`/`web-lint`（d5ab1b6）。
+
 ### Fixed（2026-11-29 第二轮）
 
 - 审批恢复分支与首轮对齐：提取 `_finalize_success` 共享收尾——恢复路径此前缺输出护栏/PII 脱敏/记忆抽取/应答缓存/OTel；并行工具批内 safe 结果先落历史再停车并持久化会话，恢复不再丢结果（40b5f02）。

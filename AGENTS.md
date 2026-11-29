@@ -9,7 +9,7 @@
 ## 黄金法则
 
 1. **测试必须离线**：`make test` 不允许任何真实网络调用。代理循环用 `ScriptedLLM`（`tests/test_agent_kernel.py::make_kernel`），Provider 路径用进程内 ASGI 假服务（`tests/mock_openai.py`），嵌入用 `FakeEmbedder`，OCR 模型权重缺失时测试要 `skipif` 跳过（参照 `tests/test_rag.py::_ocr_model_available`）。
-2. **改完必跑**：`make lint && make test`。当前基线 207 个测试全绿——新增功能必须带测试，不允许让基线倒退。
+2. **改完必跑**：`make lint && make test`。当前基线 216 个测试全绿（另控制台 11 个 vitest 用例：`make web-test`；前端 lint：`make web-lint`）——新增功能必须带测试，不允许让基线倒退。
 3. **core 层不 import fastapi**：`src/myagent/core/` 是纯领域层；HTTP 语义只属于 `server/`。错误用 `errors.py` 的领域异常体系（对外统一序列化为 `{"error": {code, message, details, retryable}}`）。
 4. **事件协议是唯一出口**：运行期事件一律通过 `core/events.py` 的 `EventEmitter` 发出，SSE 推送、run_events 持久化、评测回放三处共用；新增事件类型要三处消费者都能处理。
 5. **弱模型不信任裸 JSON**：所有解析模型 JSON 输出的地方走 `utils.extract_json`（含修复），并设计好解析失败的降级路径（参照 `SupervisorLoop._decide` 的重试 + 原文兜底）。
@@ -24,10 +24,12 @@ make lint           # ruff check src tests —— 提交前必须全绿
 make format         # ruff 自动修复
 make run            # 启动 API + 控制台（127.0.0.1:8000）
 make web-build      # 构建控制台前端（tsc -b && vite build，TS 报错即失败）
+make web-test       # 控制台前端测试（vitest + jsdom）
+make web-lint       # 控制台前端检查（eslint）
 make demo           # 离线一键演示
 ```
 
-前端改动需 `cd web && npm run build` 验证；依赖已在 `web/node_modules`。Python 版本 ≥3.11，一律用 `.venv/bin/python`。
+前端改动需 `cd web && npm run build && npm test && npm run lint` 验证；依赖已在 `web/node_modules`。Python 版本 ≥3.11，一律用 `.venv/bin/python`。
 
 ## 代码布局
 

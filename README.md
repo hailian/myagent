@@ -49,7 +49,7 @@ make test                     # 全量测试（离线，无需网络）
 - **异步任务**：每会话并发运行、协作式取消、预算（步数/成本/墙钟）硬约束
 - **流式输出**：token 级 delta 事件 → SSE，含推理通道（`reasoning_content`/`<think>` 解析）
 - **会话管理**：属主隔离（viewer 不能读他人会话）、归档、消息级存储
-- **权限控制**：API Key + JWT 认证；RBAC（admin/editor/viewer + 通配符权限）；工具风险分级授权
+- **权限控制**：API Key + JWT 认证；RBAC（admin/editor/viewer + 通配符权限）；工具风险分级授权；`/metrics` `/docs` `/openapi.json` 运维端点默认同样需认证（可信网络边界可用 `MYAGENT_OPS_PUBLIC=true` 豁免）
 - **日志审计**：结构化 JSON 日志（trace/run/session 关联）+ 审计表（敏感参数自动脱敏）
 - **异常处理**：全错误体系统一 `{"error": {code, message, details, retryable}}`；工具失败转模型可见结果
 
@@ -114,7 +114,11 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 make coverage    # 测试 + 覆盖率报告（门槛 78%；基线双口径：CI 无 OCR 权重约 82.8%，本机含权重约 86.2%）
 ```
 
-12 个测试文件、200+ 用例，全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量；评测通过率。
+12 个测试文件、216 用例，全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量；评测通过率。控制台前端另有 11 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端）+ eslint。
+
+```bash
+cd web && npm test && npm run lint   # 或 make web-test / make web-lint
+```
 
 ## Docker 部署
 
@@ -122,7 +126,7 @@ make coverage    # 测试 + 覆盖率报告（门槛 78%；基线双口径：CI 
 docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示模式）
 ```
 
-- 多阶段构建：Node 构建 `web/dist` → Python 3.11-slim 运行时，可编辑安装保持 `src/ + prompts/ + web/dist/` 布局（控制台资源与 agents.yaml 按此解析），非 root 运行、仅 `data/` 可写，`/health` 健康检查。
+- 多阶段构建：Node 构建 `web/dist` → Python 3.11-slim 运行时，可编辑安装保持 `src/ + prompts/ + web/dist/` 布局（控制台资源按此解析），非 root 运行、仅 `data/` 可写，`/health` 健康检查。`prompts/agents.yaml` 与评测数据集随 wheel/sdist 分发（落在 `myagent/assets/`，`utils.resolve_asset` 按 CWD 相对优先 → 包内副本兜底；wheel 直装、非仓库根启动均可找到）
 - 注入配置：`MYAGENT_*` 写入 `.env` 后启用 compose 里 `app.env_file`（或 `--env-file .env`）。
 - 可选组件按 profile 拉起：`--profile redis`（共享限流/应答缓存）、`--profile postgres`（生产库），接法见 docker-compose.yml 注释。
 - 需要扫描件 OCR 时把构建参数 `INSTALL_EXTRAS` 改为 `rag,data,ocr`（OCR 权重首次使用按需下载）。
@@ -132,6 +136,7 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 | 变量 | 说明 |
 |---|---|
 | `MYAGENT_LLM__API_KEY` / `BASE_URL` / `MODEL` | 主模型（默认智谱 GLM glm-4-flash） |
+| `MYAGENT_LLM__STREAM_IDLE_TIMEOUT` | 流式相邻 chunk 的最大等待（默认 120s，`None` 关闭）——provider 首包后挂起按 mid_stream 失败收口，不再无限悬挂 run |
 | `MYAGENT_MODELS` | 多模型表（tier/capabilities/fallbacks/价格），供路由 |
 | `MYAGENT_ROUTING__POLICY` | static / complexity / cost / quality |
 | `MYAGENT_AUTH__API_KEYS` | API Key → 角色/权限 |
@@ -141,6 +146,7 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 | `MYAGENT_DATABASE_URL` | SQLite（默认）/ PostgreSQL |
 | `MYAGENT_MEMORY__*` / `CONTEXT__*` / `CACHE__*` / `AGENT__*` | 记忆/上下文预算/缓存/预算与审批策略 |
 | `MYAGENT_RATE_LIMIT__*` / `MYAGENT_CACHE__REDIS_URL` | 限流（每分钟 general/chat 配额、每会话并发 run 上限）与应答缓存的 Redis 共享层（多副本；不可达自动回退进程内） |
+| `MYAGENT_OPS_PUBLIC` | `true` 时豁免 `/metrics` `/docs` `/redoc` `/openapi.json` 的认证（仅限网关/网络隔离的可信边界，如 Prometheus 无凭据抓取）；默认 false 一律需认证 |
 
 ## 已知边界
 
