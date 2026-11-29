@@ -40,6 +40,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
   const [busy, setBusy] = useState(false);
   const [approval, setApproval] = useState<{ runId: string; toolCallId: string; tool: string; args: string } | null>(null);
   const [error, setError] = useState("");
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef<string>("");
@@ -280,7 +281,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
 
   return (
     <div className="chat-layout">
-      <aside className="session-list">
+      <aside className={`session-list ${sidebarOpen ? "" : "collapsed"}`}>
         <button className="ghost" style={{ width: "100%", marginBottom: 8 }} onClick={newSession}>
           + 新会话
         </button>
@@ -319,6 +320,13 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
       </aside>
       <section className="chat-main">
         <div className="chat-header">
+          <button
+            className="ghost"
+            title={sidebarOpen ? "收起会话列表" : "展开会话列表"}
+            onClick={() => setSidebarOpen(!sidebarOpen)}
+          >
+            {sidebarOpen ? "◧" : "▤"}
+          </button>
           <select value={agent} onChange={(event) => setAgent(event.target.value)}>
             {agents.map((a) => (
               <option key={a.name} value={a.name}>

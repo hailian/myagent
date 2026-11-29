@@ -81,6 +81,7 @@ export function App() {
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [offline, setOffline] = useState(true);
   const [apiKey, setApiKey] = useState(localStorage.getItem("myagent.apiKey") || "");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [error, setError] = useState("");
   const [dark, setDark] = useState(() => localStorage.getItem("myagent.theme") === "dark");
 
@@ -107,19 +108,32 @@ export function App() {
 
   return (
     <div className="shell">
-      <aside className="sidebar">
+      <aside className={`sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
         <div className="brand">
-          <span className="logo">⚙</span> myagent 控制台
-          {offline && <span className="badge badge-warn" title="未配置 API key，当前为离线演示模型">离线演示</span>}
+          <span className="logo">⚙</span>
+          <span className="brand-text">myagent 控制台</span>
+          {offline && <span className="badge badge-warn" title="未配置 API key，当前为离线演示模型">离线</span>}
         </div>
+        <button
+          className="sidebar-toggle"
+          title={sidebarCollapsed ? "展开侧栏" : "收起侧栏"}
+          onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+        >
+          {sidebarCollapsed ? "▤" : "◧"}
+        </button>
         {NAV_GROUPS.map((group) => (
           <div key={group.label}>
             <div className="nav-group">{group.label}</div>
             <nav className="side-nav">
               {group.items.map(([key, label]) => (
-                <button key={key} className={`nav-item ${tab === key ? "active" : ""}`} onClick={() => setTab(key)}>
+                <button
+                  key={key}
+                  className={`nav-item ${tab === key ? "active" : ""}`}
+                  title={sidebarCollapsed ? label : undefined}
+                  onClick={() => setTab(key)}
+                >
                   {ICONS[key]}
-                  {label}
+                  <span>{label}</span>
                 </button>
               ))}
             </nav>
