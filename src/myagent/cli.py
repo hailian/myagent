@@ -212,7 +212,7 @@ async def cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
 async def cmd_eval_compare(args: argparse.Namespace, settings: Settings) -> int:
     """对比两次评测：通过率/延迟/成本 delta + 逐用例状态迁移。"""
     from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
-    from myagent.evals.metrics import aggregate, compare_reports
+    from myagent.evals.metrics import compare_reports
 
     engine = make_engine(settings.database_url)
     await init_db(engine)

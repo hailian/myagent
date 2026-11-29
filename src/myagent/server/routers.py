@@ -514,7 +514,6 @@ async def evals_compare(
     baseline_results = await state.store.get_eval_results(baseline)
     if not current_results or not baseline_results:
         raise HTTPException(404, detail="eval id not found")
-    from ..evals.metrics import aggregate
 
     def fake_agg(results, eval_id):
         cases = len(results)

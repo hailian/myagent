@@ -16,14 +16,13 @@ from myagent.core.agents.spec import AgentSpec
 from myagent.core.context_engineering import ContextBuilder
 from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.core.tools.base import ToolRegistry, tool
+from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
 from myagent.evals.dataset import EvalCase, EvalDataset
 from myagent.evals.metrics import CaseResult, LLMJudge, aggregate, compare_reports, score_case
-from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
 from myagent.evals.runner import EvalRunner
 from myagent.integrations.langgraph_adapter import LangGraphReActAgent
 from myagent.security.permissions import Principal
 from myagent.server.state import build_state
-from tests.test_api import make_settings
 
 
 # ───────────────────────── scoring ─────────────────────────
