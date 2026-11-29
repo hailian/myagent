@@ -14,12 +14,12 @@
 
 ## P1 生产可用性
 
-- [ ] **embedding 维度迁移**：检索已按维度过滤异构历史块（降级 BM25），需要提供"一键 re-ingest 受影响文档"的迁移命令，避免模型切换后向量召回静默缺失
-- [ ] **SQLite 并发锁**：入库（写）与列表/检索（读）并发时可能出现瞬时 500，需要配置 busy_timeout + WAL 模式，或文档明确生产用 PostgreSQL
-- [ ] **会话历史治理**：runner 的 save_session 目前整段重写消息行，长会话下应改为增量 append/裁剪
-- [ ] **限流与配额**：API 层无速率限制，需按 subject 加令牌桶（内存/Redis 两档）与每会话并发 run 上限
-- [ ] **审计保留期**：audit_log / run_events 只有写入没有清理，需要按 `audit.retention_days` 定期清理任务
-- [ ] **生产配置核查**：production 环境强制非默认 API Key 已有，补：CORS 白名单提醒、DEBUG 禁用、Trace 采样率配置
+- [x] **embedding 维度迁移**：检索已按维度过滤异构历史块（降级 BM25），需要提供"一键 re-ingest 受影响文档"的迁移命令，避免模型切换后向量召回静默缺失 —— 已完成：reembed_mismatched + CLI kb-reembed + POST /kb/reembed（ee72151）
+- [x] **SQLite 并发锁**：入库（写）与列表/检索（读）并发时可能出现瞬时 500，需要配置 busy_timeout + WAL 模式，或文档明确生产用 PostgreSQL —— 已完成：WAL + busy_timeout=5000 + synchronous=OFF（fc5d06a）
+- [x] **会话历史治理**：runner 的 save_session 目前整段重写消息行，长会话下应改为增量 append/裁剪 —— 已完成：save_session 增量写（前缀比对，仅追加尾部新行）（3d43190）
+- [x] **限流与配额**：API 层无速率限制，需按 subject 加令牌桶（内存/Redis 两档）与每会话并发 run 上限 —— 已完成：令牌桶中间件 + 每会话并发 run 上限（按非终态 run 数）（acaa358）
+- [x] **审计保留期**：audit_log / run_events 只有写入没有清理，需要按 `audit.retention_days` 定期清理任务 —— 已完成：purge_expired + audit-purge CLI + POST /admin/audit/purge + 启动清理开关（bd3c22e）
+- [x] **生产配置核查**：production 环境强制非默认 API Key 已有，补：CORS 白名单提醒、DEBUG 禁用、Trace 采样率配置 —— 已完成：production 构造时逐项拒绝不安全配置（弱 key/debug/CORS */审计关/限流关/默认沙箱）（3a0ca96）
 
 ## P2 质量与体验
 
