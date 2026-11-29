@@ -150,6 +150,26 @@ async def test_role_permissions(client):
     assert (await http.post("/api/v1/audit/purge", headers=auth_headers(ADMIN_KEY))).status_code == 200
 
 
+async def test_error_bodies_use_the_uniform_envelope(client):
+    """全部错误统一 {"error": {code, message, details, retryable}} 信封（审计 P2）。"""
+    http, _state = client
+    # 路由内 404（原 HTTPException {"detail": ...}）
+    r = await http.get("/api/v1/sessions/none", headers=auth_headers())
+    assert r.status_code == 404
+    body = r.json()["error"]
+    assert body["code"] == "not_found" and body["retryable"] is False and body["message"]
+    # 未知路由与 405 同样走信封
+    r2 = await http.get("/api/v1/no-such-route", headers=auth_headers())
+    assert r2.status_code == 404 and r2.json()["error"]["code"] == "not_found"
+    r3 = await http.delete("/api/v1/sessions", headers=auth_headers())
+    assert r3.status_code == 405 and r3.json()["error"]["code"] == "method_not_allowed"
+    # 对非等待审批的 run 提交审批 → 409 而非 500
+    run = await http.post("/api/v1/chat", headers=auth_headers(), json={"content": "12*12", "agent": "general"})
+    run_id = parse_sse(run.text)[-1]["run_id"]
+    r4 = await http.post(f"/api/v1/runs/{run_id}/approval", headers=auth_headers(), json={"decision": "deny"})
+    assert r4.status_code == 409 and r4.json()["error"]["code"] == "conflict"
+
+
 # ───────────────────────── sessions ─────────────────────────
 async def test_session_crud_and_isolation(client):
     http, _state = client

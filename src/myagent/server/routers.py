@@ -10,7 +10,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Upload
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from ..errors import AppError, PermissionDeniedError
+from ..errors import AppError, ConflictError, PermissionDeniedError
 from ..security.permissions import can_access_session, require
 from ..utils import new_id
 from .deps import PrincipalDep, StateDep
@@ -289,6 +289,10 @@ async def decide_approval(run_id: str, body: ApprovalRequest, state: StateDep, p
     if session and not can_access_session(principal, session.subject):
         raise PermissionDeniedError("you do not have access to this run")
     require(principal, "approval:decide")
+    if run.status.value != "waiting_approval":
+        # 对非停车 run 提交审批是调用方错误：409 而非 500（审计 P2，原实现
+        # 落到 runner 的 ValueError 被兜底成 internal_error）
+        raise ConflictError(f"run '{run_id}' is not waiting for approval (status: {run.status.value})")
     run = await state.runner.decide_approval(run_id, body.decision, tool_call_id=body.tool_call_id)
     await state.store.audit(
         actor=principal.subject,

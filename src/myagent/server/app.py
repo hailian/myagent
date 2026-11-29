@@ -71,6 +71,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content={"error": exc.to_dict()})
 
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    _HTTP_CODES = {
+        400: "bad_request",
+        401: "unauthenticated",
+        403: "permission_denied",
+        404: "not_found",
+        405: "method_not_allowed",
+        413: "payload_too_large",
+        429: "rate_limited",
+    }
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(_request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        # 路由层剩余的 HTTPException 与未知路由/405 也统一为
+        # {"error": {code, message, details, retryable}} 信封（审计 P2）
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {
+                    "code": _HTTP_CODES.get(exc.status_code, "http_error"),
+                    "message": str(exc.detail),
+                    "details": None,
+                    "retryable": False,
+                }
+            },
+        )
+
     @app.exception_handler(RequestValidationError)
     async def validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
         return JSONResponse(
