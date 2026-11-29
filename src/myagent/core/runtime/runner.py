@@ -198,7 +198,6 @@ class AgentRunner:
         self.approval_policy = approval_policy
         self.max_seconds_per_run = max_seconds_per_run
         self._tasks: dict[str, asyncio.Task] = {}
-        self._cancel_requested: set[str] = set()
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         # services.registry carries the approval policy so tool gating matches.
         self.services.registry.approval_policy = approval_policy
@@ -300,6 +299,9 @@ class AgentRunner:
             name=f"run:{run.id}",
         )
         self._tasks[run.id] = task
+        # 完成（含异常）即从注册表移除：原实现只有 wait 路径清理，非阻塞
+        # 发起的 run 会永久留在 _tasks（审计 P1-10）
+        task.add_done_callback(lambda _t, run_id=run.id: self._tasks.pop(run_id, None))
         if wait:
             await self._await_task(run.id, task)
         return await self.store.get_run(run.id) or run
@@ -585,6 +587,7 @@ class AgentRunner:
             name=f"run:{run.id}:resume",
         )
         self._tasks[run.id] = task
+        task.add_done_callback(lambda _t, run_id=run.id: self._tasks.pop(run_id, None))
         return await self.store.get_run(run.id) or run
 
     async def _execute_resumed(
@@ -663,13 +666,36 @@ class AgentRunner:
         await loop.events.emit(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
 
     # ───────────────────────── cancellation ─────────────────────────
-    def request_cancel(self, run_id: str) -> bool:
-        self._cancel_requested.add(run_id)
+    async def request_cancel(self, run_id: str) -> bool:
+        """取消一个 run：运行中 → 取消其任务；停车等审批 → 直接终态化。
+
+        停车（waiting_approval）后执行任务已返回，没有可 cancel 的协程——
+        原实现只能返回 False，run 永久占据并发 slot（审计 P1-10）。现在按
+        取消意图收口并向订阅者推终态事件，SSE 流随之正常结束。
+        """
         task = self._tasks.get(run_id)
         if task is not None and not task.done():
             task.cancel()
             return True
+        run = await self.store.get_run(run_id)
+        if run is not None and run.status is RunStatus.WAITING_APPROVAL:
+            await self._cancel_parked(run)
+            return True
         return False
+
+    async def _cancel_parked(self, run: RunRecord) -> None:
+        run.status = RunStatus.CANCELLED
+        run.output = "(run cancelled)"
+        run.pending_call = None
+        run.finished_at = time.time()
+        emitter = EventEmitter(run.id)
+        # 重放历史事件再追加终态事件：seq 连续，SSE/持久化重放按原序看到取消
+        for event in run.events:
+            emitter.seq = max(emitter.seq, event.seq)
+            emitter.events.append(event)
+        await emitter.emit(EventType.RUN_CANCELLED, {"reason": "cancelled while waiting for approval"})
+        run.events = list(emitter.events)
+        await self.store.update_run(run)
 
     async def get_run(self, run_id: str) -> RunRecord | None:
         return await self.store.get_run(run_id)

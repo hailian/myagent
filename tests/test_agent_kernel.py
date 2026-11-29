@@ -256,7 +256,7 @@ async def test_cancel_mid_run(settings):
     session = await runner.create_session("alice", "cs")
     run = await runner.start_run(session.id, "做个长任务", wait=False)
     await asyncio.sleep(0.15)
-    assert runner.request_cancel(run.id) is True
+    assert await runner.request_cancel(run.id) is True
     for _ in range(100):
         run = await runner.get_run(run.id)
         if run.status in (RunStatus.CANCELLED, RunStatus.COMPLETED):

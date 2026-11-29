@@ -182,6 +182,21 @@ class DatabaseStore(SessionStore):
             rows = (await session.execute(query)).scalars().all()
         return [_row_to_run(row, []) for row in rows]
 
+    async def reconcile_orphan_runs(self) -> int:
+        """启动收口：上一进程崩溃遗留的非终态 run 统一标记为 failed。
+
+        这些 run 已无宿主任务，不收口会永久占据会话并发 slot（审计 P1-10）。
+        """
+        stmt = (
+            update(RunRow)
+            .where(RunRow.status.in_([RunStatus.RUNNING.value, RunStatus.WAITING_APPROVAL.value]))
+            .values(status=RunStatus.FAILED.value, error="interrupted by server restart", finished_at=time.time())
+        )
+        async with self.factory() as session:
+            result = await session.execute(stmt)
+            await session.commit()
+            return int(result.rowcount or 0)
+
     # ───────────────────────── audit ─────────────────────────
     async def audit(
         self,

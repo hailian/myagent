@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import time
 from pathlib import Path
 
 import httpx2
@@ -537,43 +538,47 @@ async def test_cancel_run_during_parking_window(client, monkeypatch):
 
 
 async def test_cancel_run_waiting_for_approval(client):
-    """停车中的 run：取消端点如实返回 requested=false（任务已结束，取消标志当前不被消费）。
+    """停车中的 run 可直接取消：终态化释放 slot 并向订阅者推终态事件（审计 P1-10）。
 
-    已知边界（见 todo 技术债）：_cancel_requested 只写不读，停车 run 只能
-    approve/deny 收场；这里钉住现状并验证审计与 slot 释放。
+    修复前：停车后执行任务已返回，取消端点只能如实返回 requested=False，
+    run 永久卡 waiting_approval 占用并发 slot（_cancel_requested 只写不读）。
     """
     http, state = client
     run_id, session_id = await _start_refund_and_wait_approval(http)
     assert run_id, "应先收到 approval.required"
-    # 停车收尾写入（aiosqlite 线程跳转）完成前取消会落进收尾窗口（另一测试覆盖），
-    # 这里等任务真正结束后再取消，钉住"已停车"契约。
+    # 等执行任务真正结束（done_callback 已把任务移出 _tasks）
     for _ in range(100):
-        task = state.runner._tasks.get(run_id)  # noqa: SLF001
-        if task is not None and task.done():
+        if run_id not in state.runner._tasks:  # noqa: SLF001
             break
         await asyncio.sleep(0.05)
     cancelled = await http.post(f"/api/v1/runs/{run_id}/cancel", headers=auth_headers(EDITOR_KEY))
     assert cancelled.status_code == 200
-    assert cancelled.json()["requested"] is False  # 停车 run 无存活任务可取消
-    still = (await http.get(f"/api/v1/runs/{run_id}", headers=auth_headers(EDITOR_KEY))).json()["run"]
-    assert still["status"] == "waiting_approval"
+    assert cancelled.json()["requested"] is True
+    run = (await http.get(f"/api/v1/runs/{run_id}", headers=auth_headers(EDITOR_KEY))).json()["run"]
+    assert run["status"] == "cancelled"
     audit = (await http.get("/api/v1/audit", headers=auth_headers(ADMIN_KEY), params={"action": "run.cancel"})).json()
     assert any(r["resource"] == run_id for r in audit["records"])
-    # 收场仍需人工决定：deny 后 run 到终态，slot 释放可再次发起
-    denied = await http.post(
-        f"/api/v1/runs/{run_id}/approval", headers=auth_headers(EDITOR_KEY), json={"decision": "deny", "tool_call_id": None}
-    )
-    assert denied.status_code == 200
-    for _ in range(60):
-        run = (await http.get(f"/api/v1/runs/{run_id}", headers=auth_headers(EDITOR_KEY))).json()["run"]
-        if run["status"] in ("completed", "cancelled"):
-            break
-        await asyncio.sleep(0.5)
-    assert run["status"] == "completed", run.get("error")
+    # slot 已释放：同会话可再次发起
     again = await http.post(
         "/api/v1/chat", headers=auth_headers(EDITOR_KEY), json={"content": "随便说点什么", "session_id": session_id}
     )
     assert again.status_code == 200
+
+
+async def test_task_registry_is_cleaned_after_completion(client):
+    """run 终态后 _tasks 由 done_callback 移除，不再泄漏（审计 P1-10）。"""
+    http, state = client
+    response = await http.post(
+        "/api/v1/chat", headers=auth_headers(ADMIN_KEY), json={"content": "12*12", "agent": "general"}
+    )
+    assert response.status_code == 200
+    run_id = parse_sse(response.text)[-1]["run_id"]
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if run_id not in state.runner._tasks:  # noqa: SLF001
+            break
+        await asyncio.sleep(0.05)
+    assert run_id not in state.runner._tasks, f"任务未清理：{list(state.runner._tasks)}"
 
 
 # ───────────────────────── 平台信息 / 记忆 ─────────────────────────

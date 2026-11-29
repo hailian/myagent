@@ -275,7 +275,7 @@ async def cancel_run(run_id: str, state: StateDep, principal: PrincipalDep):
     session = await state.runner.get_session(run.session_id)
     if session and not can_access_session(principal, session.subject):
         raise PermissionDeniedError("you do not have access to this run")
-    cancelled = state.runner.request_cancel(run_id)
+    cancelled = await state.runner.request_cancel(run_id)
     await state.store.audit(actor=principal.subject, action="run.cancel", resource=run_id)
     return {"requested": cancelled}
 

@@ -316,6 +316,22 @@ def test_fallback_key_pairs_with_vendor_endpoint(monkeypatch, tmp_path: Path):
     assert cfg3.offline and cfg3.llm.base_url == "https://open.bigmodel.cn/api/paas/v4"
 
 
+async def test_reconcile_orphan_runs(settings, tmp_path):
+    """启动收口：崩溃遗留的非终态 run 标记 failed，释放并发 slot（审计 P1-10）。"""
+    settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'reconcile.db'}"
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    session = await store.create_session("alice", "general")
+    for status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL, RunStatus.COMPLETED):
+        await store.create_run(RunRecord(id=f"run-{status.value}", session_id=session.id, agent="general", status=status))
+    assert await store.reconcile_orphan_runs() == 2
+    for status in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL):
+        run = await store.get_run(f"run-{status.value}")
+        assert run.status is RunStatus.FAILED and run.error and run.finished_at is not None
+    assert (await store.get_run("run-completed")).status is RunStatus.COMPLETED
+
+
 async def test_database_store_sessions_runs_and_events(settings, tmp_path):
     settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'api.db'}"
     engine = make_engine(settings.database_url)

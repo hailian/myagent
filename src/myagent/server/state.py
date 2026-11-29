@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -177,6 +178,14 @@ async def startup(state: AppState) -> None:
         state.services.metrics.incr("app_started_total", {"app": state.settings.app_name})
     if state.store is not None and state.engine is not None:
         await init_db(state.engine)
+        # 启动收口：崩溃遗留的 running/waiting_approval run 已无宿主任务，
+        # 标记 failed 释放会话并发 slot（审计 P1-10）
+        if hasattr(state.store, "reconcile_orphan_runs"):
+            reclaimed = await state.store.reconcile_orphan_runs()
+            if reclaimed:
+                logging.getLogger(__name__).warning("reconciled %d orphan run(s) left by a previous process", reclaimed)
+                if state.services.metrics is not None:
+                    state.services.metrics.incr("runs_reconciled_total", {}, reclaimed)
     from ..core.tools.mcp_client import MCPManager
 
     manager = MCPManager(state.services.registry)
