@@ -187,7 +187,8 @@ class BaseLoop:
         """Execute tool calls (parallel when allowed), appending results to history.
 
         Raises :class:`ApprovalRequired` after the request message is already in
-        history, so a resume can simply execute the pending call.
+        history, so a resume can simply execute the pending call. 同批并行调用
+        中已执行的 safe 结果先落历史再抛审批——恢复时不再丢弃（todo 循环层）。
         """
         if not calls:
             return
@@ -198,10 +199,28 @@ class BaseLoop:
                 agent=agent_name or self.spec.name,
             )
         if self.spec.parallel_tool_calls and len(calls) > 1:
-            results = await asyncio.gather(*(self._invoke_one(call, ctx, budget, agent_name=agent_name) for call in calls))
+            results = list(
+                await asyncio.gather(
+                    *(self._invoke_one(call, ctx, budget, agent_name=agent_name) for call in calls),
+                    return_exceptions=True,
+                )
+            )
         else:
-            results = [await self._invoke_one(call, ctx, budget, agent_name=agent_name) for call in calls]
-        for call, (result, latency_ms) in zip(calls, results, strict=True):
+            results = []
+            for call in calls:
+                try:
+                    results.append(await self._invoke_one(call, ctx, budget, agent_name=agent_name))
+                except ApprovalRequired as exc:
+                    results.append(exc)
+                    break  # 审批门：后续调用不再发起（保持原顺序语义）
+        approval: ApprovalRequired | None = None
+        for call, outcome in zip(calls, results, strict=True):
+            if isinstance(outcome, ApprovalRequired):
+                approval = approval or outcome  # 一次停车只处理第一个待审批调用
+                continue
+            if isinstance(outcome, BaseException):
+                raise outcome  # CancelledError 等控制流原样上抛
+            result, latency_ms = outcome
             state.add(tool_message(call.id, result.output, name=call.name, latency_ms=latency_ms, success=result.success))
             await self.events.emit(
                 EventType.TOOL_RESULT,
@@ -215,6 +234,8 @@ class BaseLoop:
                 },
                 agent=agent_name or self.spec.name,
             )
+        if approval is not None:
+            raise approval
 
     async def _invoke_one(self, call: ToolCall, ctx: Any, budget: LoopBudget, *, agent_name: str | None):
         started = time.monotonic()

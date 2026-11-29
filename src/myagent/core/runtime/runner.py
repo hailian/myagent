@@ -416,6 +416,10 @@ class AgentRunner:
         except ApprovalRequired as exc:
             run.status = RunStatus.WAITING_APPROVAL
             run.pending_call = exc.tool_call
+            # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
+            # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
+            session.messages = state.messages
+            await self.store.save_session(session)
             # Persist *before* fanning out: the client may POST its decision the
             # moment the event arrives, and the endpoint must already see the parked status.
             await self.store.update_run(run)
@@ -469,6 +473,35 @@ class AgentRunner:
                 self._export_otel_spans(run, run.events)
             await self.store.update_run(run)
             return
+        await self._finalize_success(
+            run=run,
+            session=session,
+            loop=loop,
+            spec=spec,
+            budget=budget,
+            state=state,
+            result=result,
+            subject=subject,
+            content=content,
+        )
+
+    async def _finalize_success(
+        self,
+        *,
+        run: RunRecord,
+        session: SessionRecord,
+        loop: Any,
+        spec: AgentSpec,
+        budget: LoopBudget,
+        state: ConversationState,
+        result: LoopResult,
+        subject: str,
+        content: str,
+    ) -> None:
+        """两个执行路径（首轮/审批恢复）共用的成功收尾：输出护栏、终态持久化、
+        记忆抽取、应答缓存、OTel 导出——恢复分支此前缺后四者（todo 恢复分支对齐）。"""
+        guardrail = self.services.guardrail
+        cache = getattr(self.services.container, "cache", None) if self.services.container is not None else None
         final_content = result.final.content
         if guardrail is not None and final_content:
             output_verdict = guardrail.check_output(final_content)
@@ -501,14 +534,14 @@ class AgentRunner:
         # Auto-extract durable facts from this exchange (never blocks the answer).
         if self.memory is not None:
             with contextlib.suppress(Exception):
-                await self.memory.extract_and_store(subject, content, result.final.content)
+                await self.memory.extract_and_store(subject, content, final_content)
                 await loop.events.emit(EventType.MEMORY_SAVED, {"extracted": True})
-        if cache is not None and result.final.content:
+        if cache is not None and final_content:
             with contextlib.suppress(Exception):
                 await cache.put(
                     spec.name,
                     content,
-                    result.final.content,
+                    final_content,
                     metadata={"agent": spec.name, "layer": "exact"},
                     subject=subject,
                 )
@@ -649,6 +682,10 @@ class AgentRunner:
         except ApprovalRequired as exc:  # another call needs approval
             run.status = RunStatus.WAITING_APPROVAL
             run.pending_call = exc.tool_call
+            # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
+            # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
+            session.messages = state.messages
+            await self.store.save_session(session)
             # Persist *before* fanning out: the client may POST its decision the
             # moment the event arrives, and the endpoint must already see the parked status.
             await self.store.update_run(run)
@@ -686,24 +723,17 @@ class AgentRunner:
             run.events = list(loop.events.events)
             await self.store.update_run(run)
             return
-        run.status = RunStatus.COMPLETED
-        run.output = result.final.content
-        run.citations = result.citations
-        run.handoffs = result.handoffs
-        run.plan = result.plan
-        run.usage = {
-            **budget.usage.model_dump(),
-            "steps": budget.steps,
-            "tool_calls": budget.tool_calls,
-            "tool_errors": budget.tool_errors,
-        }
-        run.finished_at = time.time()
-        run.events = list(loop.events.events)
-        session.messages = state.messages
-        session.rolling_summary = state.rolling_summary
-        await self.store.save_session(session)
-        await self.store.update_run(run)
-        await loop.events.emit(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
+        await self._finalize_success(
+            run=run,
+            session=session,
+            loop=loop,
+            spec=spec,
+            budget=budget,
+            state=state,
+            result=result,
+            subject=subject,
+            content=next((m.content for m in reversed(state.messages) if m.role is Role.USER), ""),
+        )
 
     # ───────────────────────── cancellation ─────────────────────────
     async def request_cancel(self, run_id: str) -> bool:

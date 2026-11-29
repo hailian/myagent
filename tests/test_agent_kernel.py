@@ -247,6 +247,52 @@ async def test_approval_approve_executes_pending_call(settings):
     assert any("已退款 99.0 元" in c for c in tool_outputs)
 
 
+async def test_parallel_park_preserves_executed_sibling_results(settings):
+    """并行工具批内 safe 结果先落历史再停车；审批恢复后不丢（todo 循环层）。
+
+    修复前：gather 中一个 ApprovalRequired 上抛会取消整批——已执行的
+    calculator 结果随之丢弃，且停车不保存会话，恢复后历史出现缺口。
+    """
+    from myagent.tools.builtin import calculator
+
+    runner, llm = make_kernel(
+        [
+            turn(
+                tool_calls=[
+                    ("calculator", {"expression": "2*3"}),
+                    ("process_refund", {"order_id": "ORD20240001", "amount": 9}),
+                ]
+            ),
+            turn(content="计算与退款都完成了。"),
+        ],
+        settings,
+        specs=[REACT_SPEC],
+        extra_tools=(calculator,),
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "算个数并退款", wait=False)
+    for _ in range(100):
+        run = await runner.get_run(run.id)
+        if run.status is RunStatus.WAITING_APPROVAL:
+            break
+        await asyncio.sleep(0.02)
+    assert run.status is RunStatus.WAITING_APPROVAL and run.pending_call.name == "process_refund"
+    # 停车时 safe 同伴的结果已经在会话历史里
+    parked = (await runner.get_session(session.id)).messages
+    assert any(m.role.value == "tool" and "6" in m.content for m in parked), [m.content for m in parked]
+
+    run = await runner.decide_approval(run.id, "approve")
+    for _ in range(100):
+        run = await runner.get_run(run.id)
+        if run.status in (RunStatus.COMPLETED, RunStatus.FAILED):
+            break
+        await asyncio.sleep(0.02)
+    assert run.status is RunStatus.COMPLETED, run.error
+    tool_outputs = [m.content for m in (await runner.get_session(session.id)).messages if m.role.value == "tool"]
+    assert any("已退款 9.0 元" in c for c in tool_outputs)
+    assert any("6" in c for c in tool_outputs), "恢复后 safe 结果不应丢失"
+
+
 async def test_cancel_mid_run(settings):
     runner, llm = make_kernel(
         [turn(content="慢慢思考……", delay=1.5), turn(content="最终答案")],
