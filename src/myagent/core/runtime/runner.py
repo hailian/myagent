@@ -870,6 +870,12 @@ class AgentRunner:
                 # 执行阶段失败：工具可能已执行（或执行到一半）——绝不能退回
                 # waiting_approval 让审批重放（危险工具会二次执行）。终态化为
                 # failed 并按终态契约落库（stage → update_run → flush）。
+                # 已执行（或部分执行）的结果先落会话：恢复 run 的失败/取消路径
+                # 不再持久化会话，缺这一步历史会留下悬空的 tool_call 请求，后续
+                # run 的模型按 sanitize 占位提示"修正重试"→ 已执行的危险操作二次
+                # 发起（全库核对四 高-4）。
+                with contextlib.suppress(Exception):
+                    await self._persist_session(session, state)
                 run.status = RunStatus.FAILED
                 run.error = f"{exc.__class__.__name__}: {exc}"
                 run.finished_at = time.time()
@@ -882,6 +888,12 @@ class AgentRunner:
                 await self._clear_recovery_snapshots(run.session_id)
                 self._drop_principal(run.id)
                 raise
+            # 批准执行的结果立即落会话（全库核对四 高-4）：此前只存在于内存
+            # state——恢复 run 在收尾前失败/被取消时不落会话，历史留悬空请求，
+            # 后续 run 的模型会重新发起已执行的危险操作（审计有 tool.invoke、
+            # 会话无结果）。
+            with contextlib.suppress(Exception):
+                await self._persist_session(session, state)
         else:
             # 与 approve 路径同款去重守卫（全库核对二 中-9）：停车时该 tool_call 请求
             # 已随会话持久化，无条件补写会让模型看到两条同 id 请求 + sanitize_for_provider
@@ -897,6 +909,10 @@ class AgentRunner:
                 )
             )
             await loop.events.emit(EventType.APPROVAL_REQUIRED, {"tool_call_id": pending.id, "decision": "denied"})
+            # deny 闭合消息同样立即落会话（高-4 同源）：恢复 run 收尾前失败/取消
+            # 时，拒绝语义不能只留在内存。
+            with contextlib.suppress(Exception):
+                await self._persist_session(session, state)
         run.events = list(loop.events.events)
         await self.store.update_run(run)
         task = asyncio.create_task(

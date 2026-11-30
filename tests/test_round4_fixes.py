@@ -17,6 +17,7 @@ from myagent.core.agents.spec import AgentSpec
 from myagent.core.llm.fake import turn
 from myagent.core.runtime.runner import RunStatus
 from myagent.core.tools.base import RiskLevel, tool
+from myagent.core.types import Role
 from myagent.tools import builtin
 
 from .test_agent_kernel import make_kernel
@@ -237,3 +238,63 @@ async def test_fanout_run_level_cancel_converges_all_siblings(settings):
     assert final.status is RunStatus.CANCELLED
     await asyncio.sleep(1.0)
     assert len(llm.calls) == 3, f"取消后兄弟仍在发起 LLM 调用：{len(llm.calls)}"
+
+
+# ───────────────────────── 高-4：批准执行的结果立即落会话（恢复失败/取消不留悬空请求） ─────────────────────────
+
+
+async def _park_then_approve(settings, spec):
+    """停车 → 批准 → 恢复 run 因 max_steps 预算立即失败的公共路径，返回 (runner, session, run)。"""
+    from .test_agent_kernel import turn as kturn
+    from .test_round3_fixes import _wait_park, _wait_terminal
+
+    runner, _llm = make_kernel(
+        [kturn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 99})])],
+        settings,
+        specs=[spec],
+    )
+    session = await runner.create_session("alice", spec.name)
+    run = await runner.start_run(session.id, "退款 ORD-1")
+    run = await _wait_park(runner, run.id)
+    run = await runner.decide_approval(run.id, "approve")
+    return runner, session, await _wait_terminal(runner, run.id)
+
+
+async def test_approved_tool_result_persisted_when_resume_fails(settings):
+    """批准执行后恢复 run 收尾前失败：已执行的危险工具结果必须已在会话历史里——
+    修复前结果只在内存 state，失败路径不落会话，历史留悬空 tool_call 请求，
+    后续 run 的模型按 sanitize 占位提示会重新发起已执行的退款。"""
+    spec = AgentSpec(name="cs", mode="react", system_prompt="客服", max_steps=1)  # 恢复后步数预算即超 → failed
+    runner, session, run = await _park_then_approve(settings, spec)
+    assert run.status is RunStatus.FAILED and run.pending_call is None
+    pending_id = run.events and next(
+        (e.data.get("tool_call_id") for e in run.events if e.type == "approval.required"), None
+    )
+    stored = await runner.get_session(session.id)
+    tool_msgs = [m for m in stored.messages if m.role is Role.TOOL]
+    assert any(
+        m.tool_call_id == pending_id and "已退款" in (m.content or "") for m in tool_msgs
+    ), f"已执行工具结果未落会话：{[m.role.value for m in stored.messages]}"
+
+
+async def test_deny_closure_message_persisted_when_resume_fails(settings):
+    """deny 闭合消息同样立即落会话（高-4 同源）——恢复 run 失败时拒绝语义不得只留在内存。"""
+    from .test_agent_kernel import turn as kturn
+    from .test_round3_fixes import _wait_park, _wait_terminal
+
+    spec = AgentSpec(name="cs", mode="react", system_prompt="客服", max_steps=1)
+    runner, _llm = make_kernel(
+        [kturn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 99})])],
+        settings,
+        specs=[spec],
+    )
+    session = await runner.create_session("alice", spec.name)
+    run = await runner.start_run(session.id, "退款 ORD-1")
+    run = await _wait_park(runner, run.id)
+    pending_id = run.pending_call.id
+    run = await runner.decide_approval(run.id, "deny")
+    run = await _wait_terminal(runner, run.id)
+    assert run.status is RunStatus.FAILED
+    stored = await runner.get_session(session.id)
+    closure = [m for m in stored.messages if m.role is Role.TOOL and m.tool_call_id == pending_id]
+    assert closure and "用户拒绝了该操作" in closure[-1].content, "deny 闭合消息未落会话"
