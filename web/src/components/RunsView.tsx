@@ -44,6 +44,20 @@ export function RunsView() {
     refresh();
   };
 
+  // 中-17：waiting_approval run 在「运行」页可直接批准/拒绝——原先这里只有取消，
+  // 待审批 run 一旦在对话页失去审批卡（切会话/刷新）就永远无法在 UI 处理，
+  // 孤儿占满会话并发槽后新消息 429 且无任何处理入口。
+  const decide = async (id: string, decision: "approve" | "deny") => {
+    const pending = active?.id === id ? active.pending_call : runs.find((r) => r.id === id)?.pending_call;
+    if (!pending) return;
+    try {
+      await api.approve(id, decision, pending.id);
+    } catch (err) {
+      setError(String(err));
+    }
+    refresh();
+  };
+
   const summary = active ? summarize(active.events || []) : null;
 
   return (
@@ -80,6 +94,16 @@ export function RunsView() {
                 <button className="ghost" style={{ marginLeft: 10 }} onClick={() => cancel(active.id)}>
                   取消运行
                 </button>
+              )}
+              {active.status === "waiting_approval" && active.pending_call && (
+                <>
+                  <button className="approve" style={{ marginLeft: 10 }} onClick={() => decide(active.id, "approve")}>
+                    批准 {active.pending_call.name}
+                  </button>
+                  <button className="deny" style={{ marginLeft: 6 }} onClick={() => decide(active.id, "deny")}>
+                    拒绝
+                  </button>
+                </>
               )}
             </h2>
             <div className="kv">

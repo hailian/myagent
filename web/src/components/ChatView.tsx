@@ -8,6 +8,7 @@ import {
   type SessionInfo,
 } from "../api";
 import { renderMarkdown } from "../lib/markdown";
+import { findParkedApproval } from "../lib/approval";
 import { eventBelongsToCurrentSession } from "../lib/sessionScope";
 import { activateOnEnterSpace } from "../lib/a11y";
 
@@ -99,6 +100,17 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
       if (activeIdRef.current === id) {
         setMessages(session.messages || []);
         setAgent(session.agent);
+      }
+      // 中-17：审批卡从持久化状态恢复——原先只存在于 SSE approval.required 事件，
+      // 切会话/刷新页面后卡片消失、待审批 run 在控制台永远无法批准（孤儿占满
+      // 会话并发槽后新消息 429 且 UI 无处理入口）。服务端早已在 run.pending_call
+      // 持久化该信息，打开会话时按状态找回。
+      try {
+        const { runs } = await api.runsForSession(id);
+        const restored = findParkedApproval(runs);
+        if (restored && activeIdRef.current === id) setApproval(restored);
+      } catch {
+        // 恢复失败不阻塞会话打开（runs 查询无权限/网络抖动时静默）
       }
     },
     [clearDecisionTimer, activateSession],
@@ -293,6 +305,12 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
   };
 
   const cancelRun = () => {
+    // 中-17："断开"必须中止在途流——原先只清 UI 态，旧流闭包里的 pending 在
+    // 后续事件到达时经 `if (pending) setApproval(pending)` 复活已失效的审批卡
+    // （点批准必 409）。中止后事件守卫直接丢弃旧流事件；服务端 run 不受影响，
+    // 重新打开会话时经 pending_call 恢复审批卡。
+    abortRef.current?.abort();
+    abortRef.current = null;
     setApproval(null);
     setBusy(false);
   };

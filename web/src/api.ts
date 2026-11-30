@@ -178,6 +178,9 @@ export const api = {
   deleteSession: (id: string) => request<{ deleted: boolean }>(`/api/v1/sessions/${id}`, { method: "DELETE" }),
   run: (id: string) => request<{ run: RunInfo }>(`/api/v1/runs/${id}`),
   runs: () => request<{ runs: RunInfo[] }>("/api/v1/runs?limit=50"),
+  // 会话级 runs 查询（中-17）：审批卡从持久化状态恢复需要按会话找 waiting_approval run
+  runsForSession: (sessionId: string) =>
+    request<{ runs: RunInfo[] }>(`/api/v1/runs?session_id=${encodeURIComponent(sessionId)}&limit=10`),
   tools: () => request<{ tools: ToolInfo[] }>("/api/v1/tools"),
   agents: () => request<{ agents: AgentInfo[] }>("/api/v1/agents"),
   evals: () => request<{ runs: Record<string, unknown>[] }>("/api/v1/evals"),
