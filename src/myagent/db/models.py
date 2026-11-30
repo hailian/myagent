@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -219,7 +220,19 @@ def _add_missing_columns(conn: Any) -> None:
             default = ""
             if column.default is not None and getattr(column.default, "arg", None) is not None:
                 value = column.default.arg
-                default = f" DEFAULT {value!r}" if isinstance(value, str) else f" DEFAULT {value}"
+                if callable(value):
+                    # callable default（_now/datetime.now 等）先调用取值再字面量化，
+                    # 否则生成 DEFAULT <function …> 非法 DDL（list.md 低-32b）。
+                    # SQLAlchemy 会把 callable 统一包装成接收一个执行上下文位置
+                    # 参数（内部闭包忽略之），这里传 None 仅用于推导 DDL 字面量。
+                    value = value(None)
+                if isinstance(value, str):
+                    default = f" DEFAULT {value!r}"
+                elif isinstance(value, (date, datetime)):
+                    # datetime 字面量转带引号的 ISO 字符串
+                    default = f" DEFAULT '{value.isoformat()}'"
+                else:
+                    default = f" DEFAULT {value}"
             conn.execute(sql_text(ddl + default + (" NOT NULL" if column.nullable is False else "")))
 
 

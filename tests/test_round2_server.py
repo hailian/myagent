@@ -333,3 +333,40 @@ async def test_run_task_holds_strong_reference(tmp_path: Path):
                 break
             await asyncio.sleep(0.05)
         assert not routers._background_tasks, "任务完成后应从强引用集合移除"  # noqa: SLF001
+
+
+# ───────────────────────── 低-32b：列迁移 callable default ─────────────────────────
+async def test_column_migration_literalizes_callable_default(tmp_path: Path):
+    """带 callable default 的缺列不再生成 DEFAULT <function …> 非法 DDL（list.md 低-32b）。"""
+    import sqlite3
+    from datetime import datetime
+
+    from sqlalchemy import Column, DateTime, Float, Integer, String, Table
+
+    from myagent.db.models import Base
+
+    db = tmp_path / "callable-default.db"
+    engine = make_engine(f"sqlite+aiosqlite:///{db}")
+    # 注入一张带 callable default 的"未来版本"表，并预建旧 schema（缺列）——
+    # create_all 因表已存在而跳过，补列走轻量迁移路径。
+    probe = Table(
+        "round2_callable_probe",
+        Base.metadata,
+        Column("id", Integer, primary_key=True),
+        Column("created_on", DateTime, default=lambda: datetime.now()),  # callable → datetime
+        Column("score", Float, default=lambda: 0.5),  # callable → float
+        Column("label", String(32), default="pending", nullable=True),
+    )
+    raw = sqlite3.connect(db)
+    raw.execute("CREATE TABLE round2_callable_probe (id INTEGER PRIMARY KEY)")
+    raw.commit()
+    raw.close()
+    try:
+        await init_db(engine)  # 修复前这里抛 OperationalError/语法错误
+        await engine.dispose()
+    finally:
+        Base.metadata.remove(probe)
+    conn = sqlite3.connect(db)
+    names = [row[1] for row in conn.execute("pragma table_info(round2_callable_probe)")]
+    conn.close()
+    assert {"created_on", "score", "label"} <= set(names)
