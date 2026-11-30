@@ -57,6 +57,10 @@ make test                     # 全量测试（离线，无需网络）
 
 ![评测报告](docs/images/console-evals.png)
 
+**工具与模型（API 调试）**：18 个内置工具按风险分级（safe/read/write/dangerous）与审批策略一目了然；每个工具可直接填 JSON 参数调试（`POST /tools/{name}/invoke`，人工调用即视为审批），右侧为 Agent 注册表。
+
+![工具与模型：API 调试](docs/images/console-tools.png)
+
 ### 外部系统集成
 
 - **API**：SSRF 防护的 HTTP 工具（私网/元数据地址拦截、逐跳重定向校验）
