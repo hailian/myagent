@@ -390,7 +390,10 @@ class Settings(BaseSettings):
                 raise ValueError("refusing to start in production with audit disabled (compliance requirement)")
             if self.rate_limit.enabled is False:
                 raise ValueError("refusing to start in production with rate limiting disabled")
-            if self.sandbox_dir == Path("data/sandbox"):
+            if self.sandbox_dir == (self.data_dir / "sandbox"):
+                # 与派生路径比较（list.md 低-23）：sandbox_dir 未显式设置时随
+                # data_dir 走，只匹配字面量 "data/sandbox" 会漏掉自定义 data_dir
+                # 的生产部署
                 raise ValueError(
                     "refusing to start in production with the default sandbox directory; "
                     "set MYAGENT_SANDBOX_DIR to a dedicated volume path"

@@ -8,6 +8,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from myagent.db.models import _add_missing_columns, init_db, make_engine
 
 ADMIN_KEY = "test-admin-key"
@@ -167,3 +169,25 @@ async def test_negative_limit_clamped_to_zero(tmp_path: Path):
         assert negative_runs == []
         # 正常 limit 不受影响
         assert len((await http.get("/api/v1/audit", headers=headers, params={"limit": 1})).json()["records"]) == 1
+
+
+# ───────────────────────── 低-23：production 沙箱目录护栏 ─────────────────────────
+def test_production_refuses_derived_default_sandbox_dir(tmp_path: Path):
+    """production + 自定义 data_dir 未显式设 sandbox_dir → 拒绝启动（list.md 低-23）。
+
+    原检查只匹配字面量 Path("data/sandbox")，自定义 data_dir 的派生沙箱目录漏网。
+    """
+    from myagent.config import ApiKeySpec, Settings
+
+    base: dict = {
+        "environment": "production",
+        "data_dir": tmp_path / "custom-data",
+        "cors_origins": ["https://console.example.com"],
+        "auth": {"api_keys": {"prod": ApiKeySpec(key="p" * 32, subject="prod", roles=["admin"])}},
+        "_env_file": None,
+    }
+    with pytest.raises(ValueError, match="sandbox"):
+        Settings(**base)
+    # 显式设置独立 sandbox_dir 后放行
+    ok = Settings(**base, tools={"sandbox_dir": str(tmp_path / "boxes")})
+    assert ok.sandbox_dir == tmp_path / "boxes"
