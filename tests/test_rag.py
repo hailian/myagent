@@ -798,3 +798,12 @@ def test_vector_store_concurrent_writes_do_not_crash(tmp_path):
     assert not errors, f"并发写崩溃：{errors[:3]}"
     assert len(store.list_documents("kb")) == 30, "并发写入不得丢文档"
     store.close()
+
+
+def test_knowledge_db_uses_wal(tmp_path):
+    """list.md 低-25：knowledge.db 与主库一样配 WAL+busy_timeout——多进程同开
+    （服务运行中跑离线脚本）不再 database is locked。"""
+    store = VectorStore(tmp_path / "kb.db")
+    mode = store._conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert mode == "wal", f"journal_mode 应为 wal：{mode}"
+    store.close()

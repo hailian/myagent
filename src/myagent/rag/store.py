@@ -93,6 +93,10 @@ class VectorStore:
             """
         )
         self._conn.execute("PRAGMA foreign_keys = ON")
+        # WAL + busy_timeout 对齐主库配置（list.md 低-25）：knowledge.db 原为
+        # journal_mode=delete，服务运行中并行跑离线脚本即 database is locked。
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.commit()
 
     def close(self) -> None:
