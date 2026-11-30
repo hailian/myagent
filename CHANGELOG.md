@@ -18,6 +18,8 @@
 
 #### 2026-11-30 全库核对批次·第三轮（对应仓库根 list.md，条目编号即其 高/中/低-N）
 
+> 第三轮核对 21 项（高 5 / 中 7 / 低 9）当日全部修复，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔），hash 回填至 list.md。修复后基线：**327 用例全绿**（299 + 回归 28）、ruff 全绿、vitest 43 用例 + eslint + build 全绿、覆盖率 **88.5%**（cli.py 0%→54.4%）；README/AGENTS 基线数字同步。
+
 - **run 归属校验改 fail-closed**（低-21）：`GET /runs/{id}`、`/runs/{id}/events`、cancel、approval 四端点均为 `if session and not can_access_session(...)`——会话查不到即**跳过属主检查**（fail-open）。DB 后端删会话级联删 run 使该窗口平时不可达（实测 404），但内存版 `SessionStore.delete_session` 只删会话不删 run：换用内存存储的部署（CLI/测试/嵌入场景）里"删会话后任意登录用户可读他人 run 全文（含待审批参数）"。现在会话缺失一律 404。回归测试：裸 SQL 删会话行绕过级联后，他人访问 run 详情/事件重放均 404 且不泄漏内容。
 - **懒创建 DemoLLM 工厂如实报 `demo-rules`**（低-19）：`_install_demo_models` 预填实例已如实改名（低-3/中-17），但 `router._factory` 仍 `DemoLLM(model=spec.model)`——当前预填覆盖全部 specs 时工厂不可达，热加载新增 spec 即复发"离线事件谎报 glm-4-flash"且无测试钉住。现在工厂与预填同口径。回归测试：直接调用工厂断言 `model == "demo-rules"`。
 - **cli.py 离线测试补齐**（低-18）：309 语句此前 0% 覆盖——README 三条入门命令（serve/chat/demo）与 eval/eval-compare/audit-purge/kb-reembed/mcp 子命令无任何测试，第二轮在其中修出过三个 bug 后同类回归仍无网。新增 `tests/test_round3_cli.py` 7 例（全离线）：无命令打印帮助、--help 列全九个子命令、audit-purge 未传参回落配置值（">None 天"回归钉）、eval 冒烟 + 报告落盘、eval-compare 趋势判定与缺失 ID 退出码、mcp probe 未配置指引、demo 四场景离线（带真实 key 也强制演示模型的低-1 语义一并钉住）。`cli.py` 覆盖 0%→54.4%（serve/chat REPL 两个交互入口除外），总覆盖率 88.6%。
