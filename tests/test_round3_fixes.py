@@ -8,7 +8,7 @@ import asyncio
 from myagent.core.agents.spec import AgentSpec
 from myagent.core.events import EventType
 from myagent.core.runtime.runner import RunStatus
-from tests.test_agent_kernel import make_kernel, turn
+from tests.test_agent_kernel import REACT_SPEC, make_kernel, turn
 
 _PLAN_JSON_V1 = '{"steps":[{"id":1,"title":"退款ORD-1","detail":"调用退款工具"},{"id":2,"title":"汇总","detail":"总结结果"}]}'
 _PLAN_JSON_V2 = '{"steps":[{"id":1,"title":"新任务第一步"}]}'
@@ -103,3 +103,50 @@ async def test_cancelled_supervisor_run_clears_recovery_snapshot(settings):
     types = [e.type for e in run2.events]
     assert EventType.APPROVAL_REQUIRED.value not in types, "新任务不得再触达旧退款调用"
     assert run2.output == "整合后的最终答复", "新任务必须重新走主管决策（快照残留时会直接续跑旧子代理）"
+
+
+class _SlowMemory:
+    """收尾窗口占位：确认取消落在记忆抽取的 await 上（高-2 场景）。"""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.calls = 0
+
+    async def extract_and_store(self, subject, user_message, assistant_message):  # noqa: ANN001
+        self.calls += 1
+        self.entered.set()
+        await asyncio.sleep(0.6)
+
+
+async def test_cancel_after_completed_frame_keeps_terminal_state(settings):
+    """高-2：run.completed 帧已交付后，收尾窗口（记忆抽取/缓存写入）内被取消——
+    run 必须保持 completed、output 不变、不得向订阅者补推 run.cancelled。
+    原实现会把已交付的终态改写为 cancelled 并抹掉 output。"""
+    runner, _llm = make_kernel([turn(content="这是最终回答：订单已查到。")], settings, specs=[REACT_SPEC])
+    runner.memory = _SlowMemory()
+    session = await runner.create_session("alice", "cs")
+    rid = "run-r3-final"
+    queue = runner.subscribe(rid)
+    await runner.start_run(session.id, "查订单", run_id=rid)
+    seen = []
+    while True:
+        event = await queue.get()
+        seen.append(event.type)
+        if event.type in (EventType.RUN_COMPLETED.value, EventType.RUN_FAILED.value, EventType.RUN_CANCELLED.value):
+            break
+    assert seen[-1] == EventType.RUN_COMPLETED.value
+    run = await runner.get_run(rid)
+    assert run.status is RunStatus.COMPLETED
+    assert run.output == "这是最终回答：订单已查到。"
+
+    assert await runner.request_cancel(rid) is True
+    await runner.memory.entered.wait()  # 确认正处于收尾窗口
+    await asyncio.sleep(1.0)  # 等取消落地
+    extra = []
+    while not queue.empty():
+        extra.append(queue.get_nowait().type)
+    run = await runner.get_run(rid)
+    assert run.status is RunStatus.COMPLETED, f"终态被二次改写：{run.status} {run.error}"
+    assert run.output == "这是最终回答：订单已查到。", "已交付的回答不得被抹成 (run cancelled)"
+    assert EventType.RUN_CANCELLED.value not in [e.type for e in run.events], "不得补发 run.cancelled 帧"
+    assert EventType.RUN_CANCELLED.value not in extra, "订阅者不得在 completed 之后收到 run.cancelled"

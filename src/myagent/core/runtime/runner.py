@@ -602,7 +602,11 @@ class AgentRunner:
 
     async def _fail_run(self, run: RunRecord, loop: Any, exc: BaseException, *, cancelled: bool = False) -> None:
         """统一的失败终态化：状态、错误、终态事件按 stage→update_run→flush 契约落库
-        （全库核对二 中-10；循环失败的 except 分支与收尾兜底共用）。"""
+        （全库核对二 中-10；循环失败的 except 分支与收尾兜底共用）。
+
+        调用时机是"终态帧尚未交付"的失败/取消——交付后的收尾窗口由
+        _finalize_success 的 best-effort 块自行消化，不走这里（全库核对三 高-2）。
+        """
         run.status = RunStatus.CANCELLED if cancelled else RunStatus.FAILED
         if cancelled:
             run.output = "(run cancelled)"
@@ -674,26 +678,43 @@ class AgentRunner:
         staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
         run.events = list(loop.events.events)
         await self.store.update_run(run)
-        await loop.events.flush(staged)
-        # Auto-extract durable facts from this exchange (never blocks the answer).
-        if self.memory is not None:
+        try:
+            await loop.events.flush(staged)
+        except asyncio.CancelledError:
+            # 交付中断：状态此刻已落库为 completed（update_run 先于 flush）——按已交付
+            # 语义收场，不翻转终态（全库核对三 高-2）。
+            logger.info("run %s completed; terminal frame delivery interrupted", run.id)
+            self._drop_principal(run.id)
+            return
+        # 终态帧已送达订阅者：此后的记忆抽取/缓存写入/OTel/事件补写是 best-effort
+        # 收尾——窗口内被取消或失败一律保持已交付的 completed 终态（全库核对三 高-2：
+        # 原实现会经外层兜底把 run 翻成 cancelled、output 抹成 "(run cancelled)" 并在
+        # completed 帧之后补推 run.cancelled，终态契约与审计/历史互相矛盾）。
+        try:
+            # Auto-extract durable facts from this exchange (never blocks the answer).
+            if self.memory is not None:
+                with contextlib.suppress(Exception):
+                    await self.memory.extract_and_store(subject, content, final_content)
+                    await loop.events.emit(EventType.MEMORY_SAVED, {"extracted": True})
+            if cache is not None and final_content:
+                with contextlib.suppress(Exception):
+                    await cache.put(
+                        spec.name,
+                        content,
+                        final_content,
+                        metadata={"agent": spec.name, "layer": "exact"},
+                        subject=subject,
+                    )
             with contextlib.suppress(Exception):
-                await self.memory.extract_and_store(subject, content, final_content)
-                await loop.events.emit(EventType.MEMORY_SAVED, {"extracted": True})
-        if cache is not None and final_content:
-            with contextlib.suppress(Exception):
-                await cache.put(
-                    spec.name,
-                    content,
-                    final_content,
-                    metadata={"agent": spec.name, "layer": "exact"},
-                    subject=subject,
-                )
-        with contextlib.suppress(Exception):
-            self._export_otel_spans(run, loop.events.events)
-        run.events = list(loop.events.events)
-        await self.store.update_run(run)
-        self._drop_principal(run.id)
+                self._export_otel_spans(run, loop.events.events)
+            run.events = list(loop.events.events)
+            await self.store.update_run(run)
+        except asyncio.CancelledError:
+            logger.info("run %s delivered; best-effort finalization cancelled (terminal state kept)", run.id)
+        except Exception:  # noqa: BLE001 - 收尾补写失败只记日志，completed 终态保持不变
+            logger.exception("run %s best-effort finalization failed (terminal state kept)", run.id)
+        finally:
+            self._drop_principal(run.id)
 
     def _export_otel_spans(self, run: RunRecord, events: list[AgentEvent]) -> None:
         """终态时把 run 事件流映射为 OTel spans（run 总 span + 工具/LLM 子 span）。"""
@@ -946,17 +967,26 @@ class AgentRunner:
             await self._clear_recovery_snapshots(run.session_id)
             self._drop_principal(run.id)
             return
-        await self._finalize_success(
-            run=run,
-            session=session,
-            loop=loop,
-            spec=spec,
-            budget=budget,
-            state=state,
-            result=result,
-            subject=subject,
-            content=next((m.content for m in reversed(state.messages) if m.role is Role.USER), ""),
-        )
+        try:
+            await self._finalize_success(
+                run=run,
+                session=session,
+                loop=loop,
+                spec=spec,
+                budget=budget,
+                state=state,
+                result=result,
+                subject=subject,
+                content=next((m.content for m in reversed(state.messages) if m.role is Role.USER), ""),
+            )
+        except asyncio.CancelledError:
+            # 与首轮路径同款兜底：恢复分支的收尾故障/取消此前裸调上穿，任务带异常
+            # 终止会让 run 永久 running（全库核对三 高-2 顺带收口）。
+            await self._fail_run(run, loop, RunCancelled("cancelled during finalization"), cancelled=True)
+            raise
+        except Exception as exc:  # noqa: BLE001 - 收尾故障也必须终态化
+            await self._fail_run(run, loop, exc)
+            return
 
     # ───────────────────────── cancellation ─────────────────────────
     async def request_cancel(self, run_id: str) -> bool:
