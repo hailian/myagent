@@ -100,6 +100,7 @@ src/myagent/
 
 ## 安全设计（LLM 写代码 = 敌意输入）
 
+- 输出护栏的流式边界：token delta 是实时通道——`check_output`（block 规则 + PII 脱敏）在流结束后才跑，只能改写 `run.output` 与会话历史，**无法撤回已流出的 delta**；run_events 持久化层对 `message.*` 事件按审计同口径做 PII 脱敏（`tool.call` 参数同口径），重放/控制台历史以 `run.output` 为权威口径（全库核对三 中-7 如实声明）
 - Python 沙箱：独立进程 + `resource` 限额（CPU/内存/文件）+ 墙钟击杀 + `unshare -r -n -m -p -f` 四重命名空间——独立网络（外联回环/元数据全部阻断）+ **文件系统监狱**（tmpfs 根 + 只读绑定 /usr /lib /etc，venv 与工作区按原路径镜像；仓库 `.env`、数据库、宿主任意其他路径不可见）+ 独立 pidns（宿主进程列表不可见）+ 会话隔离工作区 + 环境变量清洗（`MYAGENT_TOOLS__SANDBOX_ISOLATE_FS` 可 auto/on/off，自检失败降级仅网络隔离并告警；强对抗多租户仍建议容器/gVisor）
 - SQL：只读连接 + `PRAGMA query_only` + authorizer 拒绝非读操作 + 关键字黑名单
 - HTTP 工具：私网/链路本地/元数据地址拦截（防 SSRF），重定向逐跳复检

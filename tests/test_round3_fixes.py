@@ -296,3 +296,35 @@ async def test_sanitize_keeps_interleaved_tool_result_after_resume(settings):
     orphan = tool_message("call_orphan", "孤儿结果")
     cleaned2 = sanitize_for_provider([user_message("q"), orphan])
     assert all(m.role.value != "tool" for m in cleaned2), "无请求的结果应被丢弃"
+
+
+async def test_run_events_persist_redacted_message_text(settings, tmp_path):
+    """中-7：message.delta / message.completed 事件落 run_events 时按审计同口径
+    做 PII 脱敏——原实现只有 tool.call 脱敏，模型输出里的手机号/卡号原样落库并
+    经 GET /runs/{id}/events 重放可见。"""
+    import json as _json
+
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+
+    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path / 'r3-events.db'}")
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    from myagent.core.guardrails import Guardrail
+
+    runner, _llm = make_kernel([turn(content="请拨打 13812345678 获取回执。")], settings, specs=[REACT_SPEC])
+    runner.services.guardrail = Guardrail()  # 与生产装配同款：输出护栏改写 run.output
+    runner.store = store
+    runner.memory = None
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "回执电话", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+
+    persisted = await store.get_run(run.id)
+    # 逐事件断言（delta 按 chunk 分片，整段 blob 拼接出现的号码不属于任何单条事件）
+    for event in persisted.events:
+        blob = _json.dumps(event.data, ensure_ascii=False)
+        assert "13812345678" not in blob, f"PII 手机号不得原样落 run_events：{event.type}"
+    completed = next(e for e in persisted.events if e.type == EventType.MESSAGE_COMPLETED.value)
+    assert "138****5678" in completed.data["content"], "message.completed 应按审计口径脱敏"
+    assert "请拨打" in completed.data["content"], "非敏感文本保留"
+    await engine.dispose()

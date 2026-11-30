@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ..core.events import AgentEvent, EventType
 from ..core.runtime.runner import RunRecord, RunStatus, SessionRecord, SessionStore
 from ..core.types import Message, Role, ToolCall
-from ..security.redact import redact_mapping
+from ..security.redact import redact_mapping, redact_text
 from ..utils import new_id
 from .models import AuditRow, EvalResultRow, FeedbackRow, MessageRow, RunEventRow, RunRow, SessionRow
 
@@ -171,7 +171,26 @@ class DatabaseStore(SessionStore):
                     continue
                 # TOOL_CALL 参数与审计同口径脱敏（全库核对二 低-19）：run_events 落库
                 # 与 GET /runs/{id}/events 回放均不带明文凭证。
-                data = redact_mapping(event.data) if event.type == EventType.TOOL_CALL.value else event.data
+                data = event.data
+                if event.type == EventType.TOOL_CALL.value:
+                    data = redact_mapping(data)
+                elif event.type in (
+                    EventType.MESSAGE_DELTA.value,
+                    EventType.MESSAGE_COMPLETED.value,
+                    EventType.REASONING_DELTA.value,
+                    EventType.RUN_COMPLETED.value,
+                ):
+                    # message.* 与 run.completed 事件按同一口径对自由文本做 PII 脱敏
+                    # （全库核对三 中-7）：输出护栏的 block 改写只发生在 run.output/
+                    # 会话历史，而 message.completed/delta 事件先于护栏实时产生并
+                    # 持久化——手机号/卡号等 PII 原样落 run_events 并经重放端点可见。
+                    # 已知边界：delta 逐帧脱敏对跨 chunk 切开的 PII 不可靠（流式
+                    # 通道本身同理），权威口径始终是 run.output。
+                    data = dict(data)
+                    for field in ("text", "content", "reasoning", "output"):
+                        value = data.get(field)
+                        if isinstance(value, str) and value:
+                            data[field] = redact_text(value)
                 session.add(
                     RunEventRow(
                         run_id=event.run_id,
