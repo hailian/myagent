@@ -447,9 +447,36 @@ class AgentRunner:
                     if message.id not in known:
                         merged.append(message)
                 session.messages = merged
+                # scratchpad 按键合并而非整字典替换（全库核对四 中-5）：state.scratchpad
+                # 是本 run 启动时的拷贝——并发 run（如停车 run 的恢复快照）在本 run
+                # 启动后写入 DB 的键会被整字典替换抹掉，审批恢复退化成整体重跑。
+                # 以库内现行为基线合并，用启动键基线（scratchpad_baseline）区分两种
+                # 「state 里没有」：基线里有（本 run 显式 pop，如完成清理）→ 删除
+                # 生效；基线里没有（陈旧拷贝未见过的并发写入）→ 保留库内值。
+                fresh_scratch = fresh.scratchpad if isinstance(fresh.scratchpad, dict) else {}
+                state_scratch = state.scratchpad if isinstance(state.scratchpad, dict) else {}
+                baseline = state.scratchpad_baseline
+                merged_scratch: dict[str, Any] = {}
+                for key, value in fresh_scratch.items():
+                    if key in state_scratch:
+                        merged_scratch[key] = state_scratch[key]
+                    elif baseline and key in baseline:
+                        continue  # 本 run 显式删除
+                    else:
+                        merged_scratch[key] = value  # 并发写入，保留
+                for key, value in state_scratch.items():
+                    if key not in fresh_scratch:
+                        merged_scratch[key] = value
+                if isinstance(fresh_scratch.get("citations"), dict) or isinstance(state_scratch.get("citations"), dict):
+                    # citations 追加式累积：两级键合并，保留并发 run 各自的引用
+                    merged_scratch["citations"] = {
+                        **(fresh_scratch.get("citations") or {}),
+                        **(state_scratch.get("citations") or {}),
+                    }
+                session.scratchpad = merged_scratch
             else:
                 session.messages = list(state.messages)
-            session.scratchpad = state.scratchpad
+                session.scratchpad = state.scratchpad
             await self.store.save_session(session)
 
     async def _execute(
@@ -458,6 +485,7 @@ class AgentRunner:
         state = ConversationState(
             messages=list(session.messages), rolling_summary=session.rolling_summary, scratchpad=session.scratchpad
         )
+        state.scratchpad_baseline = set(state.scratchpad)  # 中-5：合并时区分显式删除与陈旧拷贝
         budget = LoopBudget(
             max_steps=spec.max_steps,
             max_cost=self.services.settings.agent.max_cost_per_run if self.services.settings else 2.0,
@@ -527,21 +555,21 @@ class AgentRunner:
         except ApprovalRequired as exc:
             run.status = RunStatus.WAITING_APPROVAL
             run.pending_call = exc.tool_call
-            # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
-            # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
-            await self._persist_session(session, state)
-            # 停车也持久化预算快照（全库核对一 中-22）：恢复时按已消耗步数/成本续算，
-            # 否则恢复即归零、多次审批的 run 实际预算 N 倍、run.usage 低报。
-            run.usage = {
-                **budget.usage.model_dump(),
-                "steps": budget.steps,
-                "tool_calls": budget.tool_calls,
-                "tool_errors": budget.tool_errors,
-            }
-            # Persist *before* fanning out: the client may POST its decision the
-            # moment the event arrives, and the endpoint must already see the parked status.
-            await self.store.update_run(run)
             try:
+                # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
+                # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
+                await self._persist_session(session, state)
+                # 停车也持久化预算快照（全库核对一 中-22）：恢复时按已消耗步数/成本续算，
+                # 否则恢复即归零、多次审批的 run 实际预算 N 倍、run.usage 低报。
+                run.usage = {
+                    **budget.usage.model_dump(),
+                    "steps": budget.steps,
+                    "tool_calls": budget.tool_calls,
+                    "tool_errors": budget.tool_errors,
+                }
+                # Persist *before* fanning out: the client may POST its decision the
+                # moment the event arrives, and the endpoint must already see the parked status.
+                await self.store.update_run(run)
                 await loop.events.emit(
                     EventType.APPROVAL_REQUIRED,
                     {
@@ -554,17 +582,20 @@ class AgentRunner:
                 run.events = list(loop.events.events)
                 await self.store.update_run(run)
             except asyncio.CancelledError:
-                # 停车写入窗口被 request_cancel 的 task.cancel() 打断：此处已离开
-                # 上方 try 的 except 链，CancelledError 直接上抛会让任务带异常终止、
-                # DB 永远停在 waiting_approval（并发 slot 泄漏，会话可被楔死）。
-                # 按取消意图终态化（对齐下方 RunCancelled/CancelledError 处理）。
+                # 停车写入窗口被 request_cancel 的 task.cancel() 打断（全库核对四
+                # 中-6：原内层守卫只盖 emit 段，_persist_session/首个 update_run
+                # 悬空——CancelledError 在 except 块内不被同级处理器捕获，任务带
+                # 异常终止、DB 楔在 running）。按取消意图终态化并清理恢复快照
+                # （对齐全库核对三 高-1 的取消口径）。
                 run.status = RunStatus.CANCELLED
+                run.pending_call = None
                 run.output = "(run cancelled)"
                 run.finished_at = time.time()
                 staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while parking"})
                 run.events = list(loop.events.events)
                 await self.store.update_run(run)
                 await loop.events.flush(staged)
+                await self._clear_recovery_snapshots(run.session_id)
                 self._drop_principal(run.id)
                 return
             return
@@ -827,6 +858,7 @@ class AgentRunner:
         state = ConversationState(
             messages=list(session.messages), rolling_summary=session.rolling_summary, scratchpad=session.scratchpad
         )
+        state.scratchpad_baseline = set(state.scratchpad)  # 中-5：合并时区分显式删除与陈旧拷贝
         budget = LoopBudget(
             max_steps=spec.max_steps,
             max_cost=self.services.settings.agent.max_cost_per_run if self.services.settings else 2.0,
@@ -943,29 +975,47 @@ class AgentRunner:
         except ApprovalRequired as exc:  # another call needs approval
             run.status = RunStatus.WAITING_APPROVAL
             run.pending_call = exc.tool_call
-            # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
-            # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
-            await self._persist_session(session, state)
-            run.usage = {
-                **budget.usage.model_dump(),
-                "steps": budget.steps,
-                "tool_calls": budget.tool_calls,
-                "tool_errors": budget.tool_errors,
-            }
-            # Persist *before* fanning out: the client may POST its decision the
-            # moment the event arrives, and the endpoint must already see the parked status.
-            await self.store.update_run(run)
-            await loop.events.emit(
-                EventType.APPROVAL_REQUIRED,
-                {
-                    "tool": exc.tool_call.name,
-                    "arguments": exc.tool_call.arguments,
-                    "tool_call_id": exc.tool_call.id,
-                    "reason": exc.reason,
-                },
-            )
-            run.events = list(loop.events.events)
-            await self.store.update_run(run)
+            try:
+                # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
+                # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
+                await self._persist_session(session, state)
+                run.usage = {
+                    **budget.usage.model_dump(),
+                    "steps": budget.steps,
+                    "tool_calls": budget.tool_calls,
+                    "tool_errors": budget.tool_errors,
+                }
+                # Persist *before* fanning out: the client may POST its decision the
+                # moment the event arrives, and the endpoint must already see the parked status.
+                await self.store.update_run(run)
+                await loop.events.emit(
+                    EventType.APPROVAL_REQUIRED,
+                    {
+                        "tool": exc.tool_call.name,
+                        "arguments": exc.tool_call.arguments,
+                        "tool_call_id": exc.tool_call.id,
+                        "reason": exc.reason,
+                    },
+                )
+                run.events = list(loop.events.events)
+                await self.store.update_run(run)
+            except asyncio.CancelledError:
+                # 二次停车写入窗口被取消（全库核对四 中-6）：审批认领时 DB 已置
+                # running、pending_call 已清——本段全部位于 except ApprovalRequired
+                # 处理器内，CancelledError 不被同级处理器捕获、任务带异常终止，
+                # DB 永远停在 running（并发 slot 泄漏、会话最终 429、无 API 可救）。
+                # 按取消意图终态化并清理恢复快照。
+                run.status = RunStatus.CANCELLED
+                run.pending_call = None
+                run.output = "(run cancelled)"
+                run.finished_at = time.time()
+                staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while parking"})
+                run.events = list(loop.events.events)
+                await self.store.update_run(run)
+                await loop.events.flush(staged)
+                await self._clear_recovery_snapshots(run.session_id)
+                self._drop_principal(run.id)
+                return
             return
         except RunCancelled:
             run.status = RunStatus.CANCELLED

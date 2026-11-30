@@ -101,6 +101,10 @@ class ConversationState:
     # 恢复快照（全库核对二 高-5）：plan_execute/supervisor 的续跑状态；与会话
     # scratchpad 同一对象，随会话持久化，审批恢复（含跨重启）可见。
     scratchpad: dict[str, Any] = field(default_factory=dict)
+    # 本 run 启动时的 scratchpad 键基线（全库核对四 中-5）：_persist_session 合并时
+    # 用它区分「本 run 显式删除的键」（完成清理的 pop，删除语义生效）与「陈旧拷贝
+    # 里本来就没有的键」（并发 run 写入，须保留）。子代理副本不落会话，缺省为空。
+    scratchpad_baseline: set[str] = field(default_factory=set)
 
     def add(self, message: Message) -> None:
         self.messages.append(message)

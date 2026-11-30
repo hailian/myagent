@@ -9,6 +9,7 @@ import asyncio
 import json
 import socket
 import time
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -298,3 +299,126 @@ async def test_deny_closure_message_persisted_when_resume_fails(settings):
     stored = await runner.get_session(session.id)
     closure = [m for m in stored.messages if m.role is Role.TOOL and m.tool_call_id == pending_id]
     assert closure and "用户拒绝了该操作" in closure[-1].content, "deny 闭合消息未落会话"
+
+
+# ───────────────────────── 中-5：并发收尾不得抹掉停车 run 的恢复快照 ─────────────────────────
+
+
+class _DBLikeStore:
+    """复刻 DB 仓储语义：get_session 每次返回深拷贝（无共享对象），save_session 落库。"""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, Any] = {}
+
+    async def get_session(self, session_id):
+        row = self.rows.get(session_id)
+        return deepcopy(row) if row is not None else None
+
+    async def save_session(self, session):
+        self.rows[session.id] = deepcopy(session)
+
+
+class _RunnerStub:
+    """_persist_session 只依赖 store 与每会话锁——最小桩即可直接测合并语义。"""
+
+    def __init__(self, store) -> None:
+        self.store = store
+        self._session_locks: dict[str, asyncio.Lock] = {}
+
+
+async def test_persist_session_merges_scratchpad_instead_of_replacing(settings):
+    """修复前 `_persist_session` 用本 run 启动时的旧 scratchpad 整字典替换库内
+    现行——并发 run（如停车 run）在本 run 启动后写入的恢复快照被抹掉，批准恢复
+    退化成整体重跑（重新规划、以新 call id 二次请求同一退款）。修复后以库内
+    现行为基线按键合并：基线区分「显式删除」与「陈旧拷贝未见过的键」；citations
+    追加式累积两级合并；state 自己写过的键仍覆盖。"""
+    from myagent.core.agents.loops import ConversationState
+    from myagent.core.runtime.runner import AgentRunner, SessionRecord
+    from myagent.core.types import user_message
+
+    store = _DBLikeStore()
+    base = SessionRecord(id="s1", subject="alice", agent="analyst")
+    base.messages = [user_message("退款 ORD-1")]
+    # 停车 run A 已把恢复快照与自己的引用写入库
+    base.scratchpad = {
+        "plan_execute": {"plan": [{"id": 1, "title": "退款"}], "step_index": 0},
+        "citations": {"1": {"document_id": "d1"}},
+    }
+    store.rows["s1"] = deepcopy(base)
+
+    # 并发 run B：启动早于 A 停车，state 里的 scratchpad 是「无快照」的陈旧拷贝
+    # （启动基线为空），但带了 B 自己的新消息（复用基线消息对象保证同 id）与引用
+    stale_state = ConversationState(
+        messages=[base.messages[0], user_message("你好")],
+        scratchpad={"citations": {"2": {"document_id": "d2"}}},
+    )
+    await AgentRunner._persist_session(_RunnerStub(store), deepcopy(base), stale_state)
+
+    merged = store.rows["s1"]
+    assert "plan_execute" in merged.scratchpad, "陈旧拷贝整字典替换抹掉了停车 run 的恢复快照"
+    assert set(merged.scratchpad.get("citations", {})) == {"1", "2"}, "citations 应两级合并保留双方引用"
+    assert [m.content for m in merged.messages] == ["退款 ORD-1", "你好"], "B 的新消息应按 id 追加"
+
+    # state 自己写过的键仍要覆盖库内旧值（A 的循环刷新快照语义）
+    refreshed = ConversationState(
+        messages=list(stale_state.messages),
+        scratchpad={"plan_execute": {"plan": [], "step_index": 1}, "citations": {"2": {"document_id": "d2"}}},
+        scratchpad_baseline={"plan_execute", "citations"},
+    )
+    await AgentRunner._persist_session(_RunnerStub(store), deepcopy(merged), refreshed)
+    assert store.rows["s1"].scratchpad["plan_execute"]["step_index"] == 1, "state 自己的键必须覆盖库内旧值"
+
+    # 基线里存在、state 已 pop 的键（完成清理语义）→ 删除生效，不因合并复活
+    cleaned = ConversationState(
+        messages=list(stale_state.messages),
+        scratchpad={"citations": {"2": {"document_id": "d2"}}},
+        scratchpad_baseline={"plan_execute", "citations"},
+    )
+    await AgentRunner._persist_session(_RunnerStub(store), deepcopy(store.rows["s1"]), cleaned)
+    assert "plan_execute" not in store.rows["s1"].scratchpad, "完成清理的 pop 不得被合并复活"
+
+
+# ───────────────────────── 中-6：二次停车写入窗口被取消不得楔死 run ─────────────────────────
+
+
+async def test_second_park_cancel_window_does_not_wedge(settings):
+    """恢复 run 二次停车时取消命中持久化窗口——修复前整段位于 except
+    ApprovalRequired 处理器内、无取消兜底，任务带 CancelledError 死亡，DB 永远
+    停在 running（认领时 pending_call 已清、无 API 可救，并发 slot 永久泄漏）。"""
+    from .test_agent_kernel import turn as kturn
+    from .test_round3_fixes import _wait_park
+
+    spec = AgentSpec(name="cs", mode="react", max_steps=3)
+    runner, llm = make_kernel(
+        [
+            kturn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 99})]),  # 首次停车
+            kturn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 99})]),  # 恢复后二次停车
+            kturn(content="不该被消费"),
+        ],
+        settings,
+        specs=[spec],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款 ORD-1")
+    run = await _wait_park(runner, run.id)
+    original_update = runner.store.update_run
+
+    async def slow_update(data):
+        if data.status is RunStatus.WAITING_APPROVAL:  # 只延迟二次停车的落库，制造取消窗口
+            await asyncio.sleep(0.4)
+        return await original_update(data)
+
+    runner.store.update_run = slow_update
+    await runner.decide_approval(run.id, "approve")
+    await asyncio.sleep(0.15)  # 恢复 run 已进入二次停车窗口（update_run 挂起中）
+    assert len(llm.calls) == 2, "恢复 run 应已发起第二次调用（进入二次停车）"
+    assert await runner.request_cancel(run.id) is True
+    final = run
+    for _ in range(200):
+        final = await runner.get_run(run.id)
+        if final.status is RunStatus.CANCELLED:
+            break
+        await asyncio.sleep(0.05)
+    assert final.status is RunStatus.CANCELLED, f"取消窗口楔死在 {final.status}"
+    assert final.pending_call is None
+    assert await runner.request_cancel(run.id) is False, "已终态的 run 不得再次可取消"
