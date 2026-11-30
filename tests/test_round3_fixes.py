@@ -5,6 +5,7 @@
 
 import asyncio
 import contextlib
+import os
 
 import httpx2
 import pytest
@@ -674,3 +675,29 @@ async def test_editor_role_can_use_readonly_sql(settings, tmp_path):
     assert run.status is RunStatus.COMPLETED, run.error
     tool_results = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_RESULT.value]
     assert "sql_query" in tool_results, f"editor 发起的 SQL 腿必须真实执行：{tool_results}"
+
+
+async def test_python_execute_cleans_stale_workspaces(settings, tmp_path):
+    """低-17：clean_workspace 接线到 python_execute——原先定义后零调用，每会话
+    工作区目录随会话数无界累积。超过 keep_last=50 时最旧的被清理。"""
+    from myagent.core.tools.base import ToolContext
+    from myagent.tools import sandbox
+    from tests.test_agent_kernel import _ContainerStub
+
+    base = tmp_path / "sandbox"
+    base.mkdir()
+    for i in range(52):
+        stale = base / f"sess-{i:03d}"
+        stale.mkdir()
+        os.utime(stale, (1_000_000_000 + i, 1_000_000_000 + i))  # 递增 mtime，前两个最旧
+    fresh = base / "sess-active"
+    fresh.mkdir()
+    ctx = ToolContext(session_id="sess-active", user_id="bob", services=_ContainerStub(settings))
+    # 让活动会话工作区指向 tmp_path 下的 sandbox 目录
+    settings.tools.sandbox_dir = base
+    result = await sandbox.python_execute.run({"code": "print('ok')"}, ctx)
+    assert result.success, result.output
+    remaining = sorted(p.name for p in base.iterdir() if p.is_dir())
+    assert len(remaining) <= 51, f"超出 keep_last 的最旧工作区应被清理：{len(remaining)}"
+    assert "sess-000" not in remaining and "sess-001" not in remaining, "最旧两个应被删除"
+    assert "sess-active" in remaining, "活动会话工作区保留"

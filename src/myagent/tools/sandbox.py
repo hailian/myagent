@@ -473,6 +473,12 @@ def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: i
     """Run Python code in an isolated sandbox (pandas, numpy, matplotlib available).
     Files can be read/written in the workspace; print() output is returned."""
     root = sandbox_root(ctx)
+    # 顺手清理最旧的会话工作区（全库核对三 低-17）：clean_workspace 原先是死代码，
+    # 每会话一目录长期累积磁盘无界增长。仅保留最新 keep_last=50 个会话的工作区。
+    with contextlib.suppress(Exception):
+        removed = clean_workspace(root.parent)
+        if removed:
+            logger.info("cleaned %d stale sandbox workspace(s) under %s", removed, root.parent)
     settings = ctx.services.settings if ctx.services else None
     timeout = float(settings.tools.python_timeout) if settings else 60.0
     # duck-typed：旧 Settings 快照可能没有该字段（AGENTS 约定）

@@ -18,6 +18,7 @@
 
 #### 2026-11-30 全库核对批次·第三轮（对应仓库根 list.md，条目编号即其 高/中/低-N）
 
+- **接线会话工作区清理 `clean_workspace`**（低-17）：函数定义后全仓零调用——每会话一个工作区目录（含上传文件/图表/脚本）随会话数无界累积。现在 `python_execute` 每次执行前顺手清理：工作区数超过 keep_last=50 时删除最旧的（活动会话目录 mtime 最新，天然保留；失败静默不影响执行）。回归测试：52 个工作区下执行一次，最旧两个被删、活动会话保留。
 - **editor 角色补 `sql:readonly`**（低-16）：`sql_query` 工具声明该权限而内置 editor 角色没有——默认部署里 data_analyst 场景的 SQL 腿对 editor 必被 `hide_unauthorized` 隐藏（模型看不到工具）或权限拒绝（实测 editor 直调 sql_query → tool_permission_denied），README「数据分析…只读 SQL」只对 admin 成立。现在 editor 持有 `sql:readonly`（viewer 仍不持有）。回归测试：与低-15 同款离线场景改由 editor 发起，SQL 腿真实执行；viewer 权限断言不放宽。
 - **离线 DemoLLM 支撑 plan_execute，data_analysis 示例离线跑通**（低-15）：原先规划环节 echo 兜底——`_parse_plan` 从修正提示词里捞出 `{"title": "…"}` 占位模板当计划（实测离线运行计划标题全是"…"）、步骤零工具调用、综合报"专家结果为空，无法汇总"——README「五个场景离线可跑」对 data_analysis 不成立。现在：DemoLLM 识别 PLAN_PROMPT 规划调用并输出可执行的单步计划（目标即步骤），步骤执行按既有意图规则真实调工具（data_analysis 实测发起 sql_query），综合环节从历史工具结果生成摘要（原先无论是否执行过工具都报空）；`examples/data_analysis.py` 的演示库键名改为 `default`（与工具默认参数一致）。回归测试：离线 plan_execute 全链路（真实计划标题 → sql_query 真实执行 → 综合含查询结果行）。
 - **`prompts/agents.yaml` 头注如实描述失效机制**（低-14，"修复无效"清单 +1）：文件头注仍写"缓存按文件 mtime 失效"（实现为内容 blake2b 指纹）——第二轮低-32⑪ 声称已随文档提交更正，实际未改。现更正并加测试钉住（头注禁再出现 mtime 字样）。
