@@ -31,6 +31,9 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "tool:invoke:read",
             "tool:invoke:write",
             "tool:invoke:dangerous",
+            # 只读 SQL（全库核对三 低-16）：sql_query 声明该权限而 editor 原先没有——
+            # 默认角色下 data_analyst 场景的 SQL 腿必被 hide_unauthorized 隐藏/拒绝
+            "sql:readonly",
             "mcp:use",
             "eval:run",
             "audit:read",

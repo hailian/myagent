@@ -630,3 +630,47 @@ async def test_offline_demo_model_drives_plan_execute(settings, tmp_path):
     tool_results = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_RESULT.value]
     assert "sql_query" in tool_results, f"步骤必须真实调用 SQL 工具：{tool_results}"
     assert "无线降噪耳机" in run.output, f"综合应包含真实查询结果：{run.output!r}"
+
+
+async def test_editor_role_can_use_readonly_sql(settings, tmp_path):
+    """低-16：editor 角色补 sql:readonly——sql_query 声明该权限而内置 editor 原先
+    没有，默认角色下 data_analyst 的 SQL 腿必被权限拒绝/工具隐藏。用与低-15 同款
+    离线场景、editor 发起，SQL 腿必须真实执行。"""
+    from myagent.core.agents.loops import LoopServices
+    from myagent.core.context_engineering import ContextBuilder
+    from myagent.core.llm.fake import DemoLLM
+    from myagent.core.runtime.runner import AgentRunner
+    from myagent.core.tools.base import ToolRegistry
+    from myagent.security.permissions import Principal, has_permission
+    from myagent.tools.business import seed_demo_sqlite
+    from myagent.tools.sql import sql_query
+    from tests.test_agent_kernel import _ContainerStub, _RouterStub, boom_tool, get_order, process_refund
+
+    editor = Principal.from_roles("analyst", ["editor"])
+    assert has_permission(editor, "sql:readonly"), "editor 必须持有 sql:readonly"
+    viewer = Principal.from_roles("c", ["viewer"])
+    assert not has_permission(viewer, "sql:readonly"), "viewer 仍不持有（只读分析不给最小角色）"
+
+    db_path = seed_demo_sqlite(tmp_path / "sales_demo.db")
+    settings.tools.sql_databases = {"default": str(db_path)}
+    spec = AgentSpec(name="analyst", mode="plan_execute", system_prompt="数据分析师", use_memory=False, use_knowledge=False, max_steps=8)
+    llm = DemoLLM(model="demo-rules")
+    registry = ToolRegistry(approval_policy="dangerous")
+    registry.register_all([get_order, process_refund, boom_tool, sql_query])
+    services = LoopServices(
+        router=_RouterStub(llm),
+        registry=registry,
+        context_builder=ContextBuilder(max_input_tokens=8_000, keep_last=12),
+        settings=settings,
+        container=_ContainerStub(settings),
+    )
+    agents = AgentRegistry()
+    agents.register(spec)
+    runner = AgentRunner(services, agents, approval_policy="dangerous", max_seconds_per_run=30)
+    session = await runner.create_session("analyst", "analyst")
+    run = await runner.start_run(
+        session.id, "统计每个商品类别的销量和销售额，找出卖得最好的类别", run_id="run-r3-sql", wait=True, principal=editor
+    )
+    assert run.status is RunStatus.COMPLETED, run.error
+    tool_results = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_RESULT.value]
+    assert "sql_query" in tool_results, f"editor 发起的 SQL 腿必须真实执行：{tool_results}"
