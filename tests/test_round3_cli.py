@@ -108,3 +108,19 @@ async def test_demo_runs_four_scenarios_offline(tmp_path, capsys):
     assert "ORD20240001" in out
     # 离线演示模型如实报 demo-rules（低-3），此处不触网：断言无真实模型痕迹
     assert "glm-4-flash" not in out
+
+
+def test_offline_demo_factory_reports_demo_rules(tmp_path):
+    """低-19：懒创建工厂的 DemoLLM 也必须如实报 demo-rules——预填实例修了
+    （低-3/中-17），工厂仍用 spec.model，热加载新增 spec 即复发谎报。"""
+    from myagent.core.llm.router import ModelRouter
+    from myagent.server.state import _install_demo_models
+    from tests.test_api import make_settings
+
+    settings = make_settings(tmp_path)
+    settings.llm.api_key = ""  # offline
+    router = ModelRouter(settings.resolve_model_specs(), settings.routing)
+    _install_demo_models(router)
+    spec = next(iter(router.specs.values()))
+    created = router._factory(spec, [], metrics=None)  # noqa: SLF001 - 钉住工厂行为
+    assert created.model == "demo-rules", f"工厂创建的 DemoLLM 不得沿用真实模型名：{created.model}"

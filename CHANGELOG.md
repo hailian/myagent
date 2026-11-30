@@ -18,6 +18,7 @@
 
 #### 2026-11-30 全库核对批次·第三轮（对应仓库根 list.md，条目编号即其 高/中/低-N）
 
+- **懒创建 DemoLLM 工厂如实报 `demo-rules`**（低-19）：`_install_demo_models` 预填实例已如实改名（低-3/中-17），但 `router._factory` 仍 `DemoLLM(model=spec.model)`——当前预填覆盖全部 specs 时工厂不可达，热加载新增 spec 即复发"离线事件谎报 glm-4-flash"且无测试钉住。现在工厂与预填同口径。回归测试：直接调用工厂断言 `model == "demo-rules"`。
 - **cli.py 离线测试补齐**（低-18）：309 语句此前 0% 覆盖——README 三条入门命令（serve/chat/demo）与 eval/eval-compare/audit-purge/kb-reembed/mcp 子命令无任何测试，第二轮在其中修出过三个 bug 后同类回归仍无网。新增 `tests/test_round3_cli.py` 7 例（全离线）：无命令打印帮助、--help 列全九个子命令、audit-purge 未传参回落配置值（">None 天"回归钉）、eval 冒烟 + 报告落盘、eval-compare 趋势判定与缺失 ID 退出码、mcp probe 未配置指引、demo 四场景离线（带真实 key 也强制演示模型的低-1 语义一并钉住）。`cli.py` 覆盖 0%→54.4%（serve/chat REPL 两个交互入口除外），总覆盖率 88.6%。
 - **接线会话工作区清理 `clean_workspace`**（低-17）：函数定义后全仓零调用——每会话一个工作区目录（含上传文件/图表/脚本）随会话数无界累积。现在 `python_execute` 每次执行前顺手清理：工作区数超过 keep_last=50 时删除最旧的（活动会话目录 mtime 最新，天然保留；失败静默不影响执行）。回归测试：52 个工作区下执行一次，最旧两个被删、活动会话保留。
 - **editor 角色补 `sql:readonly`**（低-16）：`sql_query` 工具声明该权限而内置 editor 角色没有——默认部署里 data_analyst 场景的 SQL 腿对 editor 必被 `hide_unauthorized` 隐藏（模型看不到工具）或权限拒绝（实测 editor 直调 sql_query → tool_permission_denied），README「数据分析…只读 SQL」只对 admin 成立。现在 editor 持有 `sql:readonly`（viewer 仍不持有）。回归测试：与低-15 同款离线场景改由 editor 发起，SQL 腿真实执行；viewer 权限断言不放宽。

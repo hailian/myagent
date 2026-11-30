@@ -222,7 +222,10 @@ def _install_demo_models(router: ModelRouter) -> None:
         # 模型名如实报 demo-rules——原实现沿用 spec.model（glm-4-flash），离线
         # 事件的 agent.started 谎报了真实模型名（全库核对一 低-3）
         router._llms[name] = DemoLLM(model="demo-rules", pricing=spec.pricing)  # noqa: SLF001
-    router._factory = lambda spec, fallbacks, **kwargs: DemoLLM(model=spec.model, pricing=spec.pricing)  # noqa: SLF001
+    # 懒创建工厂同样如实报 demo-rules（全库核对三 低-19）：原先 model=spec.model——
+    # 预填覆盖不到的 spec（如热加载新增）经工厂创建时会复发"离线事件谎报
+    # glm-4-flash"（第二轮中-17 同源，无测试钉住）。
+    router._factory = lambda spec, fallbacks, **kwargs: DemoLLM(model="demo-rules", pricing=spec.pricing)  # noqa: SLF001
 
 
 def _demo_llm(router: ModelRouter):
