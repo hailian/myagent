@@ -334,10 +334,11 @@ def test_production_config_guardrails(tmp_path: Path):
         build(auth={"enabled": False}, cors_origins=["*"])
     with pytest.raises(ValueError, match="rate limiting"):
         build(auth={"enabled": False}, rate_limit={"enabled": False}, **compliant_cors)
-    # 弱 JWT secret 拒绝（list.md 低-6）
+    # 弱 JWT secret 拒绝（list.md 低-6）。sandbox_dir 走 tools 嵌套（顶层 kwarg 会被
+    # extra="ignore" 吞掉；低-23 收紧派生路径护栏后必须显式设置才能过沙箱检查）
     with pytest.raises(ValueError, match="JWT secret"):
-        build(auth={**base["auth"], "jwt_secret": "short"}, **compliant_cors, sandbox_dir=tmp_path / "sb")
-    build(auth={"enabled": False}, **compliant_cors)  # auth 关 + 其余合规 → 可启动
+        build(auth={**base["auth"], "jwt_secret": "short"}, **compliant_cors, tools={"sandbox_dir": tmp_path / "sb"})
+    build(auth={"enabled": False}, **compliant_cors, tools={"sandbox_dir": tmp_path / "sb"})  # auth 关 + 其余合规 → 可启动
     # 审计关闭拒绝
     with pytest.raises(ValueError, match="audit disabled"):
         build(audit={"enabled": False}, **compliant_cors, **base)
@@ -348,7 +349,7 @@ def test_production_config_guardrails(tmp_path: Path):
     with pytest.raises(ValueError, match="sandbox"):
         build(data_dir=Path("data"), **compliant_cors, **base)
     # 合规配置通过
-    ok = build(cors_origins=["https://console.example.com"], sandbox_dir=tmp_path / "sandbox", **base)
+    ok = build(cors_origins=["https://console.example.com"], tools={"sandbox_dir": tmp_path / "sandbox"}, **base)
     assert ok.environment == "production"
 
 
