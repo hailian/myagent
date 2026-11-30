@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ...errors import ApprovalRequired, LLMBudgetExceededError, LLMParseError, RunCancelled
-from ...utils import extract_json, truncate_text
+from ...utils import estimate_tokens, extract_json, truncate_text
 from ..events import EventEmitter, EventType
 from ..llm.base import BaseLLM, ChatParams
 from ..llm.router import RouteHint
@@ -190,7 +190,12 @@ class BaseLoop:
         else:
             # stream without usage → estimate so budgets still bind（含计价：Provider
             # 不回报 usage 时成本预算也不至于恒 0；pricing 未配置时 cost 为 0）
-            estimated = Usage(input_tokens=sum(len(m.content) for m in messages) // 3, output_tokens=len(message.content) // 3)
+            # 无 usage 回报时的估算用 estimate_tokens（全库核对四 杂项：len//3 对
+            # 中文低估约 3 倍，成本预算在该降级路径上迟迟不收紧）
+            estimated = Usage(
+                input_tokens=sum(estimate_tokens(m.content) for m in messages),
+                output_tokens=estimate_tokens(message.content),
+            )
             estimated.cost = llm.cost(estimated)
             message.metadata["usage"] = estimated
             budget.add(estimated)

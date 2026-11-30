@@ -187,7 +187,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/metrics", tags=["ops"])
     async def metrics():
         if state.services.metrics is None:
-            return JSONResponse(status_code=404, content={"error": {"code": "not_found", "message": "metrics disabled"}})
+            # 信封统一四键（全库核对四 杂项）：缺 details/retryable 的双键信封不一致
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"code": "not_found", "message": "metrics disabled", "details": None, "retryable": False}},
+            )
         from fastapi.responses import Response
 
         return Response(content=state.services.metrics.render(), media_type="text/plain; version=0.0.4")

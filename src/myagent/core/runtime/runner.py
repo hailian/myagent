@@ -603,6 +603,9 @@ class AgentRunner:
                     "steps": budget.steps,
                     "tool_calls": budget.tool_calls,
                     "tool_errors": budget.tool_errors,
+                    # 墙钟剩余随快照持久化（全库核对四 杂项）：恢复时续算——原实现
+                    # 恢复即全额重置 deadline，反复停车-批准可无限延长墙钟。
+                    "wall_clock_left": max(0.0, (budget.deadline or 0.0) - time.monotonic()),
                 }
                 # Persist *before* fanning out: the client may POST its decision the
                 # moment the event arrives, and the endpoint must already see the parked status.
@@ -659,7 +662,7 @@ class AgentRunner:
             self._drop_principal(run.id)
             return
         except Exception as exc:  # noqa: BLE001 - any loop failure fails the run visibly
-            await self._fail_run(run, loop, exc)
+            await self._fail_run(run, loop, exc, budget=budget)
             return
         try:
             await self._finalize_success(
@@ -676,13 +679,28 @@ class AgentRunner:
         except asyncio.CancelledError:
             # 收尾窗口被取消（全库核对二 中-10）：不兜底则 run 永远停在 running、
             # 无终态事件、取消也无法补救（并发 slot 泄漏）。按取消意图终态化。
-            await self._fail_run(run, loop, RunCancelled("cancelled during finalization"), cancelled=True)
+            await self._fail_run(run, loop, RunCancelled("cancelled during finalization"), cancelled=True, budget=budget)
             raise
         except Exception as exc:  # noqa: BLE001 - 收尾故障（护栏/记忆/缓存/落库）也必须终态化
-            await self._fail_run(run, loop, exc)
+            await self._fail_run(run, loop, exc, budget=budget)
             return
 
-    async def _fail_run(self, run: RunRecord, loop: Any, exc: BaseException, *, cancelled: bool = False) -> None:
+    @staticmethod
+    def _terminal_usage(budget: Any) -> dict[str, Any]:
+        """失败/取消终态的 usage 快照（全库核对四 杂项：失败路径成本/Token 漏账）。"""
+        if budget is None:
+            return {}
+        return {
+            **budget.usage.model_dump(),
+            "steps": budget.steps,
+            "tool_calls": budget.tool_calls,
+            "tool_errors": budget.tool_errors,
+            "wall_clock_left": max(0.0, (budget.deadline or 0.0) - time.monotonic()),
+        }
+
+    async def _fail_run(
+        self, run: RunRecord, loop: Any, exc: BaseException, *, cancelled: bool = False, budget: Any = None
+    ) -> None:
         """统一的失败终态化：状态、错误、终态事件按 stage→update_run→flush 契约落库
         （全库核对二 中-10；循环失败的 except 分支与收尾兜底共用）。
 
@@ -694,6 +712,10 @@ class AgentRunner:
             run.output = "(run cancelled)"
         run.error = f"{exc.__class__.__name__}: {exc}"
         run.finished_at = time.time()
+        # 失败/取消也落 usage（全库核对四 杂项）：失败路径的成本/Token 漏账——
+        # 评测成本断言对 failed run 空过、成本面板漏账、预算消耗不可审计。
+        if budget is not None and not run.usage:
+            run.usage = self._terminal_usage(budget)
         event_type = EventType.RUN_CANCELLED if cancelled else EventType.RUN_FAILED
         staged = loop.events.stage(event_type, {"error": run.error, "reason": "cancelled by user" if cancelled else run.error})
         run.events = self._collect_events(run, loop)
@@ -908,6 +930,10 @@ class AgentRunner:
         budget.steps = int(prior_usage.get("steps") or 0)
         budget.tool_calls = int(prior_usage.get("tool_calls") or 0)
         budget.tool_errors = int(prior_usage.get("tool_errors") or 0)
+        # 墙钟续算（全库核对四 杂项）：停车快照里的剩余时间接回，而不是全额重置
+        wall_left = prior_usage.get("wall_clock_left")
+        if wall_left is not None:
+            budget.deadline = time.monotonic() + max(0.0, float(wall_left))
         budget.usage = Usage(
             input_tokens=int(prior_usage.get("input_tokens") or 0),
             output_tokens=int(prior_usage.get("output_tokens") or 0),
@@ -1022,6 +1048,9 @@ class AgentRunner:
                     "steps": budget.steps,
                     "tool_calls": budget.tool_calls,
                     "tool_errors": budget.tool_errors,
+                    # 墙钟剩余随快照持久化（全库核对四 杂项）：恢复时续算——原实现
+                    # 恢复即全额重置 deadline，反复停车-批准可无限延长墙钟。
+                    "wall_clock_left": max(0.0, (budget.deadline or 0.0) - time.monotonic()),
                 }
                 # Persist *before* fanning out: the client may POST its decision the
                 # moment the event arrives, and the endpoint must already see the parked status.
@@ -1058,6 +1087,7 @@ class AgentRunner:
         except RunCancelled:
             run.status = RunStatus.CANCELLED
             run.finished_at = time.time()
+            run.usage = self._terminal_usage(budget)  # 失败/取消也落 usage（全库核对四 杂项）
             staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
             run.events = self._collect_events(run, loop)
             await self.store.update_run(run)
@@ -1068,6 +1098,7 @@ class AgentRunner:
         except asyncio.CancelledError:
             run.status = RunStatus.CANCELLED
             run.finished_at = time.time()
+            run.usage = self._terminal_usage(budget)
             staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
             run.events = self._collect_events(run, loop)
             await self.store.update_run(run)
@@ -1079,6 +1110,7 @@ class AgentRunner:
             run.status = RunStatus.FAILED
             run.error = f"{exc.__class__.__name__}: {exc}"
             run.finished_at = time.time()
+            run.usage = self._terminal_usage(budget)
             staged = loop.events.stage(EventType.RUN_FAILED, {"error": run.error})
             run.events = self._collect_events(run, loop)
             with contextlib.suppress(Exception):
@@ -1103,10 +1135,10 @@ class AgentRunner:
         except asyncio.CancelledError:
             # 与首轮路径同款兜底：恢复分支的收尾故障/取消此前裸调上穿，任务带异常
             # 终止会让 run 永久 running（全库核对三 高-2 顺带收口）。
-            await self._fail_run(run, loop, RunCancelled("cancelled during finalization"), cancelled=True)
+            await self._fail_run(run, loop, RunCancelled("cancelled during finalization"), cancelled=True, budget=budget)
             raise
         except Exception as exc:  # noqa: BLE001 - 收尾故障也必须终态化
-            await self._fail_run(run, loop, exc)
+            await self._fail_run(run, loop, exc, budget=budget)
             return
 
     # ───────────────────────── cancellation ─────────────────────────

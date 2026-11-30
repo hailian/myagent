@@ -235,9 +235,16 @@ class ContextBuilder:
         budget.total_tokens = count_tokens(messages) + budget.tools_tokens
         if budget.total_tokens > self.max_input_tokens:
             # Last resort: shed the oldest kept messages (tool pairs stay intact).
+            # 丢弃起点跳过滚动摘要消息（全库核对四 杂项）：messages 布局为
+            # fixed + recall + summary + kept，原实现第一刀恰好切掉 summary——
+            # 下一步由 state 恢复仅剩性能损失，但与注释"shed the oldest kept
+            # messages"不符且白白丢弃刚生成的摘要。
+            shed_start = len(fixed) + len(recall_messages)
+            if len(messages) > shed_start and (messages[shed_start].metadata or {}).get("kind") == "summary":
+                shed_start += 1
             overflow = budget.total_tokens - self.max_input_tokens
-            while messages and overflow > 0 and len(messages) > len(fixed) + len(recall_messages) + 1:
-                drop = messages.pop(len(fixed) + len(recall_messages))
+            while len(messages) > shed_start + 1 and overflow > 0:
+                drop = messages.pop(shed_start)
                 overflow -= count_tokens([drop])
                 budget.notes.append("emergency drop of one history message")
             budget.total_tokens = count_tokens(messages) + budget.tools_tokens

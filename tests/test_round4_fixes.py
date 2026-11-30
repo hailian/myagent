@@ -717,15 +717,13 @@ def test_sql_timeout_interrupts_running_query(tmp_path):
     conn.commit()
     conn.close()
     infinite = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c"
+    baseline = threading.active_count()  # 基线在测试内取（导入期的全局计数不可靠）
     with pytest.raises(TimeoutError):
         sql.run_readonly_query(db, infinite, timeout=0.5)
     deadline = time.monotonic() + 3.0
-    while threading.active_count() > _BASELINE_THREADS and time.monotonic() < deadline:
+    while threading.active_count() > baseline and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert threading.active_count() <= _BASELINE_THREADS, "超时后查询线程未收敛（interrupt 未生效）"
-
-
-_BASELINE_THREADS = max(1, threading.active_count())
+    assert threading.active_count() <= baseline, "超时后查询线程未收敛（interrupt 未生效）"
 
 # ───────────────────────── 低-21：评测集「必须停车审批」断言 ─────────────────────────
 
@@ -899,3 +897,47 @@ def test_config_error_hints_real_env_var():
 
     source = inspect.getsource(Settings)
     assert "MYAGENT_SANDBOX_DIR" not in source.replace("MYAGENT_TOOLS__SANDBOX_DIR", ""), "报错指引仍指向不存在的变量"
+
+# ───────────────────────── 杂项：calculator 笔误 / 记忆协议前缀容忍 ─────────────────────────
+
+
+async def test_calculator_power_base_limit_is_six_digits(settings):
+    """杂项：幂运算基数上限笔误 `10_6`（=106）——`200**3`、`1234**2` 等常规输入
+    全被误拒"power operation too large"。应为 `10**6`。"""
+    result = await builtin.calculator.run({"expression": "200**3"}, _ctx(settings))
+    assert result.success and ("8e+06" in result.output or "8000000" in result.output.replace(",", "")), result.output
+    result = await builtin.calculator.run({"expression": "1234**2"}, _ctx(settings))
+    assert result.success and (
+        "1.52276e+06" in result.output or "1522756" in result.output.replace(",", "")
+    ), result.output
+    result = await builtin.calculator.run({"expression": "2000000**3"}, _ctx(settings))
+    assert result.success is False and "too large" in result.output, "基数上限护栏不得失效"
+    result = await builtin.calculator.run({"expression": "10**10001"}, _ctx(settings))
+    assert result.success is False and "too large" in result.output, "指数上限护栏不得失效"
+
+
+def test_memory_extraction_tolerates_prompt_prefixes(settings, tmp_path):
+    """杂项：记忆抽取解析器拒绝自己 few-shot 示例教的格式——示例行带 "→ " 前缀，
+    真实小模型照抄（或加列表序号 "- " / "1. "）时精确匹配静默零抽取。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    from myagent.core.memory import MemoryService, MemoryStore
+    from tests.fake_embedder import FakeEmbedder
+
+    svc = MemoryService(MemoryStore(tmp_path / "mem.db"), FakeEmbedder())
+
+    async def fake_chat(_prompt, _params):
+        from myagent.core.types import Message
+
+        return Message(
+            role="assistant",
+            content="→ preference | 0.9 | 喜欢简洁回复\n1. fact | 0.8 | 用户在杭州工作\n- goal | 0.7 | 计划考取 PMP",
+        )
+
+    svc.extract_llm = SimpleNamespace(chat=fake_chat)  # type: ignore[assignment]
+    saved = asyncio.run(svc.extract_and_store("u1", "你好", "好的"))
+    kinds = {item.kind for item in saved}
+    texts = {item.text for item in saved}
+    assert kinds == {"preference", "fact", "goal"}, f"三种格式都应被解析：{saved}"
+    assert any("喜欢简洁回复" in t for t in texts)

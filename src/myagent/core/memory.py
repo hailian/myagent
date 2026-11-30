@@ -14,6 +14,7 @@ merge, i.e. the newer wording wins).
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -307,7 +308,14 @@ class MemoryService:
         response = await self.extract_llm.chat(prompt, ChatParams(temperature=0.0, max_tokens=300))
         saved: list[MemoryItem] = []
         for line in response.content.splitlines():
-            parts = [p.strip() for p in line.split("|")]
+            cleaned = line.strip()
+            # 容忍 few-shot 示例教的同款前缀（全库核对四 杂项）：示例行带 "→ "
+            # 前缀、真实小模型常照抄或加列表序号（"1. " / "- "）——精确匹配会
+            # 静默零抽取。剥掉装饰前缀再解析。
+            while cleaned and cleaned[0] in "→>-•*\t ":
+                cleaned = cleaned[1:].lstrip()
+            cleaned = re.sub(r"^\d+[.、)]\s*", "", cleaned)
+            parts = [p.strip() for p in cleaned.split("|")]
             if len(parts) < 3:
                 continue
             kind = parts[0].lower()

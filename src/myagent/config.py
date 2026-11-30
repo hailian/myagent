@@ -384,6 +384,14 @@ class Settings(BaseSettings):
                     raise ValueError(
                         f"production API keys too weak（需 ≥16 字符且不以 test/change/dev/secret 开头）: {', '.join(weak)}"
                     )
+            if not self.auth.enabled:
+                # 杂项（全库核对四）：与 CORS */审计关/限流关的"一律拒绝"严格度
+                # 对齐——production 关闭内置认证只该发生在有网关身份透传的部署，
+                # 配置失误即匿名 editor 裸奔。不硬拒（网关后是合法形态）但大声告警。
+                logger.warning(
+                    "production 已关闭内置认证（MYAGENT_AUTH__ENABLED=false）——所有可达调用者均为匿名 editor；"
+                    "请确认网关层有身份校验与透传，否则应启用 MYAGENT_AUTH__API_KEYS"
+                )
             # 与认证无关的护栏：auth.enabled=False（如网关后部署）同样必须满足
             # （审计 P1-5：原实现整体被 and self.auth.enabled 短路）
             if self.debug:

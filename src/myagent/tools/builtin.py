@@ -74,7 +74,7 @@ def safe_eval(expression: str) -> float:
         if isinstance(node, ast.BinOp):
             if isinstance(node.op, ast.Pow):
                 base, exponent = ev(node.left, depth + 1), ev(node.right, depth + 1)
-                if abs(exponent) > 10_000 or abs(base) > 10_6:
+                if abs(exponent) > 10_000 or abs(base) > 10**6:  # 10_6 是笔误（=106），常规输入全被误拒（全库核对四 杂项）
                     raise ValueError("power operation too large")
                 return base**exponent
             if type(node.op) in _BINOPS:

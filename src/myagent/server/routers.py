@@ -58,7 +58,9 @@ class KBIngestText(BaseModel):
 class KBSearch(BaseModel):
     query: str
     kb: str | None = None
-    top_k: int = 5
+    # 下界钳到 1（全库核对四 杂项）：负数 top_k 使 hits[:top_k] 倒切（除末尾 |k| 条
+    # 外全部返回），不报错；上界对齐 list_runs 的 200 上限口径。
+    top_k: int = Field(default=5, ge=1, le=200)
     rerank: bool | None = None
 
 
@@ -76,12 +78,6 @@ class EvalRunRequest(BaseModel):
 class FeedbackRequest(BaseModel):
     rating: Literal[-1, 0, 1]
     comment: str = ""
-
-
-class MemorySaveRequest(BaseModel):
-    text: str = Field(min_length=1, max_length=1000)
-    kind: str = "fact"
-    importance: float = 0.6
 
 
 def _run_public(run, *, include_events: bool = False) -> dict[str, Any]:
