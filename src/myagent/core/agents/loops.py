@@ -384,7 +384,8 @@ class PlanExecuteLoop(BaseLoop):
         # 步骤内模型调用上限：config.agent.step_max_iterations（原硬编码 3 未接配置）
         agent_settings = getattr(services, "settings", None)
         agent = getattr(agent_settings, "agent", None) if agent_settings is not None else None
-        self.step_max_iterations = max(1, int(getattr(agent, "step_max_iterations", 3) or 3))
+        # getattr 兜底与 config 默认对齐（5）——settings 缺失时不能悄悄收紧到 3
+        self.step_max_iterations = max(1, int(getattr(agent, "step_max_iterations", 5) or 5))
 
     async def run(self, state: ConversationState, ctx: Any, budget: LoopBudget, *, subject: str = "anonymous") -> LoopResult:
         # 审批恢复（list.md 高-5）：计划/进度/步骤协议起点随会话 scratchpad 持久化，
