@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type SVGProps } from "react";
 import { api, readApiKey, type AgentInfo, type ToolInfo } from "./api";
+import { applyTheme, resolveInitialTheme } from "./lib/theme";
 import { ChatView } from "./components/ChatView";
 import { KBView } from "./components/KBView";
 import { EvalsView } from "./components/EvalsView";
@@ -84,11 +85,12 @@ export function App() {
   const [rememberKey, setRememberKey] = useState(() => localStorage.getItem("myagent.apiKey") !== null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [error, setError] = useState("");
-  const [dark, setDark] = useState(() => localStorage.getItem("myagent.theme") === "dark");
+  // 低-29：初始主题与 main.tsx 用同一来源（显式选择优先，否则跟随系统偏好），
+  // 切换即写入 localStorage 记录显式选择（此后不再跟随系统）
+  const [dark, setDark] = useState(() => resolveInitialTheme() === "dark");
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
-    localStorage.setItem("myagent.theme", dark ? "dark" : "light");
+    applyTheme(dark ? "dark" : "light");
   }, [dark]);
 
   useEffect(() => {

@@ -1,5 +1,11 @@
 /** API client: REST helpers + SSE streaming reader shared by all views. */
 
+import {
+  dedupeReplayedEvents,
+  nextRecoveryPlan,
+  RECOVERY_RETRY_DELAY_MS,
+} from "./lib/sseRecovery";
+
 export interface SessionInfo {
   id: string;
   agent: string;
@@ -232,10 +238,115 @@ export interface StreamCallbacks {
   signal?: AbortSignal;
 }
 
-/** POST /chat and incrementally parse the SSE stream. */
+interface SseProgress {
+  runId: string;
+  lastSeq: number; // 已完整消费的最大 seq；-1 = 尚未消费任何事件
+}
+
+/**
+ * 读取一段 SSE 流并把事件推给 callbacks。返回是否看到终态事件。
+ * 读流出错时抛出；已消费的 runId/seq 经 progress 累积，供断线续播使用。
+ */
+async function readSseStream(
+  stream: ReadableStream<Uint8Array>,
+  callbacks: StreamCallbacks,
+  progress: SseProgress,
+): Promise<boolean> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let done = false;
+  try {
+    while (!done) {
+      const { value, done: finished } = await reader.read();
+      if (finished) break;
+      buffer += decoder.decode(value, { stream: true });
+      let index: number;
+      while ((index = buffer.indexOf("\n\n")) >= 0) {
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + 2);
+        let type = "";
+        let runId: string | undefined;
+        let seq: number | undefined;
+        const dataLines: string[] = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("event: ")) type = line.slice(7);
+          else if (line.startsWith("id: ")) {
+            const parts = line.slice(4).split(":");
+            runId = parts[0];
+            seq = Number(parts[1]);
+          } else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
+        }
+        if (dataLines.length) {
+          const data = JSON.parse(dataLines.join("\n"));
+          if (runId) progress.runId = runId;
+          if (seq !== undefined && Number.isFinite(seq)) progress.lastSeq = Math.max(progress.lastSeq, seq);
+          callbacks.onEvent({ type: type || data.type, runId, seq, data });
+          if (type === "run.completed" || type === "run.failed" || type === "run.cancelled") done = true;
+        }
+      }
+    }
+  } finally {
+    void reader.cancel().catch(() => undefined); // 中断/结束时释放底层连接
+  }
+  return done;
+}
+
+/**
+ * 断线续播循环（低-29）：按 nextRecoveryPlan 的决策调重放快照端点，
+ * 补齐 seq > lastSeq 的事件并推进水位，直至 run 终态或超出重试上抛。
+ * 重放端点不是流——未终态时以有限次重试轮询它兜底。
+ */
+async function recoverAfterDisconnect(
+  callbacks: StreamCallbacks,
+  progress: SseProgress,
+  cause: unknown,
+  options?: { recoveryRetryDelayMs?: number },
+): Promise<void> {
+  const retryDelay = options?.recoveryRetryDelayMs ?? RECOVERY_RETRY_DELAY_MS;
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  let attempt = 0;
+  let status: string | null = null;
+  for (;;) {
+    const plan = nextRecoveryPlan({
+      runId: progress.runId || null,
+      lastSeq: progress.lastSeq,
+      attempt,
+      status,
+      aborted: callbacks.signal?.aborted ?? false,
+    });
+    if (plan.action === "finish") return;
+    if (plan.action === "giveup") {
+      if (plan.reason === "aborted") return; // 主动停止：静默收场，不算错误
+      if (plan.reason === "no-run-id") {
+        // 首帧前就断，无从续播：按现有错误路径上抛原始错误
+        throw cause instanceof Error ? cause : new Error(String(cause ?? "SSE 流中断"));
+      }
+      throw new Error("连接中断且重试耗尽：run 未到终态，可稍后在「运行」页查看结果");
+    }
+    if (plan.attempt > 1) await sleep(retryDelay); // 首次重放立即执行，其后间隔等待
+    const payload = await request<{ events: RunEvent[]; status: string }>(
+      `/api/v1/runs/${encodeURIComponent(progress.runId)}/events?after_seq=${plan.afterSeq}`,
+    );
+    status = payload.status;
+    attempt = plan.attempt;
+    for (const event of dedupeReplayedEvents(payload.events || [], progress.lastSeq)) {
+      progress.lastSeq = Math.max(progress.lastSeq, event.seq);
+      callbacks.onEvent({ type: event.type, runId: progress.runId, seq: event.seq, data: event.data || {} });
+    }
+  }
+}
+
+/**
+ * POST /chat and incrementally parse the SSE stream.
+ * 低-29：流中途断开（读流出错/服务端提前关闭且未到终态）时不再整流丢弃——
+ * 解析 `id: runId:seq` 得到的水位驱动 after_seq 重放补齐缺失事件后继续；
+ * 主动中止（signal）静默收场。
+ */
 export async function streamChat(
   body: { content: string; session_id?: string; agent?: string },
   callbacks: StreamCallbacks,
+  options?: { recoveryRetryDelayMs?: number },
 ): Promise<void> {
   const response = await fetch("/api/v1/chat", {
     method: "POST",
@@ -247,35 +358,15 @@ export async function streamChat(
     const detail = await response.json().catch(() => null);
     throw new Error(detail?.error?.message || `HTTP ${response.status}`);
   }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let done = false;
-  while (!done) {
-    const { value, done: finished } = await reader.read();
-    if (finished) break;
-    buffer += decoder.decode(value, { stream: true });
-    let index: number;
-    while ((index = buffer.indexOf("\n\n")) >= 0) {
-      const block = buffer.slice(0, index);
-      buffer = buffer.slice(index + 2);
-      let type = "";
-      let runId: string | undefined;
-      let seq: number | undefined;
-      const dataLines: string[] = [];
-      for (const line of block.split("\n")) {
-        if (line.startsWith("event: ")) type = line.slice(7);
-        else if (line.startsWith("id: ")) {
-          const parts = line.slice(4).split(":");
-          runId = parts[0];
-          seq = Number(parts[1]);
-        } else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
-      }
-      if (dataLines.length) {
-        const data = JSON.parse(dataLines.join("\n"));
-        callbacks.onEvent({ type: type || data.type, runId, seq, data });
-        if (type === "run.completed" || type === "run.failed" || type === "run.cancelled") done = true;
-      }
-    }
+  const progress: SseProgress = { runId: "", lastSeq: -1 };
+  try {
+    const finished = await readSseStream(response.body, callbacks, progress);
+    if (finished) return;
+  } catch (err) {
+    if (callbacks.signal?.aborted) return; // 主动停止：静默收场
+    await recoverAfterDisconnect(callbacks, progress, err, options);
+    return;
   }
+  // 流提前关闭但未收到终态事件：视为断线，走续播
+  await recoverAfterDisconnect(callbacks, progress, new Error("连接被服务端提前关闭"), options);
 }
