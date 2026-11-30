@@ -37,6 +37,8 @@
 
 - **控制台审批卡生命周期修复**（中-17）：审批状态原先只存在于 SSE `approval.required` 事件——切会话/刷新页面后卡片消失，待审批 run 在控制台**永远无法批准**（孤儿占满会话并发槽后新消息 429 且 UI 无处理入口）；「断开」按钮只清 UI 态不中止在途流，旧流闭包里的 pending 在后续事件到达时经 `if (pending) setApproval(pending)` 把已失效卡片复活（点批准必 409）；「运行」页对 waiting_approval 只有取消没有批准。现在：打开会话时经 `run.pending_call`（服务端早已持久化）恢复审批卡（新 `api.runsForSession` + 纯函数 `findParkedApproval`，3 个 vitest 用例钉住）；「断开」先 abort 在途流再清态（事件守卫随即丢弃旧流事件，服务端 run 不受影响、重开会话即恢复）；「运行」页对停车 run 增加「批准/拒绝」操作。回归：tsc/eslint 全绿，vitest 43→46。
 
+- **`examples/data_analysis.py` 补 `await startup(state)`**（中-18）：五个示例中唯一漏调 startup 的——`build_state` 后直接 `create_session`，全新环境（无既有数据库）必崩 `no such table: sessions`（实测复现）；仓库根能跑只是因为 data/myagent.db 已存在，README「五个开箱即用的场景（examples/，离线可跑）」对 fresh clone 不成立（三低-15 只修了演示模型行为）。实测全新 CWD 下示例完整跑通（sql_query 真实执行）。
+
 #### 2026-11-30 全库核对批次·第三轮（对应 todo.md「全库核对第三轮」节，条目编号即其 高/中/低-N；补遗-N 为真实 API 回归发现）
 
 - **非法评测数据集返回 422 而非 500**（真实回归发现）：`EvalDataset.load` 的 pydantic ValidationError 未映射——格式错误的评测集请求实测 500 internal_error（用户输入错误当内部错误）。现映射为 422 `invalid_input` 信封（含校验明细，最多 5 条）。回归测试：坏 schema 数据集 → 422。

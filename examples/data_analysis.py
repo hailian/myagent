@@ -26,6 +26,7 @@ async def main() -> None:
     settings.tools.sql_databases = {"default": str(db_path)}
     state = build_state(settings)  # rebuilt so tool settings pick up the database
     state.settings.tools.sql_databases = {"default": str(db_path)}
+    await startup(state)  # creates the DB schema（全库核对四 中-18：缺 startup 时全新环境 no such table: sessions）
 
     session = await state.runner.create_session("analyst", "data_analyst", title="销售分析")
     question = "统计每个商品类别的销量和销售额，找出卖得最好的类别"
