@@ -63,7 +63,11 @@ class KBSearch(BaseModel):
 
 
 class EvalRunRequest(BaseModel):
-    dataset: str
+    # dataset 只允许数据集名字符：全库核对四 高-2——任意字符串经
+    # `examples_dir / f"{dataset}.json"` 拼接 + resolve_asset 对绝对路径放行，
+    # 构成路径穿越（"../evil"、"/abs/path" 读宿主任意 .json 并经 422 details
+    # 回显内容）。名字 → 路径的拼接只应接受安全文件名。
+    dataset: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     agent: str | None = None
     tags: list[str] | None = None
     use_judge: bool = False
@@ -530,10 +534,15 @@ async def evals_run(body: EvalRunRequest, state: StateDep, principal: PrincipalD
         dataset = EvalDataset.load(dataset_path)
     except ValidationError as exc:
         # 数据集格式错误是调用方输入问题：422 而非裸 500（真实回归补遗：
-        # pydantic ValidationError 未映射，实测 500 internal_error）
+        # pydantic ValidationError 未映射，实测 500 internal_error）。
+        # input 回显截断：顶层非 dict 的文件会把整个文件内容放进 input——
+        # 422 明细不应成为文件内容外泄通道（全库核对四 高-2 配套）。
+        errors = [
+            {**err, "input": str(err.get("input"))[:200]} for err in exc.errors(include_url=False)[:5]
+        ]
         raise InvalidInputError(
             f"dataset '{body.dataset}' is not a valid eval dataset: {exc.error_count()} validation error(s)",
-            details={"path": str(dataset_path), "errors": exc.errors(include_url=False)[:5]},
+            details={"path": str(dataset_path), "errors": errors},
         ) from exc
     judge = LLMJudge(state.services.router.llm()) if body.use_judge else None
     evaluator = EvalRunner(state.runner, judge=judge, principal=principal)

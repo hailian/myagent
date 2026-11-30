@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 from typing import Any
 
@@ -104,3 +105,46 @@ def test_check_host_allowed_hosts_still_skips_resolution(monkeypatch):
     monkeypatch.setattr(builtin, "_resolve", lambda host: (_ for _ in ()).throw(socket.gaierror(8, "no such host")))
     with pytest.raises(ValueError, match="cannot resolve"):
         builtin.check_host("missing-host")
+
+
+# ───────────────────────── 高-2：评测集名白名单 + 422 input 回显截断 ─────────────────────────
+
+
+def test_eval_dataset_name_pattern_blocks_traversal():
+    """dataset 参数只接受数据集名字符——"../evil" 与绝对路径在请求校验层即 422，
+    不再进入 resolve_asset 的路径拼接（修复前可读宿主任意 .json）。"""
+    from pydantic import ValidationError
+
+    from myagent.server.routers import EvalRunRequest
+
+    for bad in ("../evil", "/abs/path/evil", "a/b", "..", "x y", ""):
+        with pytest.raises(ValidationError):
+            EvalRunRequest(dataset=bad)
+    assert EvalRunRequest(dataset="smoke").dataset == "smoke"
+    assert EvalRunRequest(dataset="customer_service").dataset == "customer_service"
+
+
+async def test_eval_traversal_and_input_echo(tmp_path):
+    """黑盒：穿越名 → 422 且不触碰文件系统；顶层非 dict 数据集 → 422 且 details
+    的 input 回显截断（修复前整个文件内容经 errors[0].input 原样回显）。"""
+    from .test_round3_fixes import _r3_live_server
+
+    datasets = tmp_path / "datasets"
+    datasets.mkdir()
+    # 顶层数组 + 尾部哨兵：input 回显若不截断，哨兵将出现在响应体里
+    payload = [{"pad": "x" * 150} for _ in range(3)] + [{"secret": "TOPSECRET-VALUE"}]
+    (datasets / "evil.json").write_text(json.dumps(payload), encoding="utf-8")
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"marker": "OUTSIDE-LEAK"}', encoding="utf-8")
+
+    async with _r3_live_server(tmp_path, examples_dir_set=True) as http:
+        headers = {"X-API-Key": "r3-editor-key"}
+        for bad in ("../outside", "../../etc/passwd", str(outside)):
+            r = await http.post("/api/v1/evals/run", headers=headers, json={"dataset": bad})
+            assert r.status_code == 422, f"{bad}: {r.status_code} {r.text}"
+            assert "OUTSIDE-LEAK" not in r.text
+        r = await http.post("/api/v1/evals/run", headers=headers, json={"dataset": "evil"})
+        assert r.status_code == 422, r.text
+        assert "TOPSECRET-VALUE" not in r.text, "422 明细不得回显整个文件内容"
+        body = r.json()["error"]["details"]
+        assert body["errors"] and all(len(str(e.get("input", ""))) <= 200 for e in body["errors"])
