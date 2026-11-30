@@ -415,7 +415,11 @@ def sandbox_root(ctx: ToolContext) -> Path:
     services = ctx.services
     if services is None or not hasattr(services, "workspace_for"):
         raise PermissionError("no sandbox is configured")
-    return Path(services.workspace_for(ctx.session_id or "default"))
+    # 直调（POST /tools/{name}/invoke）不带 session_id——原实现全部落共享
+    # "default" 目录：viewer 持 tool:invoke:read 可读其他用户直调写入的文件
+    # （认证内跨用户读写，全库核对四 低-33）。无会话时按属主隔离。
+    default_scope = f"subject-{ctx.principal.subject}" if ctx.principal is not None else "default"
+    return Path(services.workspace_for(ctx.session_id or default_scope))
 
 
 @tool(risk_level=RiskLevel.READ, category="files", annotations=ToolAnnotations(read_only_hint=True))

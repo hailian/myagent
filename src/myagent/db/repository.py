@@ -23,6 +23,18 @@ from ..utils import new_id
 from .models import AuditRow, EvalResultRow, FeedbackRow, MessageRow, RunEventRow, RunRow, SessionRow
 
 
+def _redact_pii_in(value: Any) -> Any:
+    """递归对 dict/list 内的字符串做 PII 脱敏（全库核对四 低-29）。"""
+    if isinstance(value, str):
+        return redact_text(value)
+    if isinstance(value, dict):
+        return {key: _redact_pii_in(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_pii_in(item) for item in value]
+    return value
+
+
+
 class DatabaseStore(SessionStore):
     """Async SQLAlchemy implementation of the runner's persistence protocol."""
 
@@ -177,7 +189,13 @@ class DatabaseStore(SessionStore):
                 # 口径不一致。
                 data = event.data
                 if event.type in (EventType.TOOL_CALL.value, EventType.APPROVAL_REQUIRED.value):
-                    data = redact_mapping(data)
+                    data = _redact_pii_in(redact_mapping(data))
+                elif event.type == EventType.TOOL_RESULT.value:
+                    # tool.call 参数值 / tool.result 输出做 PII 扫描（全库核对四
+                    # 低-29）：用户消息里的手机号/卡号经模型进参数或回显在结果里时
+                    # 原先原样落 run_events——同一数据在 message.* 中已被遮蔽，
+                    # 持久化口径不一致。
+                    data = _redact_pii_in(dict(data))
                 elif event.type in (
                     EventType.MESSAGE_DELTA.value,
                     EventType.MESSAGE_COMPLETED.value,

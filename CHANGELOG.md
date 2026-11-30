@@ -45,6 +45,8 @@
 
 - **RAG 收尾簇：损坏 DOCX 领域异常 / Qdrant recreate 离载 / OCR 完整性收口 / 死代码清理**（低-23/低-25/低-27 + 杂项）。低-23——损坏 DOCX 上传裸 `PackageNotFoundError`（非 AppError）落 500（PDF 路径早有同款包裹），现统一为 `RetrievalError`。低-25——Qdrant reembed 的 `recreate_collection_for_dim` 直跑事件循环（远程模式是 timeout=10s 的阻塞 HTTP），现 `_to_thread` 离载。低-27——TOFU 哈希旁车只覆盖下载路径：本地预置权重（AGENTS「已知坑」的主部署形态）既不校验也永不写旁车，首次加载即补记指纹；并发首下载的 `.part` 交错写窗口加进程内锁（跨进程残余由哈希大声失败兜底）。杂项——删除全仓零调用的 `store.cosine_matrix` 与 `ocr_ppocrv6.ocr_pdf` 包装、`parse_bytes` 非 pdf/docx 分支透传被丢弃的 `ocr` 参数。回归测试：损坏 DOCX → RetrievalError；CTC 越界时间步跳过不再 IndexError。
 
+- **server/tools 杂簇六项**（低-24/29/30/31/32/33）。低-29——tool.call 参数值与 tool.result 输出不脱敏：用户消息里的手机号经模型进参数（`order_id`）或回显在结果里时原样落 run_events，同一数据在 message.* 中已被遮蔽（口径不一致）；现持久化层对 tool.call/approval.required 参数与 tool.result 输出递归 PII 扫描。低-30——配 `MYAGENT_RATE_LIMIT__REDIS_URL` 但未装 redis 包时裸 ImportError 使 create_app 直接崩溃（运行期不可达反而能优雅退避）：ImportError 降级为进程内令牌桶并告警，`hit` 恒走兜底。低-31——fastembed 缓存目录硬编码 CWD 相对 `data/models`（注释自称与数据目录一致）：迁移 data_dir 的部署把模型缓存在 CWD、容器只读 CWD 时嵌入加载失败；现跟随 `settings.data_dir`。低-32——production 校验报错指引不存在的 `MYAGENT_SANDBOX_DIR`（按提示设置后仍拒绝启动，`extra="ignore"` 吞掉顶层字段）：改为真实变量 `MYAGENT_TOOLS__SANDBOX_DIR`。低-33——手动工具直调（`POST /tools/{name}/invoke`）不带 session_id 全部落共享 `default` 工作区：viewer 持 `tool:invoke:read` 可读其他用户直调写入的文件（认证内跨用户读写）；现无会话时按 `subject-<属主>` 隔离。低-24——README「更大规模接 Qdrant 后端」如实收窄：Qdrant 后端只把向量存储外置，检索路径仍是全量拉取后本地打分（无服务端检索下推），不改变千块级规模上限。回归测试：tool 事件 PII 落库即脱敏、缺 redis 包优雅降级、直调工作区按属主隔离、报错指引真实变量名。
+
 #### 2026-11-30 全库核对批次·第三轮（对应 todo.md「全库核对第三轮」节，条目编号即其 高/中/低-N；补遗-N 为真实 API 回归发现）
 
 - **非法评测数据集返回 422 而非 500**（真实回归发现）：`EvalDataset.load` 的 pydantic ValidationError 未映射——格式错误的评测集请求实测 500 internal_error（用户输入错误当内部错误）。现映射为 422 `invalid_input` 信封（含校验明细，最多 5 条）。回归测试：坏 schema 数据集 → 422。

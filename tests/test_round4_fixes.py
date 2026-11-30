@@ -804,10 +804,98 @@ def test_corrupt_docx_raises_retrieval_error(tmp_path):
 def test_ctc_decode_skips_out_of_range_indices():
     """低-26：rec.onnx 与字典不配套时 argmax 可命中 len(table)——裸 IndexError
     会让整页/整个 PDF 入库崩溃。现跳过越界时间步。"""
-    from myagent.rag.ocr_ppocrv6 import PPocrv6OCR
     import numpy as np
+
+    from myagent.rag.ocr_ppocrv6 import PPocrv6OCR
 
     # argmax 序列 [1, 0, 2]：'A' → blank（跳过）→ 2 越界（字典长度 2，跳过）
     logits = np.array([[0.1, 0.9, 0.0], [0.9, 0.1, 0.0], [0.0, 0.1, 0.9]], dtype=np.float32)
     decoded = PPocrv6OCR._ctc_decode(logits[np.newaxis, :, :], ["<blank>", "A"])
     assert decoded == "A", f"越界防护失效：{decoded!r}"
+
+# ───────────────────────── 低-29/30/31/32/33：server-tools 杂簇 ─────────────────────────
+
+
+async def test_tool_events_pii_redacted_on_persist(tmp_path):
+    """低-29：tool.call 参数值 / tool.result 输出不做 PII 脱敏——用户消息里的
+    手机号经模型进参数（order_id）后在 run_events 与重放通道明文，同一号码在
+    message.completed 里已被遮蔽（口径不一致）。"""
+    import json as _json
+
+    from myagent.config import Settings
+    from myagent.core.events import EventEmitter
+    from myagent.core.runtime.runner import RunRecord
+    from myagent.db.models import init_db, make_engine, make_session_factory
+    from myagent.db.repository import DatabaseStore
+
+    settings = Settings(environment="test", data_dir=tmp_path / "data", _env_file=None)
+    settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'r4-pii.db'}"
+    settings.ensure_dirs()
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    session = await store.create_session("alice", "general")
+    run = RunRecord(id="run-r4-pii", session_id=session.id, agent="general")
+    await store.create_run(run)
+    emitter = EventEmitter(run.id)
+    phone = "13812345678"
+    await emitter.emit("tool.call", {"tool": "get_order", "arguments": {"order_id": phone}})
+    await emitter.emit("tool.result", {"tool": "get_order", "output": f"订单 {phone} 不存在", "success": True})
+    run.events = list(emitter.events)
+    await store.update_run(run)
+    loaded = await store.get_run(run.id)
+    raw = _json.dumps([{"type": e.type, "data": e.data} for e in loaded.events], ensure_ascii=False)
+    assert phone not in raw, f"tool 事件中的 PII 明文落库：{raw[:300]}"
+
+
+def test_rate_limit_degrades_without_redis_package(monkeypatch):
+    """低-30：配了 Redis URL 但未装 redis 包——原实现裸 ImportError 使 create_app
+    崩溃（运行期不可达反而能优雅退避）。现 ImportError 降级为 None，hit 恒走
+    进程内兜底。"""
+    import builtins
+
+    from myagent.server.rate_limit import RedisWindowStore
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "redis":
+            raise ImportError("No module named 'redis'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    store = RedisWindowStore("redis://localhost:6379/0")
+    assert store._client is None
+    assert store.hit("general", "u1", limit=10) is None  # None = 退避期/降级，调用方进程内兜底
+
+
+def test_sandbox_root_isolated_per_subject_without_session():
+    """低-33：手动工具直调不带 session_id 时全部落共享 "default" 工作区——viewer
+    可读其他用户直调写入的文件（认证内跨用户读写）。现按属主隔离。"""
+
+    from myagent.core.tools.base import ToolContext
+    from myagent.security.permissions import Principal
+    from myagent.tools.builtin import sandbox_root
+
+    seen: dict[str, str] = {}
+
+    class _Services:
+        def workspace_for(self, session_id: str):
+            seen["scope"] = session_id
+            return Path("/tmp/does-not-matter") / session_id
+
+    viewer = Principal.from_roles("carol", ["viewer"])
+    ctx = ToolContext(principal=viewer, user_id="carol", services=_Services())
+    sandbox_root(ctx)
+    assert seen["scope"] == "subject-carol", f"直调工作区未按属主隔离：{seen}"
+
+
+def test_config_error_hints_real_env_var():
+    """低-32：production 校验报错指引了不存在的 MYAGENT_SANDBOX_DIR——按提示设置
+    后仍然拒绝启动（extra="ignore" 吞掉顶层字段），运维陷入循环。"""
+    import inspect
+
+    from myagent.config import Settings
+
+    source = inspect.getsource(Settings)
+    assert "MYAGENT_SANDBOX_DIR" not in source.replace("MYAGENT_TOOLS__SANDBOX_DIR", ""), "报错指引仍指向不存在的变量"

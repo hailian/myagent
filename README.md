@@ -153,7 +153,7 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 
 ## 已知边界
 
-- RAG 检索为进程内暴力扫描：每次查询把 KB 全部块（文本+向量）读入内存做 NumPy 余弦 + BM25 融合，无 ANN 索引、无 top-k 下推——千块级 KB 适用；更大规模接 Qdrant 后端（`vector_store.backend=qdrant`）或自行加召回下推
+- RAG 检索为进程内暴力扫描：每次查询把 KB 全部块（文本+向量）读入内存做 NumPy 余弦 + BM25 融合，无 ANN 索引、无 top-k 下推——千块级 KB 适用。Qdrant 后端（`vector_store.backend=qdrant`）只把向量**存储**外置，检索路径仍是全量拉取后本地打分（无服务端检索下推），不改变该规模上限；更大规模需自行加召回下推或接带 ANN 的检索服务
 - 扫描版 PDF 的 OCR 依赖官方 PP-OCRv6 small ONNX 权重（首次使用自动从 hf-mirror 下载到 `data/models/ppocrv6/`，约 30MB）；纯图片型手写字/艺术字识别精度有限
 
 - token 计数优先 tiktoken o200k_base 精确 BPE（首次加载需联网下载编码文件，失败自动回退启发式估算——偏高约 25-45%，保守方向对上下文裁剪安全）；接真实模型时以 usage 字段为准

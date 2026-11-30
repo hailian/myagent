@@ -215,7 +215,9 @@ def build_embedder(settings: Any, metrics: Any | None = None) -> Embedder:
     if settings.embedding_provider == "fastembed":
         local = FastEmbedEmbedder(
             cfg.model if cfg.model != "text-embedding-3-small" else "BAAI/bge-small-zh-v1.5",
-            cache_dir=str(Path("data") / "models"),  # 相对 cwd，与运行时数据目录一致
+            # 缓存目录跟随 data_dir（低-31：原先硬编码 CWD 相对 data/models——迁移
+            # data_dir 的部署把模型缓存在 CWD，容器只读 CWD 时嵌入加载失败）
+            cache_dir=str(Path(settings.data_dir) / "models"),
         )
         return CachedEmbedder(local, max_entries=cfg.cache_size, metrics=metrics)
     api_key = cfg.api_key or settings.llm.api_key

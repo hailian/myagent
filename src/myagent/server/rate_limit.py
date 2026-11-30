@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -65,14 +66,25 @@ class RedisWindowStore:
 
     @staticmethod
     def _build_client(url: str) -> Any:
-        import redis as redis_lib
-
+        try:
+            import redis as redis_lib
+        except ImportError:
+            # 可选依赖缺失降级（全库核对四 低-30）：配了 Redis URL 但未装 redis 包
+            # 原先裸 ImportError 使 create_app 直接崩溃（违反 AGENTS「可选依赖缺失
+            # 须降级并给可操作报错」约定）；运行期不可达反而能优雅退避。降级为
+            # 进程内令牌桶并告警。
+            logging.getLogger(__name__).warning(
+                "MYAGENT_RATE_LIMIT__REDIS_URL 已配置但 redis 包未安装（pip install 'myagent[redis]'）——限流降级为进程内令牌桶"
+            )
+            return None
         return redis_lib.Redis.from_url(url, decode_responses=False, socket_connect_timeout=2, socket_timeout=2)
 
     def hit(self, klass: str, subject: str, limit: int) -> bool | None:
         """Record one request and return the verdict (None = 退避期/故障，调用方兜底)。"""
         if time.monotonic() < self._retry_at:
             return None
+        if self._client is None:
+            return None  # 依赖缺失降级（低-30）：恒走进程内令牌桶兜底
         key = f"{self.prefix}{klass}:{subject}:{int(time.time()) // self.window}"
         try:
             self._client.set(key, 0, nx=True, ex=self.window + 1)

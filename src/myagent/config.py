@@ -402,7 +402,7 @@ class Settings(BaseSettings):
                 # 的生产部署
                 raise ValueError(
                     "refusing to start in production with the default sandbox directory; "
-                    "set MYAGENT_SANDBOX_DIR to a dedicated volume path"
+                    "set MYAGENT_TOOLS__SANDBOX_DIR to a dedicated volume path"
                 )
             if self.auth.jwt_secret is not None and len(self.auth.jwt_secret) < 16:
                 raise ValueError("production JWT secret too weak（需 ≥16 字符强随机值）")
