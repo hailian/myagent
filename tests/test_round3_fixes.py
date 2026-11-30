@@ -328,3 +328,54 @@ async def test_run_events_persist_redacted_message_text(settings, tmp_path):
     assert "138****5678" in completed.data["content"], "message.completed 应按审计口径脱敏"
     assert "请拨打" in completed.data["content"], "非敏感文本保留"
     await engine.dispose()
+
+
+class _RecordingCache:
+    def __init__(self) -> None:
+        self.puts: list[tuple[str, str]] = []
+        self.store: dict[tuple[str, str], str] = {}
+
+    async def get(self, agent: str, query: str, *, subject=None):  # noqa: ANN001
+        return None
+
+    async def put(self, agent: str, query: str, answer: str, *, metadata=None, subject=None):  # noqa: ANN001
+        self.puts.append((agent, query))
+        self.store[(agent, query)] = answer
+
+    async def invalidate(self, agent=None):  # noqa: ANN001
+        return 0
+
+    def stats(self):  # noqa: ANN201
+        return {}
+
+
+async def test_tool_driven_answers_are_not_cached(settings):
+    """中-8：发生过工具调用的回答不落应答缓存——否则同一动作型请求第二次发送
+    会命中缓存并跳过工具执行，把上次的"工单已创建"回放成事实（实测复现）。"""
+    runner, _llm = make_kernel(
+        [
+            turn(tool_calls=[("get_order", {"order_id": "ORD20240001"})]),
+            turn(content="订单已发货。"),
+            turn(tool_calls=[("get_order", {"order_id": "ORD20240001"})]),
+            turn(content="订单已发货。"),
+        ],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    cache = _RecordingCache()
+    runner.services.container.cache = cache
+    session = await runner.create_session("alice", "cs")
+    run1 = await runner.start_run(session.id, "查一下订单 ORD20240001", run_id="run-r3-c1", wait=True)
+    run2 = await runner.start_run(session.id, "查一下订单 ORD20240001", run_id="run-r3-c2", wait=True)
+    assert run1.status is RunStatus.COMPLETED and run2.status is RunStatus.COMPLETED
+    assert cache.puts == [], "工具调用过的回答不得落缓存"
+    results = [e.data.get("tool") for e in run2.events if e.type == EventType.TOOL_RESULT.value]
+    assert results == ["get_order"], "第二次发送必须真实执行工具（不得命中缓存跳过）"
+
+    # 纯模型回答（零工具调用）仍正常缓存
+    runner2, _llm2 = make_kernel([turn(content="1+1 等于 2。"), turn(content="1+1 等于 2。")], settings, specs=[REACT_SPEC])
+    cache2 = _RecordingCache()
+    runner2.services.container.cache = cache2
+    s2 = await runner2.create_session("alice", "cs")
+    await runner2.start_run(s2.id, "1+1 等于几？", run_id="run-r3-c3", wait=True)
+    assert len(cache2.puts) == 1, "纯模型回答应正常落缓存"

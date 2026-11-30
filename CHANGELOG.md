@@ -18,6 +18,7 @@
 
 #### 2026-11-30 全库核对批次·第三轮（对应仓库根 list.md，条目编号即其 高/中/低-N）
 
+- **工具调用过的回答不再落应答缓存**（中-8）：缓存原先对所有成功回答落条目——同一动作型请求（"帮我创建工单"）第二次发送时 exact 命中、跳过全部工具执行，却把上次的"工单 T2000 已创建"回放成事实（实测复现：第二次零工具调用、usage 全 0）。现在 `_finalize_success` 只缓存零工具调用的纯模型回答（`budget.tool_calls == 0` 门），README 缓存条目同步注明。回归测试：带工具的 run 不落缓存且二次发送真实执行工具；纯模型回答仍正常缓存。
 - **run_events 持久化对 `message.*`/`run.completed` 事件做 PII 脱敏 + 流式护栏边界如实声明**（中-7）：输出护栏的 block/脱敏改写只发生在收尾时的 `run.output`/会话历史，而 `message.completed`/`message.delta` 事件先于护栏实时产生并持久化——模型输出里的手机号原样落 run_events 并经 `GET /runs/{id}/events` 重放可见（实测复现；4c478ef 只覆盖了 tool.call）。现在持久化层对这几类事件的 text/content/reasoning/output 字段按审计同口径 `redact_text`。README「安全设计」补流式边界如实声明：block 无法撤回已流出的 delta，重放/历史以 run.output 为权威口径。已知边界（测试注明）：delta 逐帧脱敏对跨 chunk 切开的 PII 不可靠（流式通道本身同理）。回归测试：DB 级 run 落库后逐事件无原手机号、message.completed 脱敏、非敏感文本保留。
 - **`sanitize_for_provider` 改按 tool_call_id 全历史配对结果**（中-6）：原实现只认"请求后紧邻"的那条结果——同会话并发 run 交错后，审批恢复追加的真实工具结果落在历史尾部，被当"孤儿"整条丢弃并在请求旁合成 "(tool result unavailable)" 假结果，模型被告知调用未完成（已批准的退款极可能被再次发起，实测复现了该消息序列）。现在先把全部结果按 id 索引、重排到各自请求的紧随位置；全程找不到请求的结果仍按孤儿丢弃，找不到结果的请求才补合成占位（原有 sanitize 测试语义不变）。回归测试：交错历史中真实结果保留且紧跟请求、无假结果合成、无请求孤儿仍丢弃。
 - **chat 端点对非法 agent 名快速失败**（高-5）：agent 合法性原先只在 `create_session`/`build_loop` 里校验——新会话路径 KeyError 落成 500 internal_error（用户输入错误当内部错误）、已有会话路径 SSE 流 200 开启后无任何事件无 run 记录，客户端挂到 600s 空闲超时（实测复现，服务端仅 "Task exception was never retrieved" 留痕）。现在入口先查注册表，未知 agent 统一 422 `invalid_input` 信封（含可用清单），不开流、不留 run。回归测试：新会话/已有会话两条路径均 422 且无 run 残留。

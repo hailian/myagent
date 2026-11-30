@@ -696,7 +696,10 @@ class AgentRunner:
                 with contextlib.suppress(Exception):
                     await self.memory.extract_and_store(subject, content, final_content)
                     await loop.events.emit(EventType.MEMORY_SAVED, {"extracted": True})
-            if cache is not None and final_content:
+            if cache is not None and final_content and budget.tool_calls == 0:
+                # 动作型回答不落缓存（全库核对三 中-8）：发生过工具调用的 run，其
+                # 回答常含副作用陈述（"工单 T2000 已创建"）——缓存命中会跳过工具
+                # 执行并把上次的副作用陈述回放成事实。只有纯模型回答才缓存。
                 with contextlib.suppress(Exception):
                     await cache.put(
                         spec.name,
