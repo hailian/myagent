@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Boolean, Float, Index, Integer, String, Text
@@ -148,6 +149,11 @@ def make_engine(database_url: str, *, echo: bool = False) -> AsyncEngine:
     """
     connect_args: dict[str, Any] = {}
     if database_url.startswith("sqlite"):
+        # 全新 CWD 首启：库文件父目录不存在时 aiosqlite 直接 "unable to open
+        # database file"（list.md 低-31）——建引擎前先补目录。:memory: 无文件。
+        tail = database_url.split("///", 1)[-1].split("?", 1)[0]
+        if tail and ":memory:" not in tail:
+            Path(tail).parent.mkdir(parents=True, exist_ok=True)
         connect_args = {
             "timeout": 30,  # aiosqlite -> sqlite3 busy 等待秒数
         }

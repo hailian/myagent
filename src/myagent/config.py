@@ -348,6 +348,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate(self) -> Settings:
+        if "database_url" not in self.model_fields_set and "data_dir" in self.model_fields_set:
+            # data_dir 与默认 SQLite 库解耦（list.md 低-31）：显式迁移 data_dir 时
+            # 库文件跟随，而不是固定 CWD 相对 ./data/myagent.db。用户显式配置过
+            # database_url（env/代码）时绝不覆盖。
+            self.database_url = f"sqlite+aiosqlite:///{self.data_dir / 'myagent.db'}"
         for name, spec in self.models.items():
             if spec.name == "default":
                 spec.name = name

@@ -191,3 +191,35 @@ def test_production_refuses_derived_default_sandbox_dir(tmp_path: Path):
     # 显式设置独立 sandbox_dir 后放行
     ok = Settings(**base, tools={"sandbox_dir": str(tmp_path / "boxes")})
     assert ok.sandbox_dir == tmp_path / "boxes"
+
+
+# ───────────────────────── 低-31：data_dir 与 database_url 解耦 ─────────────────────────
+def test_explicit_data_dir_moves_default_sqlite_url(tmp_path: Path):
+    """显式 data_dir 时默认 SQLite 库跟随（list.md 低-31）；显式 database_url 不被覆盖。"""
+    from myagent.config import Settings
+
+    moved = Settings(_env_file=None, data_dir=tmp_path / "custom-data")
+    assert moved.database_url == f"sqlite+aiosqlite:///{tmp_path / 'custom-data' / 'myagent.db'}"
+
+    # 未显式设置 data_dir：保持原默认（CWD 相对）
+    untouched = Settings(_env_file=None)
+    assert untouched.database_url == "sqlite+aiosqlite:///./data/myagent.db"
+
+    # 用户显式配了 database_url：绝不覆盖
+    explicit = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "custom-data",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'keep.db'}",
+    )
+    assert explicit.database_url == f"sqlite+aiosqlite:///{tmp_path / 'keep.db'}"
+
+
+async def test_make_engine_creates_missing_sqlite_parent_dir(tmp_path: Path):
+    """make_engine 对 sqlite URL 先建库文件父目录（list.md 低-31）：全新 CWD 首启不再报错。"""
+    deep = tmp_path / "a" / "b" / "c" / "myagent.db"
+    assert not deep.parent.exists()
+    engine = make_engine(f"sqlite+aiosqlite:///{deep}")
+    assert deep.parent.exists(), "建引擎时应创建库文件父目录"
+    await init_db(engine)  # 全新深路径首启可直接建表
+    await engine.dispose()
+    assert deep.exists()
