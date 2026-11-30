@@ -27,4 +27,11 @@ describe("renderMarkdown 安全加固", () => {
     expect(html).toContain("<pre");
     expect(html).not.toContain("<img");
   });
+
+  it("style 属性整体剔除（CSS 背景图是隐私外连向量，FORBID_TAGS 管不到属性）", () => {
+    const html = renderMarkdown('<div style="background:url(https://evil.com/x.png)">正文</div>');
+    expect(html).not.toContain("style=");
+    expect(html).not.toContain("evil.com");
+    expect(html).toContain("正文");
+  });
 });

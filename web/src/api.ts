@@ -170,7 +170,7 @@ function requestFormWithProgress<T>(
 }
 
 export const api = {
-  health: () => request<{ status: string; offline: boolean; agents: string[] }>("/health"),
+  health: () => request<{ status: string; offline: boolean }>("/health"), // 服务端有意不返回 agents（拓扑不进公开健康检查）
   sessions: () => request<{ sessions: SessionInfo[] }>("/api/v1/sessions"),
   createSession: (agent: string, title: string) =>
     request<{ session: SessionInfo }>("/api/v1/sessions", { method: "POST", body: JSON.stringify({ agent, title }) }),
@@ -283,8 +283,10 @@ async function readSseStream(
         if (dataLines.length) {
           const data = JSON.parse(dataLines.join("\n"));
           if (runId) progress.runId = runId;
-          if (seq !== undefined && Number.isFinite(seq)) progress.lastSeq = Math.max(progress.lastSeq, seq);
+          // lastSeq 在 onEvent 成功之后才推进（全库核对四 杂项）：先推进后投递
+          // 会把投递失败的事件标记为已消费，续播时被跳过。
           callbacks.onEvent({ type: type || data.type, runId, seq, data });
+          if (seq !== undefined && Number.isFinite(seq)) progress.lastSeq = Math.max(progress.lastSeq, seq);
           if (type === "run.completed" || type === "run.failed" || type === "run.cancelled") done = true;
         }
       }

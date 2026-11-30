@@ -17,7 +17,18 @@ const LAST_REPORT_KEY = "myagent.lastEvalReport";
 function loadLastReport(): EvalReport | null {
   try {
     const raw = localStorage.getItem(LAST_REPORT_KEY);
-    return raw ? (JSON.parse(raw) as EvalReport) : null;
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as EvalReport;
+    // 形状校验（全库核对四 杂项）：损坏/旧版数据原先直接流入渲染——
+    // report.total_cost_usd.toFixed / eval_id.slice 对 undefined 抛 TypeError，
+    // 评测页进 ErrorBoundary 且"重试"后再崩，只能手动清存储。
+    const ok =
+      parsed &&
+      typeof parsed.eval_id === "string" &&
+      typeof parsed.total_cost_usd === "number" &&
+      typeof parsed.pass_rate === "number" &&
+      Array.isArray(parsed.results ?? []);
+    return ok ? parsed : null;
   } catch {
     return null;
   }

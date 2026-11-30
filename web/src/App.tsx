@@ -1,6 +1,6 @@
 /** Console entry: dashboard-style shell — left sidebar nav + top bar (API key / theme toggle). */
 
-import { useEffect, useState, type SVGProps } from "react";
+import { useEffect, useRef, useState, type SVGProps } from "react";
 import { api, readApiKey, type AgentInfo, type ToolInfo } from "./api";
 import { applyTheme, resolveInitialTheme } from "./lib/theme";
 import { ChatView } from "./components/ChatView";
@@ -89,8 +89,12 @@ export function App() {
   // 切换即写入 localStorage 记录显式选择（此后不再跟随系统）
   const [dark, setDark] = useState(() => resolveInitialTheme() === "dark");
 
+  // 全库核对四 杂项：首帧 applyTheme 不落 localStorage（否则"跟随系统偏好"被
+  // 固化成显式选择）；ref 区分首帧与用户切换，切换才持久化。
+  const themeTouched = useRef(false);
   useEffect(() => {
-    applyTheme(dark ? "dark" : "light");
+    applyTheme(dark ? "dark" : "light", themeTouched.current);
+    themeTouched.current = true;
   }, [dark]);
 
   useEffect(() => {
@@ -100,8 +104,13 @@ export function App() {
   // 填入/更换 API key 后立即重新拉取平台信息（原实现只拉一次，401 被吞掉，
   // 必须手动刷新页面才能看到 agents/tools）
   useEffect(() => {
-    api.agents().then((r) => setAgents(r.agents)).catch(() => undefined);
-    api.tools().then((r) => setTools(r.tools)).catch(() => undefined);
+    // 全库核对四 杂项：每个键击触发 agents+tools 两个请求（无防抖无取消）——
+    // 慢网下旧响应可后到覆盖新响应。300ms 防抖 + 重触发/卸载时清理。
+    const timer = setTimeout(() => {
+      api.agents().then((r) => setAgents(r.agents)).catch(() => undefined);
+      api.tools().then((r) => setTools(r.tools)).catch(() => undefined);
+    }, 300);
+    return () => clearTimeout(timer);
   }, [apiKey]);
 
   const saveKey = (value: string, remember: boolean) => {

@@ -8,5 +8,6 @@ marked.setOptions({ breaks: true, gfm: true });
 export function renderMarkdown(content: string): string {
   return DOMPurify.sanitize(marked.parse(content, { async: false }) as string, {
     FORBID_TAGS: ["img", "form", "style"],
+    FORBID_ATTR: ["style"], // style 属性可携带 CSS 背景图外连（background:url(...)），FORBID_TAGS 管不到
   });
 }

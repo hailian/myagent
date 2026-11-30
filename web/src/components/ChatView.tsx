@@ -95,11 +95,17 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
       setApproval(null);
       setBusy(false);
       setError("");
-      const { session } = await api.session(id);
-      // 等待加载期间用户可能又切走：只把消息落进仍是当前的会话
-      if (activeIdRef.current === id) {
-        setMessages(session.messages || []);
-        setAgent(session.agent);
+      try {
+        const { session } = await api.session(id);
+        // 等待加载期间用户可能又切走：只把消息落进仍是当前的会话
+        if (activeIdRef.current === id) {
+          setMessages(session.messages || []);
+          setAgent(session.agent);
+        }
+      } catch (err) {
+        // 全库核对四 杂项：openSession 被多处 fire-and-forget 调用——会话已删
+        // （404）等失败原先变成 unhandled rejection，界面无任何反馈。
+        if (activeIdRef.current === id) setError(String(err));
       }
       // 中-17：审批卡从持久化状态恢复——原先只存在于 SSE approval.required 事件，
       // 切会话/刷新页面后卡片消失、待审批 run 在控制台永远无法批准（孤儿占满
@@ -201,6 +207,14 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
               if (last && last.role === "assistant") last.citations = data.citations as Citation[];
             } else if (type === "handoff") {
               stream.push({ role: "assistant", content: `—— 转交专家 ${data.to} ——`, agentTag: "handoff" });
+            } else if (type === "run.failed") {
+              // 全库核对四 杂项：run.failed 原先对话页零呈现——流正常收尾、无错误
+              // 条，用户以为成功，要去「运行」页才看到失败。
+              const reason = String(data.error || "运行失败");
+              stream.push({ role: "assistant", content: `⚠ ${reason}` });
+              setError(reason);
+            } else if (type === "run.cancelled") {
+              stream.push({ role: "assistant", content: "（运行已取消）" });
             }
             setLive([...stream]);
             if (pending) setApproval(pending);
@@ -269,12 +283,18 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     decisionTimerRef.current = setTimeout(async () => {
       decisionTimerRef.current = null;
       if (activeIdRef.current !== decidedAtSessionId) return;
-      const { session } = await api.session(
-        approval.runId ? (await api.run(approval.runId)).run.session_id : decidedAtSessionId,
-      );
-      if (activeIdRef.current !== decidedAtSessionId) return;
-      setMessages(session.messages || []);
-      setApproval(null);
+      // 全库核对四 杂项：回调里的 api 调用无 catch——批准成功但转写刷新失败时
+      // 审批卡永挂（再点批准吃 409）且 unhandled rejection。
+      try {
+        const runId = approval.runId ? (await api.run(approval.runId)).run.session_id : decidedAtSessionId;
+        const { session } = await api.session(runId);
+        if (activeIdRef.current !== decidedAtSessionId) return;
+        setMessages(session.messages || []);
+        setApproval(null);
+      } catch (err) {
+        setError(String(err));
+        setApproval(null);
+      }
     }, 800);
   };
 
@@ -287,16 +307,25 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
   };
 
   const newSession = async () => {
-    const { session } = await api.createSession(agent, "新会话");
-    await refreshSessions();
-    openSession(session.id);
+    // 全库核对四 杂项：fire-and-forget 异步处理器统一收口（unhandled rejection 无 UI 反馈）
+    try {
+      const { session } = await api.createSession(agent, "新会话");
+      await refreshSessions();
+      await openSession(session.id);
+    } catch (err) {
+      setError(String(err));
+    }
   };
 
   const removeSession = async (id: string) => {
-    await api.deleteSession(id);
-    const items = await refreshSessions();
+    try {
+      await api.deleteSession(id);
+    } catch (err) {
+      setError(String(err)); // 并发删除后点"删"→404：原先静默无提示
+    }
+    const items = await refreshSessions().catch(() => []);
     if (activeIdRef.current === id) {
-      if (items.length) openSession(items[0].id);
+      if (items.length) await openSession(items[0].id);
       else {
         activateSession("");
         setMessages([]);

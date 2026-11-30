@@ -424,7 +424,7 @@ tr[role="button"]:focus-visible,
 button.ghost.danger { color: var(--red); border-color: color-mix(in oklab, var(--red) 50%, transparent); }
 
 /* ───────── markdown 与思考折叠 ───────── */
-.markdown-body { line-height: 1.6; overflow-wrap: break-word; }
+.markdown-body { line-height: 1.6; overflow-wrap: break-word; white-space: normal; } /* 不继承 .msg 的 pre-wrap：块级输出的源码换行会叠加成多余空行（全库核对四 杂项） */
 .markdown-body h1, .markdown-body h2, .markdown-body h3 { font-size: 1.05em; margin: 0.3em 0 0.15em; }
 .markdown-body > :first-child { margin-top: 0; }
 .markdown-body > :last-child { margin-bottom: 0; }

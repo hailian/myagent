@@ -209,7 +209,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Content-Security-Policy": (
                 "default-src 'self'; img-src 'self' data:;"
                 " style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self';"
-                " frame-ancestors 'self'"  # 防点击劫持（全库核对一 中-23：原无 frame-ancestors）
+                " frame-ancestors 'self'; form-action 'self'"
+                # form-action 不回落到 default-src（CSP3），缺省 = 允许任意目标外域表单提交（全库核对四 杂项）
             ),
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",

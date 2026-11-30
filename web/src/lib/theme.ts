@@ -29,9 +29,15 @@ export function resolveInitialTheme(): Theme {
   return readStoredTheme() ?? (systemPrefersDark() ? "dark" : "light");
 }
 
-/** 应用主题到文档根元素并持久化（用户一旦切换即记录显式选择，不再跟随系统）。 */
-export function applyTheme(theme: Theme): void {
+/**
+ * 应用主题到文档根元素；`persist` 为 true 才落 localStorage。
+ * 首帧挂载不得持久化（全库核对四 杂项：原实现无条件写，把"跟随系统偏好"固化
+ * 成显式选择——之后用户改 OS 深浅色，控制台永远停在首次访问时的状态）；只有
+ * 用户主动切换才记录显式选择。
+ */
+export function applyTheme(theme: Theme, persist = true): void {
   document.documentElement.classList.toggle("dark", theme === "dark");
+  if (!persist) return;
   try {
     localStorage.setItem("myagent.theme", theme);
   } catch {

@@ -61,4 +61,13 @@ describe("theme 解析", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(false);
     expect(localStorage.getItem("myagent.theme")).toBe("light");
   });
+
+  it("applyTheme(theme, false) 只挂类不持久化（中-杂项：首帧不得固化跟随系统偏好）", () => {
+    localStorage.removeItem("myagent.theme");
+    applyTheme("dark", false);
+    expect(document.documentElement.classList.contains("dark")).toBe(true);
+    expect(localStorage.getItem("myagent.theme")).toBeNull();
+    applyTheme("dark", true);
+    expect(localStorage.getItem("myagent.theme")).toBe("dark");
+  });
 });

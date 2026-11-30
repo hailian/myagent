@@ -34,13 +34,22 @@ export function RunsView() {
   }, [refresh]);
 
   const open = async (id: string) => {
-    activeIdRef.current = id;
-    const { run } = await api.run(id);
-    setActive(run);
+    // 全库核对四 杂项：fire-and-forget 调用统一收口
+    try {
+      activeIdRef.current = id;
+      const { run } = await api.run(id);
+      setActive(run);
+    } catch (err) {
+      setError(String(err));
+    }
   };
 
   const cancel = async (id: string) => {
-    await api.cancel(id);
+    try {
+      await api.cancel(id);
+    } catch (err) {
+      setError(String(err));
+    }
     refresh();
   };
 
