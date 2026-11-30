@@ -107,3 +107,41 @@ async def test_kb_documents_and_evals_require_permissions(tmp_path: Path):
         # /evals 与兄弟端点 /evals/{id} 同用 eval:run（viewer 不持有，editor/admin 持有）
         assert (await http.get("/api/v1/evals", headers={"X-API-Key": EDITOR_KEY})).status_code == 200
         assert (await http.get("/api/v1/evals", headers={"X-API-Key": ADMIN_KEY})).status_code == 200
+
+
+# ───────────────────────── 低-19：run_events 落库脱敏 ─────────────────────────
+async def test_run_events_redact_tool_call_arguments(settings, tmp_path):
+    """TOOL_CALL 事件的 arguments 落库前按审计同口径脱敏（list.md 低-19）。"""
+    from myagent.core.events import AgentEvent
+    from myagent.core.runtime.runner import RunRecord
+    from myagent.db import DatabaseStore, make_session_factory
+
+    settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'redact.db'}"
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    session = await store.create_session("alice", "general")
+    run = RunRecord(id="run-redact", session_id=session.id, agent="general")
+    await store.create_run(run)
+    run.events = [
+        AgentEvent(
+            type="tool.call",
+            seq=1,
+            run_id=run.id,
+            data={
+                "tool": "http_request",
+                "tool_call_id": "c1",
+                "arguments": {"api_key": "plain-secret-value", "url": "https://example.com"},
+            },
+        ),
+        AgentEvent(type="tool.result", seq=2, run_id=run.id, data={"tool": "http_request", "output": "ok"}),
+    ]
+    await store.update_run(run)
+    stored = await store.get_run("run-redact")
+    tool_call_event = next(e for e in stored.events if e.type == "tool.call")
+    assert tool_call_event.data["arguments"]["api_key"] == "***"
+    assert tool_call_event.data["arguments"]["url"] == "https://example.com"
+    # 非 TOOL_CALL 事件不受脱敏影响
+    result_event = next(e for e in stored.events if e.type == "tool.result")
+    assert result_event.data == {"tool": "http_request", "output": "ok"}
+    await engine.dispose()

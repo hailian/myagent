@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import Integer, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ..core.events import AgentEvent
+from ..core.events import AgentEvent, EventType
 from ..core.runtime.runner import RunRecord, RunStatus, SessionRecord, SessionStore
 from ..core.types import Message, Role, ToolCall
 from ..security.redact import redact_mapping
@@ -155,13 +155,16 @@ class DatabaseStore(SessionStore):
             for event in run.events:
                 if event.seq <= stored_max:
                     continue
+                # TOOL_CALL 参数与审计同口径脱敏（list.md 低-19）：run_events 落库
+                # 与 GET /runs/{id}/events 回放均不带明文凭证。
+                data = redact_mapping(event.data) if event.type == EventType.TOOL_CALL.value else event.data
                 session.add(
                     RunEventRow(
                         run_id=event.run_id,
                         seq=event.seq,
                         type=event.type,
                         agent=event.agent,
-                        data_json=json.dumps(event.data, ensure_ascii=False, default=str),
+                        data_json=json.dumps(data, ensure_ascii=False, default=str),
                         created_at=event.timestamp,
                     )
                 )
