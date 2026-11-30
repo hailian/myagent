@@ -689,25 +689,34 @@ class AgentRunner:
             raise KeyError(f"unknown run '{run_id}'")
         if run.status is not RunStatus.WAITING_APPROVAL or run.pending_call is None:
             raise ValueError(f"run '{run_id}' is not waiting for approval")
-        # 原子认领（list.md 高-3）：仅当仍处 waiting_approval 时置 running。
-        # 原实现在内存改状态、工具执行之后才落库——两个并发审批请求都能通过
-        # 上面的检查，危险工具（退款）会执行两次。
-        if not await self.store.transition_run_status(run.id, RunStatus.WAITING_APPROVAL.value, RunStatus.RUNNING.value):
-            raise ValueError(f"run '{run_id}' is not waiting for approval (claimed by a concurrent request)")
+        pending = run.pending_call
+        # 校验全部前置到原子认领**之前**（list.md 高-3：原顺序先认领后校验——
+        # 错误的 tool_call_id 在认领后才抛错，run 卡在 running、pending_call 未清、
+        # 无执行任务；正确 id 重试 409、取消失败，永久占据并发 slot）。
+        if tool_call_id and tool_call_id != pending.id:
+            raise ValueError("tool_call_id does not match the pending call")
         session = await self.store.get_session(run.session_id)
         if session is None:
             raise KeyError("session vanished")
-        pending = run.pending_call
-        if tool_call_id and tool_call_id != pending.id:
-            raise ValueError("tool_call_id does not match the pending call")
         spec = self.agents.get(run.agent)
-        subagents = {name: self.agents.get(name) for name in spec.subagents}
-        loop = build_loop(self.services, spec, EventEmitter(run.id, keep=len(run.events) + 200), subagents)
-        self._attach_fanout(loop.events, run.id)
-        # Replay past events so SSE subscribers reconnecting via the run endpoint see them.
-        for event in run.events:
-            loop.events.seq = max(loop.events.seq, event.seq)
-            loop.events.events.append(event)
+        # 原子认领（第一轮 list.md 高-3）：仅当仍处 waiting_approval 时置 running，
+        # 并发/重复审批恰好一个生效。
+        if not await self.store.transition_run_status(run.id, RunStatus.WAITING_APPROVAL.value, RunStatus.RUNNING.value):
+            raise ValueError(f"run '{run_id}' is not waiting for approval (claimed by a concurrent request)")
+        try:
+            subagents = {name: self.agents.get(name) for name in spec.subagents}
+            loop = build_loop(self.services, spec, EventEmitter(run.id, keep=len(run.events) + 200), subagents)
+            self._attach_fanout(loop.events, run.id)
+            # Replay past events so SSE subscribers reconnecting via the run endpoint see them.
+            for event in run.events:
+                loop.events.seq = max(loop.events.seq, event.seq)
+                loop.events.events.append(event)
+        except Exception:
+            # 认领后的准备阶段失败（此时尚未执行任何工具）——安全释放认领，run
+            # 回到 waiting_approval 可重试审批，而不是楔死在 running。
+            await self.store.transition_run_status(run.id, RunStatus.RUNNING.value, RunStatus.WAITING_APPROVAL.value)
+            run.status = RunStatus.WAITING_APPROVAL
+            raise
         run.status = RunStatus.RUNNING
         run.pending_call = None
         state = ConversationState(messages=list(session.messages), rolling_summary=session.rolling_summary)
@@ -739,11 +748,27 @@ class AgentRunner:
 
         if decision == "approve":
             # Execute the pending call now (approved), then continue the loop.
-            ctx = self._tool_context(run, session, principal, state)
-            ctx.approved.add(pending.id)
-            if not any(m.is_tool_call_request and pending.id in {c.id for c in m.tool_calls} for m in state.messages):
-                state.add(Message(role=Role.ASSISTANT, content="", tool_calls=[pending]))
-            await loop.run_tools([pending], ctx, budget, state=state)
+            try:
+                ctx = self._tool_context(run, session, principal, state)
+                ctx.approved.add(pending.id)
+                if not any(m.is_tool_call_request and pending.id in {c.id for c in m.tool_calls} for m in state.messages):
+                    state.add(Message(role=Role.ASSISTANT, content="", tool_calls=[pending]))
+                await loop.run_tools([pending], ctx, budget, state=state)
+            except Exception as exc:
+                # 执行阶段失败：工具可能已执行（或执行到一半）——绝不能退回
+                # waiting_approval 让审批重放（危险工具会二次执行）。终态化为
+                # failed 并按终态契约落库（stage → update_run → flush）。
+                run.status = RunStatus.FAILED
+                run.error = f"{exc.__class__.__name__}: {exc}"
+                run.finished_at = time.time()
+                staged = loop.events.stage(EventType.RUN_FAILED, {"error": run.error})
+                run.events = list(loop.events.events)
+                with contextlib.suppress(Exception):
+                    self._export_otel_spans(run, run.events)
+                await self.store.update_run(run)
+                await loop.events.flush(staged)
+                self._drop_principal(run.id)
+                raise
         else:
             state.add(Message(role=Role.ASSISTANT, content="", tool_calls=[pending]))
             state.add(
