@@ -422,3 +422,40 @@ async def test_second_park_cancel_window_does_not_wedge(settings):
     assert final.status is RunStatus.CANCELLED, f"取消窗口楔死在 {final.status}"
     assert final.pending_call is None
     assert await runner.request_cancel(run.id) is False, "已终态的 run 不得再次可取消"
+
+
+# ───────────────────────── 中-7：fanout 停车快照携带前几轮累积的报告与 handoff ─────────────────────────
+
+
+async def test_fanout_park_snapshot_keeps_prior_round_reports(settings):
+    """修复前 fanout 停车快照 `reports=[]` 硬编码——第 1 轮顺序 handoff 已完成的
+    专家报告（与 handoff 记录）被丢弃，恢复后的整合在缺失关键输入下作答。"""
+    from .test_agent_kernel import turn as kturn
+    from .test_round3_fixes import _wait_park
+
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=3)
+    cs = AgentSpec(name="customer_service", mode="react", system_prompt="客服助手", max_steps=3)
+    supervisor = AgentSpec(
+        name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8
+    )
+    runner, _llm = make_kernel(
+        [
+            kturn(content='{"agent": "kb_qa", "instruction": "查退款政策"}'),  # 第 1 轮：顺序 handoff
+            kturn(content="政策允许 7 天无理由退货。"),  # kb_qa 报告完成
+            kturn(content='{"fanout": [{"agent": "customer_service"}]}'),  # 第 2 轮：fanout
+            kturn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 99})]),  # cs 撞审批门停车
+        ],
+        settings,
+        specs=[supervisor, kb, cs],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "先查政策再退款 ORD-1")
+    run = await _wait_park(runner, run.id)
+    stored = await runner.get_session(session.id)
+    snapshot = (stored.scratchpad or {}).get("supervisor", {})
+    prior_reports = [r for r in snapshot.get("reports", []) if r.get("agent") == "kb_qa"]
+    assert prior_reports and "7 天无理由退货" in prior_reports[0]["report"], (
+        f"停车快照丢失前几轮专家报告：{snapshot.get('reports')}"
+    )
+    assert any(h.get("to") == "kb_qa" for h in snapshot.get("handoffs", [])), "停车快照丢失前几轮 handoff 记录"
+    assert snapshot.get("inflight", {}).get("fanout") is True

@@ -737,7 +737,14 @@ class SupervisorLoop(BaseLoop):
             fanout = decision.get("fanout")
             if isinstance(fanout, list) and fanout:
                 batch_reports, batch_citations, batch_handoffs = await self._run_fanout(
-                    fanout, state, ctx, budget, subject=subject, round_no=round_no + 1
+                    fanout,
+                    state,
+                    ctx,
+                    budget,
+                    subject=subject,
+                    round_no=round_no + 1,
+                    reports=reports,
+                    prior_handoffs=handoffs,
                 )
                 reports.extend(batch_reports)
                 handoffs.extend(batch_handoffs)
@@ -863,8 +870,14 @@ class SupervisorLoop(BaseLoop):
         *,
         subject: str,
         round_no: int,
+        reports: list[dict[str, Any]],
+        prior_handoffs: list[dict[str, Any]],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-        """并发执行一批子代理；单个失败降级为错误报告，不拖垮整批。"""
+        """并发执行一批子代理；单个失败降级为错误报告，不拖垮整批。
+
+        `reports`/`prior_handoffs` 是前几轮累积的编排进度（中-7）：停车快照必须
+        携带它们，否则恢复后的整合在缺失关键专家输入下作答、handoff 记录丢失。
+        """
         assignments: list[tuple[str, AgentSpec, str]] = []
         for item in fanout[: self.max_parallel]:
             if not isinstance(item, dict):
@@ -951,10 +964,12 @@ class SupervisorLoop(BaseLoop):
                 snapshot = getattr(first_failure, "park_snapshot", None)
                 if snapshot is not None:
                     # 并发命中审批门的兄弟会互相覆盖快照——收敛后以首个停车者为权威
+                    # 重写；reports/handoffs 携带前几轮累积进度（中-7，原先硬编码空表
+                    # 丢掉已完成专家的报告）。
                     self._save_supervisor_state(
                         state,
-                        reports=[],
-                        handoffs=handoffs,
+                        reports=list(reports),
+                        handoffs=[*prior_handoffs, *handoffs],
                         inflight=snapshot,
                         next_round=round_no,
                     )
