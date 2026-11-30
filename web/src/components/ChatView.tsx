@@ -9,6 +9,7 @@ import {
 } from "../api";
 import { renderMarkdown } from "../lib/markdown";
 import { eventBelongsToCurrentSession } from "../lib/sessionScope";
+import { activateOnEnterSpace } from "../lib/a11y";
 
 interface ChatMessage {
   role: "user" | "assistant" | "tool";
@@ -365,31 +366,39 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
         {sessions.map((session) => (
           <div
             key={session.id}
+            /* 低-28：会话项可点但内部还嵌"改名/删"按钮（button 不能嵌套交互
+               元素），故用 role="button" + tabIndex + Enter/Space 键处理 */
+            role="button"
+            tabIndex={0}
+            aria-current={session.id === activeId ? "true" : undefined}
             className={`session-item ${session.id === activeId ? "active" : ""}`}
             onClick={() => openSession(session.id)}
+            onKeyDown={activateOnEnterSpace(() => openSession(session.id))}
           >
             <div className="session-title">{session.title || "(无标题)"}</div>
             <div className="session-meta">
               {session.agent} · {session.message_count} 条 · {new Date(session.updated_at * 1000).toLocaleTimeString()}
               <span style={{ float: "right" }}>
-                <a
-                  style={{ color: "var(--accent)", cursor: "pointer", marginRight: 6 }}
+                <button
+                  type="button"
+                  className="session-action rename"
                   onClick={(event) => {
                     event.stopPropagation();
                     renameSession(session.id);
                   }}
                 >
                   改名
-                </a>
-                <a
-                  style={{ color: "var(--red)", cursor: "pointer" }}
+                </button>
+                <button
+                  type="button"
+                  className="session-action delete"
                   onClick={(event) => {
                     event.stopPropagation();
                     removeSession(session.id);
                   }}
                 >
                   删
-                </a>
+                </button>
               </span>
             </div>
           </div>

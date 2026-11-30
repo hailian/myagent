@@ -204,6 +204,20 @@ body {
 .session-item.active { background: var(--accent-bg); border-color: var(--border); }
 .session-title { font-size: 13px; font-weight: 500; }
 .session-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+/* 低-28：会话项内"改名/删"由无 href 死链接 <a> 改为 <button>——重置默认
+   按钮样式保持原视觉（继承字体、透明背景、去边框） */
+.session-action {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.session-action.rename { color: var(--accent); margin-right: 6px; }
+.session-action.delete { color: var(--red); }
+.session-action:hover { text-decoration: underline; }
 
 .chat-main {
   flex: 1;
@@ -302,6 +316,14 @@ body {
   background: var(--card);
   box-shadow: var(--shadow-xs);
 }
+/* 低-28：run 行由 div 改为语义化 <button>——重置默认按钮样式保持原视觉 */
+button.run-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  color: var(--text);
+}
 .run-item.active { border-color: var(--muted); }
 .run-item .input { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .run-item .meta { font-size: 11px; color: var(--muted); margin-top: 4px; }
@@ -367,6 +389,15 @@ button.ghost {
 button.ghost:hover { background: var(--accent-bg); }
 button.ghost:disabled { opacity: 0.5; cursor: default; }
 .empty { color: var(--muted); padding: 30px; text-align: center; }
+
+/* 低-28：键盘可达元素（role/button 化的可点项与行内操作按钮）统一焦点环 */
+.session-item:focus-visible,
+button.run-item:focus-visible,
+tr[role="button"]:focus-visible,
+.session-action:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 1px;
+}
 
 /* ───────── 知识库 ───────── */
 .kb-layout { display: flex; gap: 24px; }

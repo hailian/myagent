@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, type EvalReport } from "../api";
+import { activateOnEnterSpace } from "../lib/a11y";
 
 interface Comparison {
   baseline_eval_id: string;
@@ -145,6 +146,10 @@ export function EvalsView() {
                 key={String(run.eval_id) + index}
                 style={{ cursor: "pointer" }}
                 onClick={() => openHistoryReport(String(run.eval_id), run)}
+                /* 低-28：tr 无法换成 <button>，补 role/tabIndex/Enter+Space 键处理 */
+                role="button"
+                tabIndex={0}
+                onKeyDown={activateOnEnterSpace(() => openHistoryReport(String(run.eval_id), run))}
                 title="点击查看该次报告"
               >
                 <td style={{ fontFamily: "monospace", fontSize: 12 }}>{String(run.eval_id).slice(0, 12)}</td>

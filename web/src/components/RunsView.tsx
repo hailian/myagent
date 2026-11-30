@@ -53,13 +53,19 @@ export function RunsView() {
           刷新
         </button>
         {runs.map((run) => (
-          <div key={run.id} className={`run-item ${active?.id === run.id ? "active" : ""}`} onClick={() => open(run.id)}>
+          /* 低-28：裸 div onClick 改为语义化 <button>（无嵌套交互元素），Tab 可达、Enter/Space 原生触发 */
+          <button
+            type="button"
+            key={run.id}
+            className={`run-item ${active?.id === run.id ? "active" : ""}`}
+            onClick={() => open(run.id)}
+          >
             <div className="input">{run.input || "(无输入)"}</div>
             <div className="meta">
               <span className={`status ${run.status}`}>{run.status}</span> · {run.agent} ·{" "}
               {new Date(run.created_at * 1000).toLocaleTimeString()}
             </div>
-          </div>
+          </button>
         ))}
         {!runs.length && <div className="empty">暂无运行记录</div>}
       </aside>
