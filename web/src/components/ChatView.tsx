@@ -8,6 +8,7 @@ import {
   type SessionInfo,
 } from "../api";
 import { renderMarkdown } from "../lib/markdown";
+import { eventBelongsToCurrentSession } from "../lib/sessionScope";
 
 interface ChatMessage {
   role: "user" | "assistant" | "tool";
@@ -44,6 +45,33 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef<string>("");
+  // 中-26：会话 id 的同步 ref——onEvent/定时器等闭包里以它为准判断"仍是当前
+  // 会话"（state 闭包值在切换后会过期）。每次 setActiveId 必须同步更新此 ref。
+  const activeIdRef = useRef("");
+  // 中-26：decide() 的延迟刷新定时器——切换会话/卸载时清理，回调执行前校验会话
+  const decisionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearDecisionTimer = useCallback(() => {
+    if (decisionTimerRef.current !== null) {
+      clearTimeout(decisionTimerRef.current);
+      decisionTimerRef.current = null;
+    }
+  }, []);
+
+  /** 切换活跃会话：state 与 ref 同步更新（ref 供异步闭包比对）。 */
+  const activateSession = useCallback((id: string) => {
+    activeIdRef.current = id;
+    setActiveId(id);
+  }, []);
+
+  // 中-26：卸载时中止在途流并清理延迟定时器
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      if (decisionTimerRef.current !== null) clearTimeout(decisionTimerRef.current);
+    },
+    [],
+  );
 
   const refreshSessions = useCallback(async () => {
     const { sessions } = await api.sessions();
@@ -51,14 +79,29 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     return sessions;
   }, []);
 
-  const openSession = useCallback(async (id: string) => {
-    setActiveId(id);
-    setLive([]);
-    setApproval(null);
-    const { session } = await api.session(id);
-    setMessages(session.messages || []);
-    setAgent(session.agent);
-  }, []);
+  const openSession = useCallback(
+    async (id: string) => {
+      // 中-26：流式进行中切换会话——先中止旧流并清空 live/审批/运行态，
+      // 否则旧流的 onEvent 会持续把旧会话内容写进新会话视图。
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null; // 置空使旧流 finally/onEvent 的 ownership 校验失效
+      }
+      clearDecisionTimer();
+      activateSession(id);
+      setLive([]);
+      setApproval(null);
+      setBusy(false);
+      setError("");
+      const { session } = await api.session(id);
+      // 等待加载期间用户可能又切走：只把消息落进仍是当前的会话
+      if (activeIdRef.current === id) {
+        setMessages(session.messages || []);
+        setAgent(session.agent);
+      }
+    },
+    [clearDecisionTimer, activateSession],
+  );
 
   useEffect(() => {
     refreshSessions().then((items) => {
@@ -78,6 +121,8 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     setInput("");
     const controller = new AbortController();
     abortRef.current = controller;
+    // 中-26：闭包捕获发起流时的会话 id——onEvent 写入前以 ref 里的当前值比对
+    const streamSessionId = activeIdRef.current;
     const stream: ChatMessage[] = [{ role: "user", content }];  // 用户消息常驻流数组，不被事件覆盖
     setLive([
       { role: "user", content },
@@ -86,10 +131,22 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     let pending: { runId: string; toolCallId: string; tool: string; args: string } | null = null;
     try {
       await streamChat(
-        { content, session_id: activeId || undefined, agent },
+        { content, session_id: streamSessionId || undefined, agent },
         {
           signal: controller.signal,
           onEvent: (event) => {
+            // 中-26：切换会话后旧流事件一律丢弃——会话 id 不匹配、流已被
+            // 新流接管（abortRef 易主）或已中止时不得写入新会话视图
+            if (
+              !eventBelongsToCurrentSession({
+                streamSessionId,
+                currentSessionId: activeIdRef.current,
+                ownsStreamSlot: abortRef.current === controller,
+                aborted: controller.signal.aborted,
+              })
+            ) {
+              return;
+            }
             const { type, data, runId } = event;
             if (runId && !runIdRef.current) runIdRef.current = runId;
             if (type === "reasoning.delta" && data.text) {
@@ -137,32 +194,36 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
           },
         },
       );
+      // 中-26：流结束后回读落库结果——会话已切走时直接收场，不得覆盖新会话消息
+      if (activeIdRef.current !== streamSessionId) return;
       // Refresh persisted transcript (session may have been created server-side).
       const items = await refreshSessions();
       // 先按标题匹配本次消息，匹配不到才取最新会话（原实现 `|| items[0]` 写在
       // find 谓词内恒为真值，导致无论匹配与否都取第一条）
       const created = items.find((s) => s.title.includes(content.slice(0, 12)));
-      if (!activeId && created) {
-        setActiveId(created.id);
-        const { session } = await api.session(created.id);
-        setMessages(session.messages || []);
-      } else if (activeId) {
-        const { session } = await api.session(activeId);
-        setMessages(session.messages || []);
-      } else if (items.length) {
-        // 兜底：标题匹配失败时取最新会话
-        setActiveId(items[0].id);
-        const { session } = await api.session(items[0].id);
-        setMessages(session.messages || []);
+      const targetId = !streamSessionId && created ? created.id : streamSessionId || (items.length ? items[0].id : "");
+      if (targetId) {
+        if (targetId !== activeIdRef.current) {
+          activateSession(targetId);
+        }
+        const { session } = await api.session(targetId);
+        if (activeIdRef.current === targetId) setMessages(session.messages || []);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      // 中-26：会话切换/停止触发的 abort 不是错误，静默收场不弹错误条
+      if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      abortRef.current = null;
-      runIdRef.current = ""; // run 已终态：不清空会让"停止"按钮取消到旧 run
-      setLive([]);
-      setApproval(null);
-      setBusy(false);
+      // 中-26：仅当本流仍持有流槽位时才收尾清理——切换会话后新流可能已在
+      // 运行，旧流收尾不得清掉新流的 live/busy 状态（清理职责归 openSession）
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        runIdRef.current = ""; // run 已终态：不清空会让"停止"按钮取消到旧 run
+        setLive([]);
+        setApproval(null);
+        setBusy(false);
+      }
     }
   };
 
@@ -175,19 +236,30 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     setBusy(false);
     setApproval(null);
     await refreshSessions().catch(() => undefined);
-    if (activeId) {
-      const { session } = await api.session(activeId).catch(() => ({ session: null }));
-      if (session) setMessages(session.messages || []);
+    const currentId = activeIdRef.current;
+    if (currentId) {
+      const { session } = await api.session(currentId).catch(() => ({ session: null }));
+      // 等待期间可能已切走：只覆盖仍是当前会话的消息
+      if (session && activeIdRef.current === currentId) setMessages(session.messages || []);
     }
   };
 
   const decide = async (decision: "approve" | "deny") => {
     if (!approval) return;
+    const decidedAtSessionId = activeIdRef.current;
     await api.approve(approval.runId, decision, approval.toolCallId).catch((err) => setError(String(err)));
     // Resumed events arrive on the original stream (still open); keep the UI live
     // by refreshing the transcript shortly after the model finishes.
-    setTimeout(async () => {
-      const { session } = await api.session(approval.runId ? (await api.run(approval.runId)).run.session_id : activeId);
+    // 中-26：定时器 id 存 ref——切换会话/卸载时 clearTimeout；回调执行前
+    // 校验仍停留在发起决策的会话，避免覆盖切换后新会话的消息。
+    clearDecisionTimer();
+    decisionTimerRef.current = setTimeout(async () => {
+      decisionTimerRef.current = null;
+      if (activeIdRef.current !== decidedAtSessionId) return;
+      const { session } = await api.session(
+        approval.runId ? (await api.run(approval.runId)).run.session_id : decidedAtSessionId,
+      );
+      if (activeIdRef.current !== decidedAtSessionId) return;
       setMessages(session.messages || []);
       setApproval(null);
     }, 800);
@@ -198,7 +270,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     if (!title || !title.trim()) return;
     await api.renameSession(id, title.trim()).catch((err) => setError(String(err)));
     refreshSessions();
-    if (activeId === id) openSession(id);
+    if (activeIdRef.current === id) openSession(id);
   };
 
   const newSession = async () => {
@@ -210,10 +282,10 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
   const removeSession = async (id: string) => {
     await api.deleteSession(id);
     const items = await refreshSessions();
-    if (activeId === id) {
+    if (activeIdRef.current === id) {
       if (items.length) openSession(items[0].id);
       else {
-        setActiveId("");
+        activateSession("");
         setMessages([]);
       }
     }
