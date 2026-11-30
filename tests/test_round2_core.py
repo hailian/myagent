@@ -97,3 +97,43 @@ async def test_plan_execute_resume_continues_from_park(settings):
     assert "plan_execute" not in (session_after.scratchpad or {}), "完成后应清除恢复快照"
     assert any(m.is_tool_call_request for m in session_after.messages)
     assert any(m.role.value == "tool" for m in session_after.messages)
+
+
+_SUPERVISOR_SPEC = AgentSpec(
+    name="sup",
+    mode="supervisor",
+    system_prompt="你是主管",
+    subagents=["helper"],
+    max_steps=8,
+)
+
+
+async def test_supervisor_resume_continues_inflight_subagent(settings):
+    """list.md 高-5：supervisor 审批恢复续跑在途子代理——已完成 handoff 不重复
+    派发、已批准的危险工具不二次请求审批（原实现整个编排从头重跑）。"""
+    helper_spec = AgentSpec(name="helper", mode="react", system_prompt="你是退款专员", max_steps=4)
+    runner, _llm = make_kernel(
+        [
+            turn(content='{"agent": "helper", "instruction": "处理退款"}'),  # decide → handoff
+            turn(tool_calls=[("process_refund", {"order_id": "ORD-9", "amount": 50})]),  # 子代理 → 停车
+            turn(content="子代理报告：退款已处理"),  # 恢复后子代理续跑完成
+            turn(content='{"final": true}'),  # 主管：报告已足够
+            turn(content="整合后的最终答复"),  # 整合
+        ],
+        settings,
+        specs=[_SUPERVISOR_SPEC, helper_spec],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "帮我退款", wait=False)
+    run = await _wait_park(runner, run.id)
+    run = await runner.decide_approval(run.id, "approve")
+    run = await _wait_terminal(runner, run.id)
+    assert run.status is RunStatus.COMPLETED, run.error
+    types = [e.type for e in run.events]
+    assert types.count(EventType.APPROVAL_REQUIRED.value) == 1, "恢复后不得二次请求审批"
+    assert types.count(EventType.HANDOFF.value) == 1, "恢复后不得重复派发"
+    tool_results = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_RESULT.value]
+    assert tool_results.count("process_refund") == 1, f"退款被重复执行：{tool_results}"
+    assert run.output == "整合后的最终答复"
+    session_after = await runner.get_session(session.id)
+    assert "supervisor" not in (session_after.scratchpad or {}), "完成后应清除恢复快照"

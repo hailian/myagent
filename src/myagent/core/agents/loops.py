@@ -31,6 +31,16 @@ from ..llm.router import RouteHint
 from ..types import Message, Role, ToolCall, Usage, tool_message, user_message
 from .spec import PLAN_PROMPT, REPLAN_PROMPT, AgentSpec
 
+
+def _msgs_to_json(messages: list[Message]) -> list[dict[str, Any]]:
+    """子代理转写 JSON 化——scratchpad 随会话以 json.dumps 持久化，Message 需转 dict（list.md 高-5）。"""
+    return [m.model_dump(mode="json") for m in messages]
+
+
+def _msgs_from_json(items: list[dict[str, Any]] | None) -> list[Message]:
+    """从持久化快照重建子代理转写。"""
+    return [Message.model_validate(item) for item in (items or [])]
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -672,10 +682,39 @@ class SupervisorLoop(BaseLoop):
 
     async def run(self, state: ConversationState, ctx: Any, budget: LoopBudget, *, subject: str = "anonymous") -> LoopResult:
         goal = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
+        citations: list[dict[str, Any]] = []
         reports: list[dict[str, Any]] = []
         handoffs: list[dict[str, Any]] = []
-        citations: list[dict[str, Any]] = []
-        for round_no in range(self.max_handoffs):
+        start_round = 0
+        # 审批恢复（list.md 高-5）：已完成报告从 scratchpad 接回，在途子代理从其
+        # 转写续跑——原实现整个编排从头重跑：已完成 handoff 重复派发、已批准的
+        # 危险工具以新 call id 二次请求审批。
+        saved = state.scratchpad.get("supervisor") if isinstance(state.scratchpad, dict) else None
+        if isinstance(saved, dict):
+            reports = list(saved.get("reports", []))
+            handoffs = list(saved.get("handoffs", []))
+            start_round = int(saved.get("next_round", 0))
+            inflight = saved.get("inflight")
+            if inflight:
+                report = await self._resume_inflight(saved, inflight, state, ctx, budget, subject=subject)
+                if report is not None:
+                    reports.append(report)
+                    citations.extend(c for c in report["citations"] if c not in citations)
+                for sibling in inflight.get("fanout_siblings") or []:
+                    reports.append({
+                        "agent": sibling,
+                        "report": f"（{sibling} 因审批停车中断，未完成）",
+                        "citations": [],
+                        "error": "interrupted",
+                    })
+                self._save_supervisor_state(state, reports=reports, handoffs=handoffs, inflight=None, next_round=start_round)
+                if inflight.get("fanout"):
+                    # fan-out 是终止性派发：在途子代理续跑完成后直接进入整合。
+                    if isinstance(state.scratchpad, dict):
+                        state.scratchpad.pop("supervisor", None)
+                    final = await self._integrate(state, budget, reports, citations, subject)
+                    return LoopResult(final=final, usage=budget.usage, budget=budget, citations=citations, handoffs=handoffs)
+        for round_no in range(start_round, self.max_handoffs):
             budget.check()
             decision = await self._decide(goal, reports, budget)
             if decision.get("final"):
@@ -701,12 +740,104 @@ class SupervisorLoop(BaseLoop):
             handoffs.append({"to": name, "round": round_no + 1, "salvaged": bool(decision.get("salvaged"))})
             sub_state = ConversationState(messages=self._instructed_messages(state.messages, instruction))
             sub_loop = ReActLoop(self.services, sub_spec, self.events)
-            sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
+            try:
+                sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
+            except ApprovalRequired:
+                # 停车快照（list.md 高-5）：子代理转写与已完成报告入 scratchpad，
+                # 恢复时续跑该子代理，而不是整个编排从头重跑。
+                self._save_supervisor_state(
+                    state,
+                    reports=reports,
+                    handoffs=handoffs,
+                    inflight={
+                        "agent": name,
+                        "instruction": instruction,
+                        "round": round_no + 1,
+                        "messages": _msgs_to_json(sub_state.messages),
+                    },
+                    next_round=round_no + 1,
+                )
+                raise
             citations.extend(c for c in sub_result.citations if c not in citations)
             reports.append({"agent": name, "report": sub_result.final.content, "citations": sub_result.citations})
             state.rolling_summary = sub_state.rolling_summary or state.rolling_summary
+            self._save_supervisor_state(state, reports=reports, handoffs=handoffs, inflight=None, next_round=round_no + 1)
+        # 编排完成：清掉恢复快照，防同会话下一次 supervisor run 误入恢复分支。
+        if isinstance(state.scratchpad, dict):
+            state.scratchpad.pop("supervisor", None)
         final = await self._integrate(state, budget, reports, citations, subject)
         return LoopResult(final=final, usage=budget.usage, budget=budget, citations=citations, handoffs=handoffs)
+
+    @staticmethod
+    def _save_supervisor_state(
+        state: ConversationState,
+        *,
+        reports: list[dict[str, Any]],
+        handoffs: list[dict[str, Any]],
+        inflight: dict[str, Any] | None,
+        next_round: int,
+    ) -> None:
+        """编排进度入 scratchpad（随会话持久化）——审批恢复续跑的依据（list.md 高-5）。"""
+        if isinstance(state.scratchpad, dict):
+            state.scratchpad["supervisor"] = {
+                "reports": reports,
+                "handoffs": handoffs,
+                "inflight": inflight,
+                "next_round": next_round,
+            }
+
+    async def _resume_inflight(
+        self,
+        saved: dict[str, Any],
+        inflight: dict[str, Any],
+        state: ConversationState,
+        ctx: Any,
+        budget: LoopBudget,
+        *,
+        subject: str,
+    ) -> dict[str, Any] | None:
+        """续跑审批停车时在途的子代理（list.md 高-5）。
+
+        审批后的 pending 工具结果由 runner 追加在父会话尾部——按 call_id 并回
+        子代理转写再续跑；续跑中再次停车（子代理又调用了需审批的工具）用最新
+        转写刷新快照。子代理不可知/转写损坏时降级为错误报告。
+        """
+        name = str(inflight.get("agent", ""))
+        sub_spec = self.subagents.get(name)
+        if sub_spec is None:
+            return {"agent": name, "report": f"（{name} 恢复失败：未知子代理）", "citations": [], "error": "unknown subagent"}
+        try:
+            msgs = _msgs_from_json(inflight.get("messages"))
+        except Exception:  # noqa: BLE001 - 转写损坏时降级而非让整个 run 失败
+            return {"agent": name, "report": f"（{name} 恢复失败：转写损坏）", "citations": [], "error": "corrupt transcript"}
+        pending_ids = {c.id for m in msgs if m.is_tool_call_request for c in m.tool_calls}
+        answered = {m.tool_call_id for m in msgs if m.role is Role.TOOL and m.tool_call_id}
+        for m in state.messages:
+            if m.role is Role.TOOL and m.tool_call_id in pending_ids and m.tool_call_id not in answered:
+                msgs.append(m)
+                answered.add(m.tool_call_id)
+        sub_state = ConversationState(messages=msgs)
+        sub_loop = ReActLoop(self.services, sub_spec, self.events)
+        try:
+            sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
+        except ApprovalRequired:
+            self._save_supervisor_state(
+                state,
+                reports=list(saved.get("reports", [])),
+                handoffs=list(saved.get("handoffs", [])),
+                inflight={
+                    "agent": name,
+                    "instruction": str(inflight.get("instruction", "")),
+                    "round": int(inflight.get("round", 1)),
+                    "fanout": bool(inflight.get("fanout")),
+                    "fanout_siblings": list(inflight.get("fanout_siblings") or []),
+                    "messages": _msgs_to_json(sub_state.messages),
+                },
+                next_round=int(inflight.get("round", 1)),
+            )
+            raise
+        state.rolling_summary = sub_state.rolling_summary or state.rolling_summary
+        return {"agent": name, "report": sub_result.final.content, "citations": sub_result.citations}
 
     async def _run_fanout(
         self,
@@ -750,6 +881,25 @@ class SupervisorLoop(BaseLoop):
             try:
                 sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
                 return {"agent": name, "report": sub_result.final.content, "citations": sub_result.citations, "error": None}
+            except ApprovalRequired:
+                # 审批停车必须上抛（list.md 高-5：原被下方 except Exception 吞成
+                # "执行失败"报告——危险工具的审批门在 fanout 路径形同虚设）。快照
+                # 在途转写供恢复续跑；其余并发子代理标记中断。
+                self._save_supervisor_state(
+                    state,
+                    reports=[],
+                    handoffs=handoffs,
+                    inflight={
+                        "agent": name,
+                        "instruction": instruction,
+                        "round": round_no,
+                        "fanout": True,
+                        "fanout_siblings": [n for n, _s, _i in assignments if n != name],
+                        "messages": _msgs_to_json(sub_state.messages),
+                    },
+                    next_round=round_no,
+                )
+                raise
             except Exception as exc:  # noqa: BLE001 - 单专家失败不影响整批
                 return {"agent": name, "report": f"（{name} 执行失败：{exc}）", "citations": [], "error": str(exc)}
 
