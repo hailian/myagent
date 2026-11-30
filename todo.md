@@ -9,10 +9,10 @@
 
 - LLM 层：OpenAI 兼容流式 Provider、重试/熔断/降级链、模型路由、Embedding（fastembed 本地 BGE / openai 可切换，hash 方案已移除）
 - Agent 内核：ReAct / Plan-and-Execute / Supervisor(Handoff) 三种循环，Runner 支持 SSE 事件流、人工审批暂停恢复、预算硬约束、协作取消
-- 工具层：RBAC + 风险分级审批门、SSRF 防护 HTTP、沙箱内文件工具、进程隔离 Python 沙箱、只读 SQL、业务工具、MCP 双向桥
-- RAG：多格式解析（含扫描版 PDF 自动 OCR）、结构感知分块、混合检索（BM25+向量 RRF）、LLM 重排、引用溯源
-- 平台：FastAPI（SSE 对话/审批同流）、SQLAlchemy 异步仓储、审计脱敏、评测框架、Prometheus 指标、Trace、TS/React 控制台、CLI
-- 测试：217 离线测试全绿，lint 全绿（覆盖率门槛 78；本机 86.0%，CI 口径随可选依赖跳过略有漂移）；控制台另有 11 个 vitest 用例 + eslint；2026-11-29 真实 GLM 回归通过（见 P2 评测扩展子项）
+- 工具层：RBAC + 风险分级审批门（含逐工具审批覆盖，办公写操作先确认为真）、SSRF 防护 HTTP（对端 IP 复检）、沙箱内文件工具、四重命名空间 Python 沙箱（网络隔离 + 文件系统监狱 + pidns）、只读 SQL、业务工具、MCP 双向桥（无注解远端工具默认 DANGEROUS）
+- RAG：多格式解析（含扫描版 PDF 自动 OCR，权重下载原子落盘 + TOFU 哈希固定）、结构感知分块、混合检索（BM25 真实接线 + 向量 RRF，异维块经词法腿降级）、LLM 重排、引用溯源（含页码）
+- 平台：FastAPI（SSE 对话/审批同流，终态事件与状态原子落库）、审批原子认领（并发双审批不再双执行危险工具）、SQLAlchemy 异步仓储（轻量列迁移）、审计脱敏、评测框架、Prometheus 指标、Trace、TS/React 控制台（API key 默认 sessionStorage）、CLI
+- 测试：252 离线测试全绿，lint 全绿（覆盖率门槛 78；本机 86.1%）；控制台另有 13 个 vitest 用例 + eslint；2026-11-29 真实 GLM 回归通过（见 P2 评测扩展子项）；2026-11-30 全库核对 32 项缺陷全部修复（见末尾「全库核对」节，每条附修复 hash）
 
 ## P1 生产可用性
 
