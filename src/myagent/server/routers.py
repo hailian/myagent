@@ -228,7 +228,8 @@ async def list_runs(state: StateDep, principal: PrincipalDep, session_id: str | 
     # 属主过滤：不带 session_id 时只返回调用者自己的 run（run 记录含输入/输出
     # 与待审批参数，跨租户可见是越权——审计 P1-4）；admin 经通配符看全部。
     subject = None if principal.is_admin else principal.subject
-    runs = await state.runner.list_runs(session_id, min(limit, 200), subject=subject)
+    # 下界钳到 0（list.md 低-22）：SQLite LIMIT -1 语义为无上限、PG 直接报错
+    runs = await state.runner.list_runs(session_id, max(0, min(limit, 200)), subject=subject)
     return {"runs": [_run_public(r) for r in runs]}
 
 
@@ -560,7 +561,8 @@ async def audit_list(
     state: StateDep, principal: PrincipalDep, limit: int = 100, action: str | None = None, outcome: str | None = None
 ):
     require(principal, "audit:read")
-    return {"records": await state.store.list_audit(limit=min(limit, 500), action=action, outcome=outcome)}
+    # 下界钳到 0（list.md 低-22）：负数 limit 不再退化为全表
+    return {"records": await state.store.list_audit(limit=max(0, min(limit, 500)), action=action, outcome=outcome)}
 
 
 @admin_router.post("/audit/purge")

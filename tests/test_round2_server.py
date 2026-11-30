@@ -145,3 +145,25 @@ async def test_run_events_redact_tool_call_arguments(settings, tmp_path):
     result_event = next(e for e in stored.events if e.type == "tool.result")
     assert result_event.data == {"tool": "http_request", "output": "ok"}
     await engine.dispose()
+
+
+# ───────────────────────── 低-22：负数 limit 钳制 ─────────────────────────
+async def test_negative_limit_clamped_to_zero(tmp_path: Path):
+    """limit=-1 不再绕过上限（SQLite LIMIT -1 = 无上限）（list.md 低-22）。"""
+    from tests.test_api import _live_server, make_settings
+
+    settings = make_settings(tmp_path)
+    async with _live_server(settings) as (http, _state):
+        headers = {"X-API-Key": ADMIN_KEY}
+        # 造两条审计记录
+        await http.post("/api/v1/sessions", headers=headers, json={"agent": "general"})
+        await http.post("/api/v1/sessions", headers=headers, json={"agent": "general"})
+        all_records = (await http.get("/api/v1/audit", headers=headers)).json()["records"]
+        assert len(all_records) >= 2
+        negative = (await http.get("/api/v1/audit", headers=headers, params={"limit": -1})).json()["records"]
+        assert len(negative) < len(all_records), "负数 limit 不应返回全表"
+        # /runs 同样钳制：limit=-1 钳到 0（不再无上限）
+        negative_runs = (await http.get("/api/v1/runs", headers=headers, params={"limit": -1})).json()["runs"]
+        assert negative_runs == []
+        # 正常 limit 不受影响
+        assert len((await http.get("/api/v1/audit", headers=headers, params={"limit": 1})).json()["records"]) == 1
