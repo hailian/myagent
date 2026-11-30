@@ -639,8 +639,9 @@ async def test_parked_cancel_pushes_terminal_event_to_subscribers(settings):
 
 
 async def test_context_summary_reused_while_window_unchanged():
-    """滚动摘要按"被压缩窗口"缓存复用（list.md 中-14）：ReAct 每步 build，
-    窗口不变时不再每步调用一次 summarizer（原实现长会话模型调用翻倍）。"""
+    """滚动摘要复用（list.md 中-14/中-15）：ReAct 每步 build 且每步追加消息，
+    prior 精确匹配永不命中——改为前缀匹配：窗口未变零调用；小增量复用摘要、
+    增量消息保留原文（零调用零丢失）；大增量才重新生成。"""
     calls: list[int] = []
 
     class _CountingSummarizer:
@@ -660,9 +661,17 @@ async def test_context_summary_reused_while_window_unchanged():
     )
     assert calls == [1], f"窗口未变化时应复用摘要，实际调用 {len(calls)} 次"
     assert summary2 == summary1 and basis2 == basis1
-    # 窗口变化（历史追加）→ 重新生成
-    await builder.build(system=[], history=history + [user_message("新增一条溢出窗口的消息。")], tool_schemas=[], prior=(basis1, summary1))
-    assert len(calls) == 2, "窗口变化后应重新生成摘要"
+    # 窗口前进 1 条（真实 ReAct 每步追加 assistant/tool 的形态）→ 小增量：仍零调用，
+    # 且增量消息保留原文进入上下文（不因未摘要而丢失）
+    grown = history + [user_message("新增一条溢出窗口的消息。")]
+    messages3, _b3, summary3, basis3 = await builder.build(system=[], history=grown, tool_schemas=[], prior=(basis1, summary1))
+    assert calls == [1], f"小增量应复用摘要，实际调用 {len(calls)} 次"
+    assert summary3 == summary1 and basis3 == basis1, "摘要与其覆盖基线保持不变"
+    assert any("新增一条溢出窗口的消息" in m.content for m in messages3), "增量消息必须保留原文"
+    # 大增量（一次性追加 8 条）→ 重新生成
+    grown_many = history + [user_message(f"批量新增第 {i} 条溢出消息。") for i in range(8)]
+    await builder.build(system=[], history=grown_many, tool_schemas=[], prior=(basis1, summary1))
+    assert len(calls) == 2, "大增量后应重新生成摘要"
 
 
 # ───────────────────────── plan-and-execute ─────────────────────────

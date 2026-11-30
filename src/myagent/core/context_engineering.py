@@ -184,23 +184,38 @@ class ContextBuilder:
             budget.summary_tokens = count_tokens([summary_message])
             history_budget -= budget.summary_tokens
         window = split_history(history, keep_last=self.keep_last, history_budget_tokens=max(256, history_budget))
+        summary_basis: tuple[str, ...] = ()
         if window.summarized and self.summarizer is not None:
             needed = count_tokens(window.summarized)
             budget.notes.append(f"compacting {len(window.summarized)} older messages (~{needed} tokens)")
-            basis = tuple(m.id for m in window.summarized)
-            if prior is not None and prior[0] == basis:
-                # 窗口未变化：复用上一次的摘要，不再调用 summarizer（list.md 中-14）
+            summary_basis = tuple(m.id for m in window.summarized)
+            # prior 前缀匹配（list.md 中-15）：真实 ReAct 每步追加 assistant/tool
+            # 消息，被压缩窗口随之单调前移，prior 精确匹配永不命中——"窗口未变
+            # 才复用"在真实循环里退化成每步全量重摘要。改为前缀匹配：增量很小
+            # 时复用摘要、增量消息保留原文进 kept（零 LLM 调用、零内容丢失）。
+            prior_basis = prior[0] if prior else ()
+            prefix_len = 0
+            if prior_basis:
+                window_ids = [m.id for m in window.summarized]
+                if len(prior_basis) <= len(window_ids) and window_ids[: len(prior_basis)] == list(prior_basis):
+                    prefix_len = len(prior_basis)
+            delta = list(window.summarized[prefix_len:])
+            if prior and not delta:
                 summary = prior[1]
                 budget.notes.append("summary reused (window unchanged)")
+            elif prior and delta and len(delta) <= 6 and count_tokens(delta) <= 400:
+                summary = prior[1]
+                window.kept = [*delta, *window.kept]
+                summary_basis = prior_basis  # 摘要覆盖范围未变，缓存基线保持不变
+                budget.notes.append(f"summary reused; {len(delta)} newer messages kept verbatim")
             else:
                 summary = await self.summarizer.summarize_history(window.summarized)
+                budget.notes.append("summary regenerated")
             summary_message = Message(
                 role=Role.SYSTEM, content=f"Earlier conversation summary:\n{summary}", metadata={"kind": "summary"}
             )
             budget.summary_tokens = count_tokens([summary_message])
             window.kept = window.kept or history[-1:]
-            if not any(note.endswith("(window unchanged)") for note in budget.notes):
-                budget.notes.append("summary regenerated")
         elif window.summarized and self.summarizer is None:
             # No summarizer configured: hard-drop the oldest overflow, keep a note.
             budget.notes.append(f"dropped {len(window.summarized)} old messages (no summarizer configured)")
@@ -228,7 +243,10 @@ class ContextBuilder:
                 overflow -= count_tokens([drop])
                 budget.notes.append("emergency drop of one history message")
             budget.total_tokens = count_tokens(messages) + budget.tools_tokens
-        summarized_ids = tuple(m.id for m in window.summarized) if window.summarized else ()
+        # 返回**摘要实际覆盖**的基线（而非当前窗口）——复用路径下窗口已前移但摘要
+        # 未变，调用方据此缓存才能命中（list.md 中-15：原先返回当前窗口 id，复用
+        # 在真实循环里永不命中）。
+        summarized_ids = summary_basis
         return messages, budget, (summary if summary != rolling_summary else None), summarized_ids
 
 
