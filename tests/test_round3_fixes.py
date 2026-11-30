@@ -150,3 +150,32 @@ async def test_cancel_after_completed_frame_keeps_terminal_state(settings):
     assert run.output == "这是最终回答：订单已查到。", "已交付的回答不得被抹成 (run cancelled)"
     assert EventType.RUN_CANCELLED.value not in [e.type for e in run.events], "不得补发 run.cancelled 帧"
     assert EventType.RUN_CANCELLED.value not in extra, "订阅者不得在 completed 之后收到 run.cancelled"
+
+
+async def test_sequential_tool_batch_still_parks_for_approval(settings):
+    """高-3：parallel_tool_calls=False 的顺序路径，一批调用含 dangerous 时必须
+    正常停车等审批——原实现 zip(strict=True) 把 ApprovalRequired 吞成
+    ValueError，run 直接 failed，危险调用永远等不到人工审批。"""
+    spec = AgentSpec(
+        name="seq", mode="react", system_prompt="你是客服", use_memory=False, use_knowledge=False, max_steps=5,
+        parallel_tool_calls=False,
+    )
+    runner, _llm = make_kernel(
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 99}), ("get_order", {"order_id": "ORD20240001"})]),
+            turn(content="退款已处理。"),
+        ],
+        settings,
+        specs=[spec],
+    )
+    session = await runner.create_session("alice", "seq")
+    run = await runner.start_run(session.id, "退款并查订单", run_id="run-r3-seq")
+    run = await _wait_park(runner, run.id)
+    assert run.pending_call is not None and run.pending_call.name == "process_refund"
+    assert run.error is None, f"审批停车不得带错误（原实现 zip ValueError）：{run.error}"
+
+    run = await runner.decide_approval(run.id, "approve")
+    run = await _wait_terminal(runner, run.id)
+    assert run.status is RunStatus.COMPLETED, run.error
+    tool_results = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_RESULT.value]
+    assert tool_results == ["process_refund"], f"恢复后只应执行被批准的调用：{tool_results}"

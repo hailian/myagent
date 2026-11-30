@@ -237,7 +237,12 @@ class BaseLoop:
                     results.append(exc)
                     break  # 审批门：后续调用不再发起（保持原顺序语义）
         approval: ApprovalRequired | None = None
-        for call, outcome in zip(calls, results, strict=True):
+        # strict=False 而非 True（全库核对三 高-3）：顺序路径遇审批在 results 末尾
+        # 追加 ApprovalRequired 后 break，results 短于 calls——strict=True 会先于
+        # 下方 `raise approval` 抛 ValueError("zip() argument 2 is shorter")，被
+        # runner 按普通异常收成 failed，审批门完全失效（危险调用永远等不到人工
+        # 审批）。未执行的尾部调用本来就没有结果，配对到哪算哪。
+        for call, outcome in zip(calls, results, strict=False):
             if isinstance(outcome, ApprovalRequired):
                 approval = approval or outcome  # 一次停车只处理第一个待审批调用
                 continue
