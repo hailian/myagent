@@ -27,6 +27,8 @@
 - **fanout 停车快照携带前几轮累积的报告与 handoff**（中-7）：`_run_fanout` 停车快照的 `reports` 硬编码空表（对照顺序 handoff 路径传累积值）——第 1 轮顺序 handoff 已完成的专家报告与 handoff 记录在停车时全部丢弃（实测：恢复后的整合 prompt 只含本批专家报告），整合在缺失关键输入下作答；非 fanout 终止路径还会重复派发同一专家。现在 `_run_fanout` 接收调用方累积的 `reports`/`prior_handoffs`，停车快照按 `[前几轮累积, 本批]` 携带。回归测试：顺序 handoff 完成 → fanout 停车 → 快照含 kb_qa 报告与 handoff 记录、inflight.fanout 标记在位。
 - **事件环形缓冲不再先于持久化截断**（中-8）：环形缓冲 keep=1000 在 run 的**首次持久化**（停车/终态 update_run）之前就从前端删事件——超长流式回答（1200 条 delta 实测）把开头的 agent.started/step.started/tool 事件挤出环，这些事件在任何存储里都不存在：`after_seq` 重放有永久缺口、评测 tool 计数与 OTel span 漏统计（DB 侧增量写只补内存里还存在的 seq，救不回已删的）。现在 runner 给每个 loop 挂缓冲 sink：订阅 emitter 同步记入缓冲、攒满 500 批量落库（sink 在 run 任务内联执行，与该任务的 update_run 天然串行，无状态覆盖竞态）；16 处 `run.events = list(loop.events.events)` 统一改为 `_collect_events`（环内+缓冲按 seq 合并），停车/终态时尾部一并落库。写放大可控（每 500 事件一次 update_run）。回归测试：1200+ delta 的两步 run 事件序列 1..N 完整连续、早期事件与 tool.result 在库。
 
+- **`approval.required` 事件落库脱敏**（中-9）：停车事件携带待审批调用的**原始 arguments**，而 `update_run` 的脱敏白名单没有 approval.required——Bearer 凭证明文落 run_events（保留期默认 14 天）并进 DB 备份、经 `GET /runs/{id}/events` 回放可见（实测复现）；同一次停车的 tool.call 事件却是 `"Authorization": "***"`，两份持久化口径不一致，与「run_events 不带明文凭证」的自述契约（二低-19）直接矛盾。现在 approval.required 与 tool.call 同走 `redact_mapping` 键名脱敏。回归测试：带凭证参数的危险工具停车后，DB 读回的事件无明文凭证且两事件口径一致。
+
 #### 2026-11-30 全库核对批次·第三轮（对应 todo.md「全库核对第三轮」节，条目编号即其 高/中/低-N；补遗-N 为真实 API 回归发现）
 
 - **非法评测数据集返回 422 而非 500**（真实回归发现）：`EvalDataset.load` 的 pydantic ValidationError 未映射——格式错误的评测集请求实测 500 internal_error（用户输入错误当内部错误）。现映射为 422 `invalid_input` 信封（含校验明细，最多 5 条）。回归测试：坏 schema 数据集 → 422。

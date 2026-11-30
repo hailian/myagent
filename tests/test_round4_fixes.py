@@ -491,3 +491,51 @@ async def test_event_ring_overflow_does_not_lose_early_events(settings):
     assert types.count("message.delta") >= 1200, "长回答的流式 delta 不得被环形截断挤掉"
     tool_results = [e.type for e in run.events if e.type == "tool.result"]
     assert tool_results == ["tool.result"], "tool 事件不得被挤掉（评测 tool 计数口径）"
+
+
+# ───────────────────────── 中-9：approval.required 事件落库脱敏 ─────────────────────────
+
+
+async def test_approval_required_event_redacted_on_persist(tmp_path):
+    """停车事件携带待审批调用的原始 arguments——修复前脱敏白名单没有
+    approval.required，Bearer 凭证明文落 run_events（保留期 14 天）并经重放端点
+    可见；同一次停车的 tool.call 事件却是 "Authorization": "****"，两份口径不一。"""
+    from myagent.config import Settings
+    from myagent.core.events import EventEmitter
+    from myagent.core.runtime.runner import RunRecord, RunStatus
+    from myagent.db.models import init_db, make_engine, make_session_factory
+    from myagent.db.repository import DatabaseStore
+
+    settings = Settings(environment="test", data_dir=tmp_path / "data", _env_file=None)
+    settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'r4-redact.db'}"
+    settings.ensure_dirs()
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    session = await store.create_session("alice", "customer_service")
+    run = RunRecord(id="run-r4-redact", session_id=session.id, agent="customer_service")
+    await store.create_run(run)
+    emitter = EventEmitter(run.id)
+    await emitter.emit(
+        "tool.call",
+        {"tool": "http_request", "arguments": {"url": "https://api.corp", "headers": {"Authorization": "Bearer sk-live-secret"}}},
+    )
+    await emitter.emit(
+        "approval.required",
+        {"tool": "http_request", "arguments": {"url": "https://api.corp", "headers": {"Authorization": "Bearer sk-live-secret"}}, "tool_call_id": "c1"},
+    )
+    run.status = RunStatus.WAITING_APPROVAL
+    run.events = list(emitter.events)
+    await store.update_run(run)
+    loaded = await store.get_run(run.id)
+    raw = json.dumps(
+        [
+            {"type": e.type, "data": e.data}
+            for e in loaded.events
+        ],
+        ensure_ascii=False,
+    )
+    assert "sk-live-secret" not in raw, "approval.required 事件凭证明文落库"
+    for event in loaded.events:
+        if event.type in ("tool.call", "approval.required"):
+            assert event.data["arguments"]["headers"]["Authorization"] != "Bearer sk-live-secret"

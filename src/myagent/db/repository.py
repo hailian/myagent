@@ -169,10 +169,14 @@ class DatabaseStore(SessionStore):
             for event in run.events:
                 if event.seq <= stored_max:
                     continue
-                # TOOL_CALL 参数与审计同口径脱敏（全库核对二 低-19）：run_events 落库
-                # 与 GET /runs/{id}/events 回放均不带明文凭证。
+                # TOOL_CALL / APPROVAL_REQUIRED 参数与审计同口径脱敏（全库核对二
+                # 低-19 + 四 中-9）：run_events 落库与 GET /runs/{id}/events 回放均
+                # 不带明文凭证。停车事件携带待审批调用的原始 arguments——漏脱敏时
+                # Authorization 等凭证明文落库（保留期默认 14 天）并进 DB 备份，
+                # 同一次停车的两份持久化（tool.call 已遮、approval.required 明文）
+                # 口径不一致。
                 data = event.data
-                if event.type == EventType.TOOL_CALL.value:
+                if event.type in (EventType.TOOL_CALL.value, EventType.APPROVAL_REQUIRED.value):
                     data = redact_mapping(data)
                 elif event.type in (
                     EventType.MESSAGE_DELTA.value,
