@@ -10,7 +10,7 @@ import pytest
 
 from myagent.core.agents.spec import AgentSpec
 from myagent.core.events import EventType
-from myagent.core.runtime.runner import RunStatus
+from myagent.core.runtime.runner import AgentRunner, RunStatus
 from tests.test_agent_kernel import REACT_SPEC, make_kernel, turn
 
 
@@ -261,3 +261,29 @@ async def test_router_reports_actual_model_name():
 
     router2 = ModelRouter(specs, llm_factory=real_factory)  # type: ignore[arg-type]
     assert router2.select().model == "glm-4-flash", "真实 Provider 行为不变"
+
+
+async def test_parked_run_resume_keeps_roles_across_restart(settings):
+    """list.md 低-24：发起者角色随 run 持久化——重启后（进程内 _principals 失效）
+    恢复分支用持久化快照重建 principal，不再统一回落 editor（快照含 editor
+    之外的角色即可区分来源）。"""
+    runner, _llm = make_kernel(
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD-P", "amount": 9})]),
+            turn(content="退款已处理。"),
+        ],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    from myagent.security.permissions import Principal
+
+    session = await runner.create_session("power-user", "cs")
+    run = await runner.start_run(session.id, "退款", wait=False, principal=Principal.from_roles("power-user", ["editor", "auditor"]))
+    run = await _wait_park(runner, run.id)
+    # 模拟重启：新 runner 实例共用同一 store，进程内登记表为空
+    runner2 = AgentRunner(runner.services, runner.agents, store=runner.store, approval_policy="dangerous", max_seconds_per_run=30)
+    stored = await runner2.store.get_run(run.id)
+    assert stored is not None and sorted(stored.principal_roles or []) == ["auditor", "editor"], f"角色快照未持久化：{stored.principal_roles if stored else None}"
+    await runner2.decide_approval(run.id, "approve")
+    resumed = runner2._principals.get(run.id)
+    assert resumed is not None and set(resumed.roles) == {"editor", "auditor"}, f"恢复应使用持久化角色：{resumed and resumed.roles}"

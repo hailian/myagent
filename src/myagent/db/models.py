@@ -78,6 +78,7 @@ class RunRow(Base):
     plan_json: Mapped[str] = mapped_column(Text, default="[]")
     usage_json: Mapped[str] = mapped_column(Text, default="{}")
     routed_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    principal_roles_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     trace_json: Mapped[str] = mapped_column(Text, default="[]")  # span tree for the trace viewer
     created_at: Mapped[float] = mapped_column(Float, default=_now, index=True)
     finished_at: Mapped[float | None] = mapped_column(Float, nullable=True)

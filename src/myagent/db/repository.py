@@ -449,6 +449,7 @@ def _run_to_row(run: RunRecord) -> RunRow:
         plan_json=json.dumps(run.plan, ensure_ascii=False),
         usage_json=json.dumps(run.usage, ensure_ascii=False),
         routed_model=run.routed_model,
+        principal_roles_json=json.dumps(run.principal_roles, ensure_ascii=False) if run.principal_roles else None,
         created_at=run.created_at,
         finished_at=run.finished_at,
     )
@@ -476,6 +477,7 @@ def _row_to_run(row: RunRow, event_rows: list[Any]) -> RunRecord:
         plan=json.loads(row.plan_json or "[]"),
         usage=json.loads(row.usage_json or "{}"),
         routed_model=row.routed_model,
+        principal_roles=json.loads(row.principal_roles_json) if row.principal_roles_json else None,
         created_at=row.created_at,
         finished_at=row.finished_at,
         events=events,

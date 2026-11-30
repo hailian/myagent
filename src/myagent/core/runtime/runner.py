@@ -67,6 +67,9 @@ class RunRecord:
     plan: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     routed_model: str | None = None
+    # 发起者角色快照（list.md 低-24）：_principals 是进程内存，重启后恢复分支
+    # 回落 editor——viewer 发起的危险工具 run 经"重启→审批"以 editor 权限执行。
+    principal_roles: list[str] | None = None
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     events: list[AgentEvent] = field(default_factory=list)
@@ -343,6 +346,10 @@ class AgentRunner:
         agent_name = agent or session.agent
         spec = self.agents.get(agent_name)
         run = RunRecord(id=run_id or new_id("run"), session_id=session_id, agent=agent_name, input=content)
+        effective = principal or Principal.from_roles(session.subject, ["editor"])
+        # 发起者角色随 run 持久化（list.md 低-24）：进程内 _principals 重启即失，
+        # 审批恢复只能回落 editor——viewer 发起的危险工具 run 会以 editor 权限执行。
+        run.principal_roles = list(effective.roles)
         await self.store.create_run(run)
         session.messages.append(user_message(content))
         await self.store.save_session(session)
@@ -351,7 +358,6 @@ class AgentRunner:
             subagents = {}
         loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
         self._attach_fanout(loop.events, run.id)
-        effective = principal or Principal.from_roles(session.subject, ["editor"])
         self._attach_audit(loop.events, run.id, session, effective)
         task = asyncio.create_task(
             self._execute(run, session, loop, spec, effective, content),
@@ -776,9 +782,14 @@ class AgentRunner:
         # 原发起者的 principal（list.md 中-22：原实现硬编码 editor——viewer 发起的
         # run 被批准后以 editor 权限继续）。进程内登记，重启后回退 session 属主的
         # editor 并产生告警日志。
-        principal = self._principals.get(run_id) or Principal.from_roles(session.subject, ["editor"])
-        if run_id not in self._principals:
-            logger.warning("run %s resumed without a recorded principal (server restarted); using editor roles", run_id)
+        principal = self._principals.get(run_id)
+        if principal is None and run.principal_roles:
+            # 重启后进程内登记表已失——用随 run 持久化的角色快照重建（list.md 低-24）
+            principal = Principal.from_roles(session.subject, run.principal_roles)
+            logger.info("run %s resumed from persisted principal roles %s", run_id, run.principal_roles)
+        if principal is None:
+            principal = Principal.from_roles(session.subject, ["editor"])
+            logger.warning("run %s resumed without a recorded principal (legacy row); using editor roles", run_id)
         self._attach_audit(loop.events, run.id, session, principal)
 
         if decision == "approve":
