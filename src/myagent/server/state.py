@@ -90,7 +90,8 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
     if settings.offline:
         _install_demo_models(router)
 
-    knowledge = build_knowledge(settings, embedder, llm=router.llm() if not settings.offline else _demo_llm(router))
+    knowledge_llm = router.llm() if not settings.offline else _demo_llm(router)
+    knowledge = build_knowledge(settings, embedder, metrics=metrics, llm=knowledge_llm)
     memory_llm = router.llm() if not settings.offline else _demo_llm(router)
     memory = build_memory(settings, embedder, memory_llm, extract_llm=_small_llm(router)) if settings.memory.enabled else None
     registry = build_tool_registry(settings, metrics)
@@ -215,7 +216,9 @@ def _install_demo_models(router: ModelRouter) -> None:
     from ..core.llm.fake import DemoLLM
 
     for name, spec in router.specs.items():
-        router._llms[name] = DemoLLM(model=spec.model, pricing=spec.pricing)  # noqa: SLF001
+        # 模型名如实报 demo-rules——原实现沿用 spec.model（glm-4-flash），离线
+        # 事件的 agent.started 谎报了真实模型名（list.md 低-3）
+        router._llms[name] = DemoLLM(model="demo-rules", pricing=spec.pricing)  # noqa: SLF001
     router._factory = lambda spec, fallbacks, **kwargs: DemoLLM(model=spec.model, pricing=spec.pricing)  # noqa: SLF001
 
 

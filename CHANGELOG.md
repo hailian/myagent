@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- 低优先级收口第一批（list.md 低-1/2/3/4）：`myagent demo` 强制离线——仓库根 `.env` 恰配真实 key 时不再悄悄烧真实额度（README 承诺"离线一键演示"）；CI 测试作业改 `make test-offline`（禁网机制接入 CI，黄金法则 1 由本机纪律变 CI 门禁）；演示模型名如实报 `demo-rules`（离线 `agent.started` 事件此前谎报 `glm-4-flash`）；`build_knowledge` 接收装配方传入的 metrics——检索延迟/检索计数指标此前在生产装配下永不产生（模块内 `self.metrics is None`）。全量 252 用例回归通过。
 - 轻量列迁移（list.md 中-18）：`init_db` 只有 `create_all`——升级加列后旧库 SELECT/INSERT 直接报 OperationalError（且无任何迁移基建）。启动迁移现在对每个 ORM 表做 `PRAGMA table_info` 对照、`ADD COLUMN` 补缺列（带默认值回填），非空无默认值的新列显式拒绝并提示人工迁移；改类型/改名/删列仍需人工或 alembic，如实写入实现注释。回归测试：旧 schema 库（缺 reasoning 列、含旧行）经 init_db 后列补齐且数据保留。
 - Qdrant 后端三处修正（list.md 中-19）：chunks 集合维度原硬编码 512（任何非 512 维嵌入入库即失败，测试显式传 128 掩盖了缺陷）——现在集合延迟到首个真实向量、按其实际维度创建；scroll 原单页 limit（文档 1000/块 10000 条上限，超出部分静默不可见）——改为带偏移翻页取全；换嵌入模型后集合维度固定使 update_embedding 必然失败、kb-reembed 无法迁移——新增 `recreate_collection_for_dim`，reembed 流程对 Qdrant 存储改为重建集合 + 以内存中的全部块整批回填（SQLite 侧仍是权威数据）。回归测试：25 块 64 维向量在 page_size=10 下翻页全可见、按 64 维入库成功、迁移到 32 维后直方图生效。
 - 控制台 API key 默认改存 sessionStorage（list.md 中-24）：原实现明文落 localStorage 持久保存（XSS 可读且长期驻留）。现在默认仅存 sessionStorage（关标签页即清除），顶栏新增"记住"勾选框——显式勾选才落 localStorage；`readApiKey()` 两处兼容读取（旧数据不丢）。前端构建 + vitest 13 用例 + eslint 全绿。

@@ -405,14 +405,21 @@ def build_vector_store(settings: Any) -> Any:
     return VectorStore(Path(settings.data_dir) / "knowledge.db")
 
 
-def build_knowledge(settings: Any, embedder: Any, llm: Callable[..., Any] | None = None) -> KnowledgeService:
-    """Assemble the service from Settings (SQLite store under data_dir)."""
+def build_knowledge(
+    settings: Any, embedder: Any, llm: Callable[..., Any] | None = None, metrics: Any | None = None
+) -> KnowledgeService:
+    """Assemble the service from Settings (SQLite store under data_dir).
+
+    ``metrics``：装配方传入的 Metrics——检索延迟/检索计数指标此前在生产装配下
+    永不产生（list.md 低-4：KnowledgeService 构造时拿不到 metrics）。
+    """
     store = build_vector_store(settings)
     reranker = LLMReranker(llm) if (llm is not None and settings.rerank.enabled) else None
     return KnowledgeService(
         store,
         embedder,
         reranker=reranker,
+        metrics=metrics,
         vector_weight=1.0,
         lexical_weight=1.0,
         ocr=ocr_settings(settings),

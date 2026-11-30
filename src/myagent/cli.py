@@ -323,6 +323,11 @@ async def cmd_mcp(args: argparse.Namespace, settings: Settings) -> int:
 
 async def cmd_demo(args: argparse.Namespace, settings: Settings) -> int:
     """One-shot offline demos over the SSE protocol — useful for screenshots."""
+    # demo 承诺离线（README/Makefile"离线一键演示"）：仓库根 .env 恰好配了
+    # 真实 key 时也强制走演示模型，避免"演示"悄悄烧真实额度（list.md 低-1）
+    settings.llm.api_key = ""
+    for spec in settings.models.values():
+        spec.api_key = None
     from .core.runtime.runner import RunStatus
     from .security.permissions import Principal
 
