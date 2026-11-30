@@ -674,3 +674,45 @@ async def test_qdrant_store_auto_dim_pagination_and_migration(tmp_path):
         store.close()
     del store
     gc.collect()
+
+
+async def test_qdrant_reembed_refills_all_kbs(tmp_path):
+    """list.md 高-7：Qdrant 集合全库共享且维度强制——reembed 重建集合后必须用
+    全库全部块回填、所有维度不匹配块一律重嵌（不受 kb 过滤限制）。原实现只回填
+    选中 KB 的失配块：未选中 KB 的向量连同选中 KB 的已匹配块一起被静默清空。"""
+    import contextlib
+    import gc
+
+
+    try:
+        from myagent.rag.qdrant_store import QdrantVectorStore
+    except ImportError:
+        pytest.skip("qdrant-client 未安装")
+
+    from myagent.rag.service import KnowledgeService
+
+    store = QdrantVectorStore(str(tmp_path / "q"), dim=128, page_size=10)
+    old_kb = KnowledgeService(store, FakeEmbedder(128))
+    await old_kb.ingest_text("退货政策：7 天无理由退货", title="policy", kb="kb1")
+    await old_kb.ingest_text("路由器固件升级指引", title="router", kb="kb2")
+    kb1_ids = {c.id for c in await old_kb.list_chunks("kb1")}
+    kb2_texts = {c.id: c.text for c in await old_kb.list_chunks("kb2")}
+    # 换嵌入模型（128→64）：所有块维度失配，只对 kb1 发起 reembed
+    new_kb = KnowledgeService(store, FakeEmbedder(64))
+    report = await new_kb.reembed_mismatched(kb="kb1")
+    assert report["re_embedded"] >= len(kb1_ids), "kb1 的失配块必须重嵌"
+    # 关键断言：未选中的 kb2 块与向量必须完整存活（新维度）
+    kb2_after = await new_kb.list_chunks("kb2")
+    assert {c.id for c in kb2_after} == set(kb2_texts), "kb2 块丢失"
+    assert all(c.embedding is not None and int(c.embedding.shape[0]) == 64 for c in kb2_after), "kb2 向量缺失或维度未迁移"
+    assert {c.text for c in kb2_after} == set(kb2_texts.values()), "kb2 文本漂移"
+    # kb1 全部块回填且新维度可检索
+    kb1_after = await new_kb.list_chunks("kb1")
+    assert {c.id for c in kb1_after} == kb1_ids
+    assert all(c.embedding is not None for c in kb1_after)
+    hits = await new_kb.search("无理由退货", top_k=3)
+    assert hits, "重建后检索应恢复"
+    with contextlib.suppress(Exception):
+        store.close()
+    del store, old_kb, new_kb
+    gc.collect()

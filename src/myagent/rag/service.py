@@ -338,22 +338,27 @@ class KnowledgeService:
                 if emb is not None and int(emb.shape[0]) != current_dim:
                     chunks.append(chunk)
         if hasattr(self.store, "recreate_collection_for_dim"):
-            # Qdrant 类存储：集合维度固定——重建后从内存里的全部块整批回填
-            # （list.md 中-19：逐块 update_embedding 在重建后拿不到旧点，且未变
-            # 块的向量也会丢；SQLite 侧仍是权威数据）
+            # Qdrant 类存储：集合维度固定且**全库共享一个集合**——recreate 删的是
+            # 整个集合，物理上影响所有 KB（list.md 高-7：原实现只回填选中 KB 的
+            # 失配块，未选中 KB 的向量连同选中 KB 的已匹配块一起被静默清空，检索
+            # 只剩 BM25 腿）。因此重建分支不受 kb 过滤限制：取全库全部块（必须在
+            # recreate 之前——重建后旧点已不可读），凡维度不匹配当前模型的块一律
+            # 重嵌，否则旧维度向量写入新集合直接失败。
             all_chunks: list[StoredChunk] = []
-            for name in report["kbs"]:
+            for name in await self._all_kbs():
                 all_chunks.extend(await _to_thread(self.store.all_chunks, name))
-            updated = {c.id: c for c in chunks}
+            to_embed = [c for c in all_chunks if c.embedding is None or int(c.embedding.shape[0]) != current_dim]
             self.store.recreate_collection_for_dim(current_dim)
-            for start in range(0, len(chunks), batch_size):
-                batch = chunks[start : start + batch_size]
+            for start in range(0, len(to_embed), batch_size):
+                batch = to_embed[start : start + batch_size]
                 vectors = await self.embedder.embed([chunk.text for chunk in batch])
                 for chunk, vector in zip(batch, vectors, strict=False):
                     chunk.embedding = vector
-                    updated[chunk.id] = chunk
                 report["re_embedded"] += len(batch)
-            await _to_thread(self.store.add_chunks, list(updated.values()))
+            await _to_thread(self.store.add_chunks, all_chunks)
+            report["scope"] = "all-kbs (shared collection)"
+            if self.metrics is not None:
+                self.metrics.incr("kb_reembed_total", {"dim": current_dim}, report["re_embedded"])
             return report
         for start in range(0, len(chunks), batch_size):
             batch = chunks[start : start + batch_size]
