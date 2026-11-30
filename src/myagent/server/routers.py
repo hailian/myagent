@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from ..errors import AppError, ConflictError, InvalidInputError, PermissionDeniedError, RateLimitedError
 from ..security.permissions import can_access_session, require
@@ -526,7 +526,15 @@ async def evals_run(body: EvalRunRequest, state: StateDep, principal: PrincipalD
     from ..evals.metrics import LLMJudge
     from ..evals.runner import EvalRunner
 
-    dataset = EvalDataset.load(dataset_path)
+    try:
+        dataset = EvalDataset.load(dataset_path)
+    except ValidationError as exc:
+        # 数据集格式错误是调用方输入问题：422 而非裸 500（真实回归补遗：
+        # pydantic ValidationError 未映射，实测 500 internal_error）
+        raise InvalidInputError(
+            f"dataset '{body.dataset}' is not a valid eval dataset: {exc.error_count()} validation error(s)",
+            details={"path": str(dataset_path), "errors": exc.errors(include_url=False)[:5]},
+        ) from exc
     judge = LLMJudge(state.services.router.llm()) if body.use_judge else None
     evaluator = EvalRunner(state.runner, judge=judge, principal=principal)
     report = await evaluator.run(dataset, agent=body.agent, tags=body.tags, use_judge=body.use_judge)

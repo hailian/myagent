@@ -768,3 +768,16 @@ async def test_cancelled_park_closes_pending_tool_call(settings):
     run2 = await _wait_terminal(runner, run2.id)
     assert run2.status is RunStatus.COMPLETED, run2.error
     assert not run2.pending_call, "新 run 不得再次请求同一审批"
+
+
+async def test_invalid_eval_dataset_returns_422(tmp_path):
+    """真实回归补遗：数据集格式错误应 422（原实现 pydantic ValidationError 未映射，
+    实测 500 internal_error）。"""
+    datasets = tmp_path / "datasets"
+    datasets.mkdir()
+    (datasets / "bad.json").write_text('{"id": "wrong-schema", "cases": [{"query": "x"}]}', encoding="utf-8")
+    async with _r3_live_server(tmp_path, examples_dir_set=True) as http:
+        r = await http.post("/api/v1/evals/run", headers={"X-API-Key": "r3-editor-key"}, json={"dataset": "bad"})
+        assert r.status_code == 422, r.text
+        body = r.json()["error"]
+        assert body["code"] == "invalid_input" and "bad" in body["message"]

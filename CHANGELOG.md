@@ -18,6 +18,8 @@
 
 #### 2026-11-30 全库核对批次·第三轮（对应仓库根 list.md，条目编号即其 高/中/低-N）
 
+- **非法评测数据集返回 422 而非 500**（真实回归发现）：`EvalDataset.load` 的 pydantic ValidationError 未映射——格式错误的评测集请求实测 500 internal_error（用户输入错误当内部错误）。现映射为 422 `invalid_input` 信封（含校验明细，最多 5 条）。回归测试：坏 schema 数据集 → 422。
+
 - **停车 run 取消后为待审批调用补工具结果闭合消息**（补遗-22，真实 GLM 回归发现）：高-1 只清了 scratchpad 恢复快照，而停车时已持久化的 `assistant(tool_calls)` 请求在取消后没有结果闭合——后续 run 的模型看到 sanitize 合成的 "(tool result unavailable)" 占位，会把被用户**取消**的危险操作重新发起（实测：supervisor 退款停车→取消→问"259/7 等于几"，真实 GLM 重新发起同一退款并二次停车）。现在 `_cancel_parked` 与 deny 同款补 `tool_message("该操作已被用户取消…")`（经每会话锁，失败不影响终态化）。回归测试：取消后闭合消息在会话中、sanitize 无占位合成、新 run 不再请求同一审批。
 
 > 第三轮核对 21 项（高 5 / 中 7 / 低 9）当日全部修复，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔），hash 回填至 list.md。修复后基线：**327 用例全绿**（299 + 回归 28）、ruff 全绿、vitest 43 用例 + eslint + build 全绿、覆盖率 **88.5%**（cli.py 0%→54.4%）；README/AGENTS 基线数字同步。
