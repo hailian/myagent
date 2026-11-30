@@ -461,7 +461,9 @@ async def test_sandbox_fs_jail_hides_host_paths(settings, tmp_path: Path):
 
 async def test_sandbox_fs_jail_blocks_double_chroot_escape(settings, tmp_path: Path):
     """全库核对二 高-1：pivot_root 后经典 double-chroot 逃逸失效——chroot 子目录再向上爬
-    回不到宿主挂载树（tmpfs 已是命名空间根挂载），宿主标记文件不可见。"""
+    回不到宿主挂载树（tmpfs 已是命名空间根挂载），宿主标记文件不可见。
+    全库核对四 中-13 后更强：用户代码执行前 capability 已清空，`os.chroot` 直接
+    EPERM——逃逸序列在第一步即被拒（OSError 路径同样计为 BLOCKED）。"""
     if sandbox._unshare_path() is None:  # noqa: SLF001 - 探测函数供测试复用
         pytest.skip("unshare/user namespaces 不可用")
     if not sandbox._fs_jail_works(sandbox._unshare_path()):  # noqa: SLF001
@@ -472,13 +474,15 @@ async def test_sandbox_fs_jail_blocks_double_chroot_escape(settings, tmp_path: P
     marker.write_text("ESCAPED-MARKER-1")
     code = (
         "import os, json\n"
-        "os.mkdir('/esc')\n"
-        "os.chroot('/esc')\n"  # 二次 chroot；cwd（监狱内原位置）在新根之外
-        "for _ in range(24):\n"
-        "    os.chdir('..')\n"
-        "os.chroot('.')\n"
-        f"try:\n    open({str(marker)!r}).read()\n    print('LEAKED')\n"
-        "except OSError:\n    print('BLOCKED')\n"
+        "try:\n"
+        "    os.mkdir('/esc')\n"
+        "    os.chroot('/esc')\n"  # 二次 chroot；cwd（监狱内原位置）在新根之外
+        "    for _ in range(24):\n"
+        "        os.chdir('..')\n"
+        "    os.chroot('.')\n"
+        f"    open({str(marker)!r}).read()\n    print('LEAKED')\n"
+        "except OSError as exc:\n"
+        "    print('BLOCKED', type(exc).__name__)\n"
         "after = sorted(os.listdir('/'))\n"
         "print('AFTER:', json.dumps(after))\n"
         "host_only = {'boot', 'cdrom', 'srv', 'opt', 'snap'}\n"

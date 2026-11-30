@@ -212,6 +212,11 @@ class ToolsSettings(BaseModel):
     # 其他目录）对沙箱代码不可见。auto=自检通过则启用，失败降级为仅网络隔离并告警；
     # on=强制，自检失败即报错；off=仅网络隔离。
     sandbox_isolate_fs: Literal["auto", "on", "off"] = "auto"
+    # 会话工作区总量配额（全库核对四 中-15）：python_execute 每次执行前统计工作区
+    # 总字节数，超过配额即拒绝执行（fail-closed，提示清理）。已知残余（如实声明）：
+    # RLIMIT_FSIZE 只限单文件，配额检查在运行**前**——单次执行内敌意代码仍可写满
+    # 磁盘；强对抗多租户需容器级隔离（配额镜像/overlay 上限）。
+    sandbox_workspace_quota_mb: int = 512
     http_allowed_hosts: list[str] = Field(default_factory=list)  # empty = block private nets only
     http_timeout: float = 20.0
     search_backend: Literal["auto", "none", "tavily", "static"] = "auto"

@@ -192,8 +192,11 @@ mkdir -p "$J"
 # tmpfs 一律显式 size= 配额（全库核对三 中-11）：默认值为物理内存一半，而
 # RLIMIT_AS 只约束进程地址空间、tmpfs 页计入 shmem/页缓存——不设上限时沙箱
 # 代码可以写任意多个 50MB（RLIMIT_FSIZE 单文件上限）文件把宿主内存耗尽。
-# 根 tmpfs 只承载挂载点（16m）；/tmp 与 /dev/shm 是沙箱代码可写的临时区（32m），
-# 大产物走宿主盘上的工作区 bind（受 RLIMIT_FSIZE 约束）。
+# 根 tmpfs 只承载挂载点（16m）；/tmp 与 /dev/shm 是沙箱代码可写的临时区（32m）。
+# 大产物走宿主盘上的工作区 bind——RLIMIT_FSIZE 只限**单文件**（50MB），bind 挂载
+# 无内核级总量配额；总量靠 python_execute 每次执行前的工作区配额前置检查
+# （MYAGENT_TOOLS__SANDBOX_WORKSPACE_QUOTA_MB，中-15），单次执行内的写量无内核
+# 上界，强对抗多租户需容器级隔离——如实声明，不再声称"受 RLIMIT_FSIZE 约束"。
 mount -t tmpfs -o size=16m tmpfs "$J"
 mkdir -p "$J/usr" "$J/lib" "$J/lib64" "$J/bin" "$J/etc" "$J/dev/shm" "$J/tmp" "$J/run" "$J/proc"
 # 先做 tmpfs 覆盖、再做 bind——覆盖会遮住挂在其下的 bind 目标
@@ -230,6 +233,9 @@ pivot_root "$J" "$J/.old_root"
 cd /
 umount -l /.old_root 2>/dev/null || true
 rmdir /.old_root 2>/dev/null || true
+# capabilities 降权不在这里做（setpriv 依赖宿主 libcap-ng 版本，实测过旧时报
+# "libcap-ng 太旧" exit 127 使监狱路径整体失效）——由用户脚本前部的 _CAPS_GUARD
+# 用 ctypes prctl/capset 在用户代码执行前降权，无外部依赖（全库核对四 中-13）。
 exec /bin/sh -c 'cd "$1" && exec "$2" -I -B "$3"' sh "@WORKSPACE@" "@PYTHON@" "@SCRIPT@"
 """
 
@@ -357,6 +363,47 @@ def _child_env(home: Path) -> dict[str, str]:
     return env
 
 
+# capability 降权守卫（全库核对四 中-13）：unshare -r 的 userns 内进程保留全部
+# caps（含 CAP_SYS_ADMIN），tmpfs 属 FS_USERNS_MOUNT——沙箱代码可自行 mount 无
+# 配额 tmpfs（默认 size=物理内存一半）绕过中-11 的内存配额，亦可用 ctypes 直接
+# 调 mount()。在用户代码执行前：逐位 drop bounding set（阻塞后续 exec 重获）、
+# PR_SET_NO_NEW_PRIVS（setuid 二进制无法提权）、capset 清空
+# effective/permitted/inheritable（当前进程立即失去 mount/chroot 等特权）。
+# drop 需 CAP_SETPCAP，故顺序为先 bounding 后 capset；用户代码无需任何
+# capability；ctypes 失败（非 userns root 等场景）静默跳过，不影响正常执行。
+_CAPS_GUARD = '''
+def _myagent_drop_caps():
+    try:
+        import ctypes as _ct
+
+        libc = _ct.CDLL(None, use_errno=True)
+        PR_SET_NO_NEW_PRIVS, PR_CAPBSET_DROP = 38, 24
+        libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+        for _cap in range(64):
+            libc.prctl(PR_CAPBSET_DROP, _cap, 0, 0, 0)
+
+        class _Header(_ct.Structure):
+            _fields_ = [("version", _ct.c_uint32), ("pid", _ct.c_int32)]
+
+        class _Data(_ct.Structure):
+            _fields_ = [
+                ("effective", _ct.c_uint32),
+                ("permitted", _ct.c_uint32),
+                ("inheritable", _ct.c_uint32),
+            ]
+
+        libc.capset(
+            _ct.byref(_Header(0x19980330, 0)),
+            _ct.byref(_Data(0, 0, 0)),
+        )
+    except Exception:  # noqa: BLE001 - 降权尽力而为，失败不影响正常代码执行
+        pass
+
+_myagent_drop_caps()
+del _myagent_drop_caps
+'''
+
+
 def run_python(
     code: str,
     cwd: Path,
@@ -376,10 +423,13 @@ def run_python(
     ``off`` 仅网络隔离。
     """
     cwd.mkdir(parents=True, exist_ok=True)
-    script = Path(tempfile.mkstemp(prefix="run_", suffix=".py", dir=cwd)[1])
+    fd, script_path = tempfile.mkstemp(prefix="run_", suffix=".py", dir=cwd)
+    os.close(fd)  # 只需路径——丢弃 fd 会随每次执行累积到 EMFILE（全库核对四 中-16）
+    script = Path(script_path)
     script.write_text(
         _limits_script(cpu=max(1, int(timeout)), mem=memory_mb * 1024 * 1024, fsize=50 * 1024 * 1024)
         + _SURVIVOR_GUARD
+        + _CAPS_GUARD
         + "\nimport sys\nsys.argv = ['sandbox']\n"
         + code,
         encoding="utf-8",
@@ -463,6 +513,19 @@ def _snapshot(cwd: Path) -> set[str]:
     return {f"{p.stat().st_mtime_ns}:{p.stat().st_size}" for p in cwd.rglob("*") if p.is_file()}
 
 
+def _workspace_usage_bytes(cwd: Path) -> int:
+    """工作区总字节数（中-15 的配额前置检查用；大目录 rglob 有成本，但仅每次
+    python_execute 前一次，可接受）。"""
+    if not cwd.exists():
+        return 0
+    total = 0
+    for path in cwd.rglob("*"):
+        with contextlib.suppress(OSError):
+            if path.is_file():
+                total += path.stat().st_size
+    return total
+
+
 @tool(
     risk_level=RiskLevel.WRITE,
     category="code",
@@ -485,6 +548,21 @@ def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: i
     tools_settings = getattr(settings, "tools", None) if settings else None
     isolate_net = getattr(tools_settings, "sandbox_isolate_net", "auto") if settings else "auto"
     isolate_fs = getattr(tools_settings, "sandbox_isolate_fs", "auto") if settings else "auto"
+    # 工作区总量配额（全库核对四 中-15）：fail-closed——超配额拒绝执行并提示清理。
+    # 已知残余：RLIMIT_FSIZE 只限单文件、检查在运行前，单次执行内敌意代码仍可写满
+    # 磁盘（内核对 bind 无总量配额）；强对抗多租户需容器级隔离。
+    quota_mb = getattr(tools_settings, "sandbox_workspace_quota_mb", 512) if settings else 512
+    used = _workspace_usage_bytes(root)
+    if quota_mb and quota_mb > 0 and used > quota_mb * 1024 * 1024:
+        return ToolResult(
+            output=(
+                f"[myagent] workspace quota exceeded: {used / 1024 / 1024:.1f} MB in use, "
+                f"limit {quota_mb} MB. Clean up files in the workspace and retry."
+            ),
+            success=False,
+            error="workspace quota exceeded",
+            metadata={"quota_mb": quota_mb, "used_bytes": used},
+        )
     before = _snapshot(root)
     result = run_python(code, root, timeout=timeout, isolate_net=isolate_net, isolate_fs=isolate_fs)
     report = []

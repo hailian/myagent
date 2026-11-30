@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import threading
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -20,7 +21,7 @@ from myagent.core.llm.fake import turn
 from myagent.core.runtime.runner import RunStatus
 from myagent.core.tools.base import RiskLevel, tool
 from myagent.core.types import Role
-from myagent.tools import builtin
+from myagent.tools import builtin, sandbox, sql
 
 from .test_agent_kernel import make_kernel
 from .test_tools import _ctx  # noqa: F401  复用工具层同款构造；settings 夹具来自 conftest
@@ -639,3 +640,89 @@ def test_bm25_index_concurrent_add_and_search_is_safe():
     assert index._df["订单"] == 2000, f"df 被并发读改写双计：{index._df.get('订单')}"
     hits = index.search("ORD5", top_k=3)
     assert hits and hits[0][0] == "c5", f"精确标识符命中失败：{hits[:2]}"
+
+
+# ───────────────────────── 中-13/15/16：沙箱 capability 降权 / 工作区配额 / fd 泄漏 ─────────────────────────
+
+
+async def test_sandbox_drops_capabilities_blocks_self_mount(settings):
+    """中-13：监狱内保留全部 capabilities（unshare -r 的 userns）时，沙箱代码可
+    自行 mount 无配额 tmpfs 绕过中-11 的内存配额（实测 rc=0 + 连续写 200MB 无
+    ENOSPC）。pivot_root 后 setpriv drop 全部 caps——mount 必须以 EPERM 失败。"""
+    from myagent.tools import sandbox as sandbox_mod
+
+    if sandbox_mod._unshare_path() is None:  # noqa: SLF001
+        pytest.skip("unshare/user namespaces 不可用")
+    if not sandbox_mod._fs_jail_works(sandbox_mod._unshare_path()):  # noqa: SLF001
+        pytest.skip("文件系统监狱自检未通过")
+    result = await sandbox.python_execute.run(
+        {"code": "import os\nos.makedirs('/mnt2', exist_ok=True)\nrc = os.system('mount -t tmpfs none /mnt2 2>/dev/null')\nprint('MOUNT_RC', rc)"},
+        _ctx(settings, session_id="r4-caps"),
+    )
+    assert "MOUNT_RC 0" not in result.output, f"沙箱仍可自挂 tmpfs（capabilities 未降权）：{result.output}"
+
+
+async def test_sandbox_workspace_quota_fail_closed(settings, tmp_path):
+    """中-15：工作区超配额拒绝执行（fail-closed）；配额关闭（0）恢复执行。
+    RLIMIT_FSIZE 只限单文件——总量靠执行前的前置检查（已知残余：单次执行内
+    无内核上界，如实声明）。"""
+    (tmp_path / "big.bin").write_bytes(b"x" * (2 * 1024 * 1024))
+    settings.tools.sandbox_dir = tmp_path.parent / "sb"
+    settings.tools.sandbox_workspace_quota_mb = 1
+    ctx = _ctx(settings, services=_QuotaServices(settings, tmp_path), session_id="quota")
+    result = await sandbox.python_execute.run({"code": "print(1)"}, ctx)
+    assert result.success is False and "quota exceeded" in result.output
+    settings.tools.sandbox_workspace_quota_mb = 0
+    result = await sandbox.python_execute.run({"code": "print(1)"}, ctx)
+    assert result.success is True, result.output
+
+
+class _QuotaServices:
+    """配额测试用最小 services：workspace 指向预置了大文件的目标目录。"""
+
+    def __init__(self, settings, big_dir) -> None:
+        self.settings = settings
+        self._dir = big_dir
+
+    def workspace_for(self, session_id: str):
+        return self._dir
+
+
+async def test_sandbox_does_not_leak_fds(settings):
+    """中-16：`tempfile.mkstemp(...)[1]` 丢弃 fd——每次 python_execute 泄漏一个
+    描述符，约千次后 EMFILE 全服务不可用。修复后 fd 立即关闭、执行次数不影响
+    进程 fd 数。"""
+    proc_fd = Path("/proc/self/fd")
+    if not proc_fd.exists():
+        pytest.skip("无 /proc/self/fd")
+    before = len(list(proc_fd.iterdir()))
+    for i in range(4):
+        result = await sandbox.python_execute.run({"code": f"print({i})"}, _ctx(settings, session_id=f"fd{i}"))
+        assert result.success, result.output
+    after = len(list(proc_fd.iterdir()))
+    assert after <= before, f"每次执行泄漏 fd：{before} → {after}"
+
+
+# ───────────────────────── 中-14：只读 SQL 超时取消查询 ─────────────────────────
+
+
+def test_sql_timeout_interrupts_running_query(tmp_path):
+    """中-14：超时后 daemon worker 原先带着连接把查询跑完——线程/CPU 无界累积
+    + 每次泄漏一个连接。`conn.interrupt()` 后查询尽快收场、线程退出、连接关闭。"""
+    import sqlite3
+
+    db = tmp_path / "slow.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE t (x INTEGER)")
+    conn.commit()
+    conn.close()
+    infinite = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT count(*) FROM c"
+    with pytest.raises(TimeoutError):
+        sql.run_readonly_query(db, infinite, timeout=0.5)
+    deadline = time.monotonic() + 3.0
+    while threading.active_count() > _BASELINE_THREADS and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert threading.active_count() <= _BASELINE_THREADS, "超时后查询线程未收敛（interrupt 未生效）"
+
+
+_BASELINE_THREADS = max(1, threading.active_count())
