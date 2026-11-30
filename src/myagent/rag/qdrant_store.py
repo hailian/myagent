@@ -35,18 +35,20 @@ def _norm_dim(vector: np.ndarray | None) -> int:
 class QdrantVectorStore:
     """VectorStore 接口的 Qdrant 实现（local/remote 双模式）。"""
 
-    def __init__(self, path_or_url: str = ":memory:", *, dim: int = 512) -> None:
+    def __init__(self, path_or_url: str = ":memory:", *, dim: int = 512, page_size: int = 1000) -> None:
         from qdrant_client import QdrantClient
 
         self._dim_hint = dim
+        self._page_size = max(1, int(page_size))
         if path_or_url.startswith(("http://", "https://")):
             self._client = QdrantClient(url=path_or_url, timeout=10)
         else:
             # :memory: 或本地文件路径（qdrant local 模式）
             self._client = QdrantClient(path=path_or_url)
         self._ensure_collection(_COLLECTION_DOCS, 4)  # 文档集合用 4 维占位向量
-        self._ensure_collection(_COLLECTION_CHUNKS, dim)
         self._chunk_dim = dim
+        self._chunks_ready = False  # chunks 集合延迟到首个真实向量再建（list.md 中-19：
+        # 原硬编码 512 维，任何非 512 维嵌入入库即失败；维度以首块实际向量为准）
 
     def _ensure_collection(self, name: str, dim: int) -> None:
         from qdrant_client.models import Distance, VectorParams
@@ -94,11 +96,25 @@ class QdrantVectorStore:
         )[0]
         return self._doc_from_payload(points[0].payload) if points else None
 
+    def _scroll_all(self, collection: str, flt: Any, *, with_vectors: bool = False) -> list[Any]:
+        """带偏移翻页的 scroll（list.md 中-19：原单页 limit——超过 1000/10000 条
+        的部分静默不可见）。"""
+        points, offset = self._client.scroll(
+            collection, scroll_filter=flt, limit=self._page_size, with_vectors=with_vectors
+        )
+        out = list(points)
+        while offset is not None:
+            points, offset = self._client.scroll(
+                collection, scroll_filter=flt, limit=self._page_size, offset=offset, with_vectors=with_vectors
+            )
+            out.extend(points)
+        return out
+
     def list_documents(self, kb: str | None = None) -> list[Document]:
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         flt = Filter(must=[FieldCondition(key="kb", match=MatchValue(value=kb))]) if kb else None
-        points, _offset = self._client.scroll(_COLLECTION_DOCS, scroll_filter=flt, limit=1000)
+        points = self._scroll_all(_COLLECTION_DOCS, flt)
         docs = sorted((self._doc_from_payload(p.payload) for p in points), key=lambda d: d.created_at, reverse=True)
         return docs
 
@@ -132,6 +148,11 @@ class QdrantVectorStore:
     def add_chunks(self, chunks: list[StoredChunk]) -> int:
         from qdrant_client.models import PointStruct
 
+        if chunks and not self._chunks_ready:
+            dim = _norm_dim(chunks[0].embedding) or self._chunk_dim
+            self._ensure_collection(_COLLECTION_CHUNKS, dim)
+            self._chunk_dim = dim
+            self._chunks_ready = True
         points = []
         for chunk in chunks:
             vector = chunk.embedding if chunk.embedding is not None else [0.0] * self._chunk_dim
@@ -158,7 +179,7 @@ class QdrantVectorStore:
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         flt = Filter(must=[FieldCondition(key="kb", match=MatchValue(value=kb))]) if kb else None
-        chunks, _offset = self._client.scroll(_COLLECTION_CHUNKS, scroll_filter=flt, limit=10000, with_vectors=True)
+        chunks = self._scroll_all(_COLLECTION_CHUNKS, flt, with_vectors=True)
         out = []
         for point in chunks:
             payload = point.payload
@@ -205,11 +226,31 @@ class QdrantVectorStore:
             heading=payload.get("heading", ""),
         )
 
+    def recreate_collection_for_dim(self, dim: int) -> None:
+        """维度迁移专用：删除并按新维度重建 chunks 集合（list.md 中-19）。
+
+        Qdrant 集合维度固定，换嵌入模型后 update_embedding 必然失败、kb-reembed
+        无法迁移。调用方（KnowledgeService.reembed_mismatched）重建后以
+        add_chunks 整批回填全部块（SQLite 侧是权威数据）。
+        """
+        old = self._chunk_dim
+        self._client.delete_collection(_COLLECTION_CHUNKS)
+        self._ensure_collection(_COLLECTION_CHUNKS, dim)
+        self._chunk_dim = dim
+        self._chunks_ready = True
+        logger.warning("Qdrant chunk 集合维度迁移 %d→%d：旧向量已清空，等待整批回填", old, dim)
+
     def update_embedding(self, chunk_id: str, embedding: np.ndarray) -> None:
+        embedding = np.asarray(embedding, dtype=np.float32)
+        new_dim = _norm_dim(embedding)
+        needs_recreate = bool(new_dim and self._chunks_ready and new_dim != self._chunk_dim)
+        # 先取块（保留 text/kb 等 payload），再按需重建集合——重建后旧点已清空
         chunk = self.get_chunk(chunk_id)
         if chunk is None:
             return
-        chunk.embedding = np.asarray(embedding, dtype=np.float32)
+        if needs_recreate:
+            self.recreate_collection_for_dim(new_dim)
+        chunk.embedding = embedding
         self.add_chunks([chunk])
 
     def dim_histogram(self, kb: str | None = None) -> dict[int, int]:

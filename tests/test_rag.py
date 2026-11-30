@@ -639,3 +639,38 @@ def test_ocr_download_atomic_and_hash_pinned(tmp_path, monkeypatch):
     path.write_bytes(b"tampered")
     with pytest.raises(RuntimeError, match="sha256"):
         instance._ensure_file("det_inference.onnx")
+
+
+async def test_qdrant_store_auto_dim_pagination_and_migration(tmp_path):
+    """Qdrant 后端三处修正（list.md 中-19）：维度随首块自动确定（不再硬编码 512）、
+    scroll 分页不再静默截断、换维度迁移后 kb-reembed 可整批回填。"""
+    import numpy as np
+
+    try:
+        from myagent.rag.qdrant_store import QdrantVectorStore
+    except ImportError:
+        pytest.skip("qdrant-client 未安装")
+    store = QdrantVectorStore(str(tmp_path / "q"), dim=512, page_size=10)
+    # 25 块 64 维向量：page_size=10 → 必须翻页才能全部可见；512 硬编码下入库即崩
+    chunks = []
+    for i in range(25):
+        vec = np.zeros((64,), dtype=np.float32)
+        vec[i] = 1.0
+        chunks.append(
+            StoredChunk(id=f"c{i}", document_id="d", kb="kb", index=i, text=f"第 {i} 块内容", embedding=vec)
+        )
+    assert store.add_chunks(chunks) == 25
+    assert len(store.all_chunks("kb")) == 25, "翻页后应取回全部块（修复前单页截断）"
+    # 维度迁移：换 32 维 → update_embedding 触发重建；reembed 流程随后整批回填
+    new_vec = np.ones((32,), dtype=np.float32)
+    store.update_embedding("c0", new_vec)
+    assert store.dim_histogram("kb").get(32) == 1, "迁移后新维度应生效"
+    # 显式关闭 + 回收：qdrant local client 的 __del__ 在解释器退出阶段会因
+    # import 机制已关闭而报错，强制在测试存续期完成回收
+    import contextlib
+    import gc
+
+    with contextlib.suppress(Exception):
+        store.close()
+    del store
+    gc.collect()

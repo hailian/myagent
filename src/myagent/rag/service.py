@@ -337,6 +337,24 @@ class KnowledgeService:
                 emb = chunk.embedding
                 if emb is not None and int(emb.shape[0]) != current_dim:
                     chunks.append(chunk)
+        if hasattr(self.store, "recreate_collection_for_dim"):
+            # Qdrant 类存储：集合维度固定——重建后从内存里的全部块整批回填
+            # （list.md 中-19：逐块 update_embedding 在重建后拿不到旧点，且未变
+            # 块的向量也会丢；SQLite 侧仍是权威数据）
+            all_chunks: list[StoredChunk] = []
+            for name in report["kbs"]:
+                all_chunks.extend(await _to_thread(self.store.all_chunks, name))
+            updated = {c.id: c for c in chunks}
+            self.store.recreate_collection_for_dim(current_dim)
+            for start in range(0, len(chunks), batch_size):
+                batch = chunks[start : start + batch_size]
+                vectors = await self.embedder.embed([chunk.text for chunk in batch])
+                for chunk, vector in zip(batch, vectors, strict=False):
+                    chunk.embedding = vector
+                    updated[chunk.id] = chunk
+                report["re_embedded"] += len(batch)
+            await _to_thread(self.store.add_chunks, list(updated.values()))
+            return report
         for start in range(0, len(chunks), batch_size):
             batch = chunks[start : start + batch_size]
             vectors = await self.embedder.embed([chunk.text for chunk in batch])

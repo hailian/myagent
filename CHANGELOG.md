@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- Qdrant 后端三处修正（list.md 中-19）：chunks 集合维度原硬编码 512（任何非 512 维嵌入入库即失败，测试显式传 128 掩盖了缺陷）——现在集合延迟到首个真实向量、按其实际维度创建；scroll 原单页 limit（文档 1000/块 10000 条上限，超出部分静默不可见）——改为带偏移翻页取全；换嵌入模型后集合维度固定使 update_embedding 必然失败、kb-reembed 无法迁移——新增 `recreate_collection_for_dim`，reembed 流程对 Qdrant 存储改为重建集合 + 以内存中的全部块整批回填（SQLite 侧仍是权威数据）。回归测试：25 块 64 维向量在 page_size=10 下翻页全可见、按 64 维入库成功、迁移到 32 维后直方图生效。
 - 控制台 API key 默认改存 sessionStorage（list.md 中-24）：原实现明文落 localStorage 持久保存（XSS 可读且长期驻留）。现在默认仅存 sessionStorage（关标签页即清除），顶栏新增"记住"勾选框——显式勾选才落 localStorage；`readApiKey()` 两处兼容读取（旧数据不丢）。前端构建 + vitest 13 用例 + eslint 全绿。
 - OCR 权重下载原子落盘 + TOFU 哈希固定（list.md 中-17）：`_download` 原先直写最终路径——断连留下的半截文件"存在且非空"即被永久当作有效模型；下载无任何完整性校验（供应链面）。现在先写 `.part` 再原子 rename；首次成功下载即把 sha256 写入旁车 `.sha256` 文件，后续加载逐一校验，不一致给出可操作报错（删除文件重试）。回归测试：无 .part 残留、旁车 64 位哈希、同文件不重复下载、篡改后可操作报错。
 - 审批恢复续算预算并保留原发起者权限（list.md 中-22）：恢复时新建 LoopBudget 全归零——多次审批的 run 实际预算 N 倍、`run.usage` 低报；恢复分支硬编码 editor——任何角色发起的 run 被批准后都以 editor 权限继续。现在停车时把已消耗步数/成本随 `run.usage` 持久化，恢复时接回继续累计；发起者 principal 经进程内登记表保留（重启回退 session 属主 editor 并告警），非停车终态显式回收。回归测试：max_steps=1 的 run 停车后恢复按预算失败（续算生效）、admin 发起的 run 恢复后登记表仍为 admin。
