@@ -777,7 +777,12 @@ class AgentRunner:
                 self._drop_principal(run.id)
                 raise
         else:
-            state.add(Message(role=Role.ASSISTANT, content="", tool_calls=[pending]))
+            # 与 approve 路径同款去重守卫（list.md 中-9）：停车时该 tool_call 请求
+            # 已随会话持久化，无条件补写会让模型看到两条同 id 请求 + sanitize_for_provider
+            # 在两者之间合成的 "(tool result unavailable)" 假工具结果——严格 OpenAI
+            # 兼容端点可能拒收，弱模型会被误导。
+            if not any(m.is_tool_call_request and pending.id in {c.id for c in m.tool_calls} for m in state.messages):
+                state.add(Message(role=Role.ASSISTANT, content="", tool_calls=[pending]))
             state.add(
                 tool_message(
                     pending.id,

@@ -137,3 +137,29 @@ async def test_supervisor_resume_continues_inflight_subagent(settings):
     assert run.output == "整合后的最终答复"
     session_after = await runner.get_session(session.id)
     assert "supervisor" not in (session_after.scratchpad or {}), "完成后应清除恢复快照"
+
+
+async def test_deny_does_not_duplicate_tool_request_message(settings):
+    """list.md 中-9：deny 路径补写 assistant(tool_calls) 前必须去重——停车时该
+    请求已随会话持久化，重复补写让模型看到两条同 id 请求 + sanitize 合成的假
+    工具结果。"""
+    runner, _llm = make_kernel(
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD-D", "amount": 1})]),
+            turn(content="已取消该操作。"),
+        ],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款", wait=False)
+    run = await _wait_park(runner, run.id)
+    pending_id = run.pending_call.id
+    run = await runner.decide_approval(run.id, "deny")
+    run = await _wait_terminal(runner, run.id)
+    assert run.status is RunStatus.COMPLETED, run.error
+    messages = (await runner.get_session(session.id)).messages
+    requests = [m for m in messages if m.is_tool_call_request and any(c.id == pending_id for c in m.tool_calls)]
+    assert len(requests) == 1, f"同 id 的 tool_call 请求出现 {len(requests)} 次"
+    results = [m for m in messages if m.role.value == "tool" and m.tool_call_id == pending_id]
+    assert len(results) == 1, f"同 id 的 tool 结果出现 {len(results)} 条"
