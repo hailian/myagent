@@ -71,6 +71,31 @@ def _clean(text: str) -> str:
     return text.strip()[:MAX_DOCUMENT_CHARS]
 
 
+def _clean_page(text: str) -> str:
+    """单页清洗（list.md 中-13）：实体/换行规整逐页进行，page_map 偏移才能与
+    清洗后的文本对齐——原实现在整篇 join 后统一 _clean，实体解码与空白收缩
+    使页界随清洗漂移（每处 1-5 字符、跨页累积）。"""
+    text = html.unescape(text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{4,}", "\n\n\n", text)
+    return text.strip()
+
+
+def _pdf_pages(reader: Any) -> tuple[str, list[tuple[int, int, int]]]:
+    """从已打开的 PDF reader 提取全文与页码映射（清洗后的偏移，对齐 chunking）。"""
+    parts: list[str] = []
+    page_map: list[tuple[int, int, int]] = []
+    offset = 0
+    for number, page in enumerate(reader.pages, 1):
+        page_text = _clean_page(page.extract_text() or "")
+        page_map.append((offset, offset + len(page_text), number))
+        if page_text:
+            parts.append(page_text)
+            offset += len(page_text) + 1  # +1 for the join newline
+    return "\n".join(parts)[:MAX_DOCUMENT_CHARS], page_map
+
+
 def _parse_pdf(path: Path, ocr: Any | None = None) -> tuple[str, list[tuple[int, int, int]] | None]:
     try:
         from pypdf import PdfReader
@@ -80,15 +105,7 @@ def _parse_pdf(path: Path, ocr: Any | None = None) -> tuple[str, list[tuple[int,
         reader = PdfReader(str(path))
     except Exception as exc:  # noqa: BLE001 - corrupt/encrypted files
         raise RetrievalError(f"cannot read PDF '{path.name}': {exc}") from exc
-    parts: list[str] = []
-    page_map: list[tuple[int, int, int]] = []
-    offset = 0
-    for number, page in enumerate(reader.pages, 1):
-        page_text = (page.extract_text() or "").strip()
-        page_map.append((offset, offset + len(page_text) + 1, number))
-        parts.append(page_text)
-        offset += len(page_text) + 1  # +1 for the join newline
-    text = _clean("\n".join(parts))
+    text, page_map = _pdf_pages(reader)
     if ocr is not None and _should_ocr(text, ocr):
         return _parse_pdf_with_ocr(path, ocr)
     return text, page_map

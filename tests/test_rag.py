@@ -81,7 +81,7 @@ def test_chunking_overlap_keeps_context():
 
 def test_chunking_empty_and_tiny():
     assert chunk_text("") == []
-    assert chunk_text("短文本") == [Chunk(text="短文本", index=0, heading="")]
+    assert chunk_text("短文本") == [Chunk(text="短文本", index=0, heading="", start=0)]
 
 
 def test_page_map_attaches_pages():
@@ -716,3 +716,49 @@ async def test_qdrant_reembed_refills_all_kbs(tmp_path):
         store.close()
     del store, old_kb, new_kb
     gc.collect()
+
+
+def test_chunk_page_map_tracks_original_offsets():
+    """list.md 中-13：页码按块主内容的原文起点判定——标题前缀与 overlap 尾巴
+    不再参与偏移累计，尾块不再丢页码、边界块页码与主内容一致。"""
+    p1 = "第一页内容。" * 60  # 360 字符，页 1
+    p2 = "第二页内容完全不同。" * 60  # 600 字符，页 2
+    text = p1 + "\n\n" + p2
+    page_map = [(0, len(p1), 1), (len(p1) + 2, len(text), 2)]
+    chunks = chunk_with_metadata(text, title="产品手册", size=200, overlap=60, page_map=page_map)
+    assert len(chunks) >= 3
+    pages = [c["page"] for c in chunks]
+    assert None not in pages, f"尾块丢页码：{pages}"
+    assert pages[0] == 1 and pages[-1] == 2
+    for c in chunks:
+        body = c["text"].removeprefix("[产品手册] ")
+        has_p1, has_p2 = "第一页" in body, "第二页" in body
+        if has_p1 and not has_p2:
+            assert c["page"] == 1, f"纯页1内容被标为页{c['page']}"
+        if has_p2 and not has_p1:
+            assert c["page"] == 2, f"纯页2内容被标为页{c['page']}"
+
+
+def test_pdf_pages_map_offsets_align_with_cleaned_text():
+    """list.md 中-13：PDF 页码映射在**逐页清洗后**的文本上累计——实体解码与
+    空白收缩不再使页界漂移（原实现在整篇 join 后统一清洗）。"""
+    from myagent.rag.parsers import _pdf_pages
+
+    class _FakePage:
+        def __init__(self, text):
+            self._text = text
+
+        def extract_text(self):
+            return self._text
+
+    class _FakeReader:
+        pages = [_FakePage("第一页 &amp; 内容，含实体与  尾随空格   "), _FakePage("第二页内容完全不同，跨页边界。")]
+
+    text, page_map = _pdf_pages(_FakeReader())
+    assert "&amp;" not in text and "&" in text, "实体应逐页解码"
+    p2_offset = text.find("第二页")
+    assert page_map[0][0] == 0 and page_map[0][2] == 1
+    assert page_map[1][2] == 2 and page_map[1][0] <= p2_offset < page_map[1][1], (
+        f"页界与清洗后文本错位：p2 offset={p2_offset}, map={page_map}"
+    )
+    assert page_map[0][1] <= p2_offset, "第一页区间不得覆盖第二页内容"
