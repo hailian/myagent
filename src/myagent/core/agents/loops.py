@@ -162,13 +162,16 @@ class BaseLoop:
         if tool_schemas and llm.supports_tools:
             merged = merged.merge(ChatParams(tools=tool_schemas, tool_choice="auto"))
         await self.events.emit(EventType.AGENT_STARTED, {"model": model}, agent=agent_name or self.spec.name)
-        accumulator_usage = Usage()
+        final_usage = Usage()
         from ..llm.base import StreamAccumulator
 
         accumulator = StreamAccumulator()
         async for chunk in llm.stream(messages, merged):
-            budget.add(chunk.usage or Usage())
-            accumulator_usage = accumulator_usage + (chunk.usage or Usage())
+            if chunk.usage:
+                # 只取最后一次 usage（list.md 低-32）：OpenAI 兼容语义下 usage 随
+                # 终帧到达；个别兼容层（Ollama/vLLM）逐 chunk 回报——逐帧累加会把
+                # 同一次调用的 token/成本按 chunk 数成倍计入预算。
+                final_usage = chunk.usage
             if stream_events and chunk.delta_content:
                 await self.events.emit(EventType.MESSAGE_DELTA, {"text": chunk.delta_content}, agent=agent_name or self.spec.name)
             if stream_events and chunk.delta_reasoning:
@@ -177,8 +180,10 @@ class BaseLoop:
                 )
             accumulator.add(chunk)
         message = accumulator.message(agent=agent_name or self.spec.name)
-        message.metadata["usage"] = accumulator_usage
-        if accumulator_usage.is_empty():
+        message.metadata["usage"] = final_usage
+        if not final_usage.is_empty():
+            budget.add(final_usage)  # 每次模型调用只计一次（原实现逐 chunk 累加）
+        else:
             # stream without usage → estimate so budgets still bind（含计价：Provider
             # 不回报 usage 时成本预算也不至于恒 0；pricing 未配置时 cost 为 0）
             estimated = Usage(input_tokens=sum(len(m.content) for m in messages) // 3, output_tokens=len(message.content) // 3)

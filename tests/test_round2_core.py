@@ -5,11 +5,14 @@
 """
 
 import asyncio
+import time
 
 import pytest
 
+from myagent.core.agents.loops import LoopBudget, build_loop
 from myagent.core.agents.spec import AgentSpec
 from myagent.core.events import EventType
+from myagent.core.llm.fake import ScriptedLLM
 from myagent.core.runtime.runner import AgentRunner, RunStatus
 from tests.test_agent_kernel import REACT_SPEC, make_kernel, turn
 
@@ -311,3 +314,31 @@ def test_jail_bootstrap_uses_unique_temp_dir():
     assert "mktemp -d /tmp/.myagent-jail-XXXXXX" in _JAIL_BOOTSTRAP
     assert "mktemp -d /tmp/.myagent-jail-probe-XXXXXX" in _JAIL_PROBE_SCRIPT
     assert ".myagent-jail-$$" not in _JAIL_BOOTSTRAP and ".myagent-jail-probe-$$" not in _JAIL_PROBE_SCRIPT
+
+
+async def test_usage_counted_once_per_model_call(settings):
+    """list.md 低-32：逐 chunk 回报 usage 的兼容层不再把 token/成本按 chunk 数
+    成倍计入预算——每次模型调用只计最后一次（终帧权威）。"""
+    from myagent.core.events import EventEmitter
+    from myagent.core.llm.base import LLMChunk
+    from myagent.core.types import Usage
+
+    class _PerChunkUsageLLM(ScriptedLLM):
+        """每个 chunk 都带同一份累计 usage 的兼容层（Ollama/vLLM 形态）。"""
+
+        async def stream(self, messages, params=None):  # type: ignore[override]
+            usage = Usage(input_tokens=100, output_tokens=10, cost=0.01)
+            yield LLMChunk(delta_content="你", usage=usage)
+            yield LLMChunk(delta_content="好", usage=usage)
+            yield LLMChunk(delta_content="", finish_reason="stop", usage=usage)
+
+    runner, _ = make_kernel([turn(content="占位")], settings, specs=[REACT_SPEC])
+    runner.services.router.llm_instance = _PerChunkUsageLLM([])
+    loop = build_loop(runner.services, runner.agents.get("cs"), EventEmitter("run_test"), {})
+    budget = LoopBudget(max_steps=5, max_cost=5.0, deadline=time.monotonic() + 30)
+    from myagent.core.types import user_message
+
+    await loop.call_model(messages=[user_message("hi")], tool_schemas=[], budget=budget, stream_events=False)
+    assert budget.usage.input_tokens == 100, f"usage 被逐帧重复计入：{budget.usage.input_tokens}"
+    assert budget.usage.output_tokens == 10
+    assert abs(budget.usage.cost - 0.01) < 1e-9
