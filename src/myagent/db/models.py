@@ -8,6 +8,7 @@ server's default) plus the audit sink. PostgreSQL works unchanged via
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
@@ -183,8 +184,19 @@ def _add_missing_columns(conn: Any) -> None:
 
     覆盖不到的场景（改类型/改名/删列、需要数据搬家的迁移）仍需人工介入或
     引入 alembic——当前模型演进只加过列，此路径够用且零依赖。
+
+    方言守卫（list.md 高-6）：PRAGMA 是 SQLite 专属语法，PostgreSQL 上直接
+    语法错误 crashloop——非 sqlite 方言告警并跳过，PG 升级需人工或 alembic。
     """
     from sqlalchemy import text as sql_text
+
+    if getattr(conn.dialect, "name", "") != "sqlite":
+        logging.getLogger(__name__).warning(
+            "轻量列迁移仅支持 SQLite（PRAGMA table_info）；当前方言为 %s，跳过自动迁移——"
+            "PostgreSQL 升级请人工核对缺列或使用 alembic",
+            getattr(conn.dialect, "name", "unknown"),
+        )
+        return
 
     for table in Base.metadata.sorted_tables:
         columns = [row[1] for row in conn.execute(sql_text(f"PRAGMA table_info({table.name})"))]
