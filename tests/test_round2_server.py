@@ -5,9 +5,24 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 from myagent.db.models import _add_missing_columns, init_db, make_engine
+
+ADMIN_KEY = "test-admin-key"
+EDITOR_KEY = "test-editor-key"
+VIEWER_KEY = "test-viewer-key"
+ZERO_KEY = "test-zero-perm-key"  # roles=[] permissions=[]：只认证、不授权
+
+
+def _settings_with_zero_key(tmp_path: Path):
+    from myagent.config import ApiKeySpec
+    from tests.test_api import make_settings
+
+    settings = make_settings(tmp_path)
+    settings.auth.api_keys["zero"] = ApiKeySpec(key=ZERO_KEY, subject="zero-user", roles=[], permissions=[])
+    return settings
 
 
 # ───────────────────────── 高-6：列迁移方言守卫 ─────────────────────────
@@ -42,3 +57,34 @@ async def test_init_db_sqlite_path_still_migrates(tmp_path):
     names = [row[1] for row in conn.execute("pragma table_info(sessions)")]
     conn.close()
     assert "subject" in names
+
+
+# ───────────────────────── 中-16：chat 需要 agent:run ─────────────────────────
+async def test_chat_requires_agent_run_permission(tmp_path: Path):
+    """零权限 key 不能发起 run（list.md 中-16）；viewer 等默认角色不受影响。"""
+    from tests.test_api import _live_server
+
+    settings = _settings_with_zero_key(tmp_path)
+    async with _live_server(settings) as (http, _state):
+        zero = await http.post("/api/v1/chat", headers={"X-API-Key": ZERO_KEY}, json={"content": "你好", "agent": "general"})
+        assert zero.status_code == 403
+        assert zero.json()["error"]["code"] == "permission_denied"
+        # viewer 角色持有 agent:run：chat 正常发起（离线演示模型，"你好"不触发工具）
+        viewer = await http.post(
+            "/api/v1/chat", headers={"X-API-Key": VIEWER_KEY}, json={"content": "你好", "agent": "general"}
+        )
+        assert viewer.status_code == 200, viewer.text
+        # admin 通配同样放行
+        assert (
+            await http.post("/api/v1/chat", headers={"X-API-Key": ADMIN_KEY}, json={"content": "你好", "agent": "general"})
+        ).status_code == 200
+
+
+def test_zero_permission_principal_lacks_agent_run():
+    """单元级：roles=[] permissions=[] 的 principal 不含 agent:run。"""
+    from myagent.security.permissions import Principal, has_permission
+
+    principal = Principal(subject="zero", roles=frozenset(), permissions=frozenset())
+    assert not has_permission(principal, "agent:run")
+    for role in ("admin", "editor", "viewer"):
+        assert has_permission(Principal.from_roles("u", [role]), "agent:run"), role

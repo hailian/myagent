@@ -153,6 +153,9 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     client cannot re-subscribe to the live stream — recover via
     ``GET /runs/{id}/events?after_seq=N``（run_events 持久化重放）。
     """
+    # agent:run 把门（list.md 中-16）：零权限自定义 key 只认证不授权也能发起
+    # LLM run 消耗预算——三个默认角色均持有该权限，UX 不变。
+    require(principal, "agent:run")
     if body.session_id:
         session = await state.runner.get_session(body.session_id)
         if session is None:

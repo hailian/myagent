@@ -15,7 +15,8 @@ from pydantic import BaseModel, Field
 from ..errors import PermissionDeniedError
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
-    "admin": frozenset({"*"}),
+    # admin 的 "*" 通配一切（agent:run 显式列出只为可读性）
+    "admin": frozenset({"*", "agent:run"}),
     "editor": frozenset(
         {
             "agent:run",
