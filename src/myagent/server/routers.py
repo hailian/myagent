@@ -14,7 +14,7 @@ from ..security.permissions import can_access_session, require
 from ..utils import new_id, resolve_asset
 from .deps import PrincipalDep, StateDep
 
-# run 执行任务的强引用（list.md 低-32a）：asyncio.create_task 只有弱引用，事件
+# run 执行任务的强引用（全库核对二 低-32a）：asyncio.create_task 只有弱引用，事件
 # 循环可能在任务完成前回收；完成后由 done_callback 移除，不泄漏。
 _background_tasks: set[asyncio.Task] = set()
 
@@ -156,7 +156,7 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     client cannot re-subscribe to the live stream — recover via
     ``GET /runs/{id}/events?after_seq=N``（run_events 持久化重放）。
     """
-    # agent:run 把门（list.md 中-16）：零权限自定义 key 只认证不授权也能发起
+    # agent:run 把门（全库核对二 中-16）：零权限自定义 key 只认证不授权也能发起
     # LLM run 消耗预算——三个默认角色均持有该权限，UX 不变。
     require(principal, "agent:run")
     if body.session_id:
@@ -175,7 +175,7 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     # run 仍占 slot，终态自动释放）
     active_runs = [r for r in await state.runner.list_runs(session.id) if r.status.value in ("running", "waiting_approval")]
     if len(active_runs) >= state.settings.rate_limit.max_runs_per_session:
-        # 限流语义（list.md 低-32a）：信封 code=rate_limited + Retry-After（与
+        # 限流语义（全库核对二 低-32a）：信封 code=rate_limited + Retry-After（与
         # 限流中间件同口径），不再是裸 AppError 的 app_error
         raise RateLimitedError(
             f"该会话已有 {len(active_runs)} 个运行在进行（含等待审批），请先处理或取消",
@@ -237,7 +237,7 @@ async def list_runs(state: StateDep, principal: PrincipalDep, session_id: str | 
     # 属主过滤：不带 session_id 时只返回调用者自己的 run（run 记录含输入/输出
     # 与待审批参数，跨租户可见是越权——审计 P1-4）；admin 经通配符看全部。
     subject = None if principal.is_admin else principal.subject
-    # 下界钳到 0（list.md 低-22）：SQLite LIMIT -1 语义为无上限、PG 直接报错
+    # 下界钳到 0（全库核对二 低-22）：SQLite LIMIT -1 语义为无上限、PG 直接报错
     runs = await state.runner.list_runs(session_id, max(0, min(limit, 200)), subject=subject)
     return {"runs": [_run_public(r) for r in runs]}
 
@@ -317,7 +317,7 @@ async def decide_approval(run_id: str, body: ApprovalRequest, state: StateDep, p
     try:
         run = await state.runner.decide_approval(run_id, body.decision, tool_call_id=body.tool_call_id)
     except ValueError as exc:
-        # 并发审批/取消竞争下原子认领失败（list.md 高-3）：409 而非 500
+        # 并发审批/取消竞争下原子认领失败（全库核对一 高-3）：409 而非 500
         raise ConflictError(str(exc)) from exc
     return {"run": _run_public(run)}
 
@@ -454,7 +454,7 @@ async def ingest_file(
 
 @kb_router.get("/documents")
 async def kb_documents(state: StateDep, principal: PrincipalDep, kb: str | None = None):
-    # 与 /kb/search 同口径把门（list.md 低-18）：文档元数据不能对零权限 key 枚举
+    # 与 /kb/search 同口径把门（全库核对二 低-18）：文档元数据不能对零权限 key 枚举
     require(principal, "kb:read")
     docs = await state.services.knowledge.list_documents(kb)
     return {"documents": [d.public() for d in docs]}
@@ -514,7 +514,7 @@ async def evals_run(body: EvalRunRequest, state: StateDep, principal: PrincipalD
 
 @admin_router.get("/evals")
 async def evals_list(state: StateDep, principal: PrincipalDep):
-    # 与兄弟端点 /evals/{eval_id}、/evals/compare 同口径把门（list.md 低-18）
+    # 与兄弟端点 /evals/{eval_id}、/evals/compare 同口径把门（全库核对二 低-18）
     require(principal, "eval:run")
     if state.store is None:
         return {"runs": []}
@@ -570,7 +570,7 @@ async def audit_list(
     state: StateDep, principal: PrincipalDep, limit: int = 100, action: str | None = None, outcome: str | None = None
 ):
     require(principal, "audit:read")
-    # 下界钳到 0（list.md 低-22）：负数 limit 不再退化为全表
+    # 下界钳到 0（全库核对二 低-22）：负数 limit 不再退化为全表
     return {"records": await state.store.list_audit(limit=max(0, min(limit, 500)), action=action, outcome=outcome)}
 
 

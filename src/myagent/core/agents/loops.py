@@ -33,7 +33,7 @@ from .spec import PLAN_PROMPT, REPLAN_PROMPT, AgentSpec
 
 
 def _msgs_to_json(messages: list[Message]) -> list[dict[str, Any]]:
-    """子代理转写 JSON 化——scratchpad 随会话以 json.dumps 持久化，Message 需转 dict（list.md 高-5）。"""
+    """子代理转写 JSON 化——scratchpad 随会话以 json.dumps 持久化，Message 需转 dict（全库核对二 高-5）。"""
     return [m.model_dump(mode="json") for m in messages]
 
 
@@ -98,7 +98,7 @@ class ConversationState:
 
     messages: list[Message] = field(default_factory=list)
     rolling_summary: str | None = None
-    # 恢复快照（list.md 高-5）：plan_execute/supervisor 的续跑状态；与会话
+    # 恢复快照（全库核对二 高-5）：plan_execute/supervisor 的续跑状态；与会话
     # scratchpad 同一对象，随会话持久化，审批恢复（含跨重启）可见。
     scratchpad: dict[str, Any] = field(default_factory=dict)
 
@@ -168,7 +168,7 @@ class BaseLoop:
         accumulator = StreamAccumulator()
         async for chunk in llm.stream(messages, merged):
             if chunk.usage:
-                # 只取最后一次 usage（list.md 低-32）：OpenAI 兼容语义下 usage 随
+                # 只取最后一次 usage（全库核对二 低-32）：OpenAI 兼容语义下 usage 随
                 # 终帧到达；个别兼容层（Ollama/vLLM）逐 chunk 回报——逐帧累加会把
                 # 同一次调用的 token/成本按 chunk 数成倍计入预算。
                 final_usage = chunk.usage
@@ -324,7 +324,7 @@ class ReActLoop(BaseLoop):
         citations: list[dict[str, Any]] = []
         routed: str | None = None
         last_user = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
-        # 记忆/知识召回每 run 一次（list.md 高-1：原在 while 内每步重复——每步多一次
+        # 记忆/知识召回每 run 一次（全库核对一 高-1：原在 while 内每步重复——每步多一次
         # 嵌入检索与知识检索（可能含 LLM 重排），citations 也被逐步重复追加成 N 份）
         memory = await self.memory_block(subject, last_user)
         knowledge, found = await self.knowledge_block(last_user, ctx)
@@ -393,7 +393,7 @@ class PlanExecuteLoop(BaseLoop):
         self.step_max_iterations = max(1, int(getattr(agent, "step_max_iterations", 5) or 5))
 
     async def run(self, state: ConversationState, ctx: Any, budget: LoopBudget, *, subject: str = "anonymous") -> LoopResult:
-        # 审批恢复（list.md 高-5）：计划/进度/步骤协议起点随会话 scratchpad 持久化，
+        # 审批恢复（全库核对二 高-5）：计划/进度/步骤协议起点随会话 scratchpad 持久化，
         # 恢复时从停车点续跑——原实现恢复即整体重跑：重新规划、已完成步骤重复执行、
         # 已批准的退款以新 call id 再次要求审批（二次停车）。
         saved = state.scratchpad.get("plan_execute") if isinstance(state.scratchpad, dict) else None
@@ -415,7 +415,7 @@ class PlanExecuteLoop(BaseLoop):
             index = 0
         while index < len(plan):
             budget.check()
-            # 计划循环的每个步骤消耗步数预算（list.md 中-21：原实现从不调用
+            # 计划循环的每个步骤消耗步数预算（全库核对一 中-21：原实现从不调用
             # next_step，budget.steps 恒 0，max_steps 对计划循环完全不生效）
             budget.next_step()
             step = plan[index]
@@ -505,7 +505,7 @@ class PlanExecuteLoop(BaseLoop):
         replanned: bool,
         step_start: int,
     ) -> None:
-        """计划进度入 scratchpad（随会话持久化）——审批恢复续跑的依据（list.md 高-5）。"""
+        """计划进度入 scratchpad（随会话持久化）——审批恢复续跑的依据（全库核对二 高-5）。"""
         if isinstance(state.scratchpad, dict):
             state.scratchpad["plan_execute"] = {
                 "goal": goal,
@@ -576,7 +576,7 @@ class PlanExecuteLoop(BaseLoop):
     ) -> str:
         """A bounded ReAct mini-loop for one plan step.
 
-        resumed_protocol（list.md 高-5）：审批停车恢复时传入会话历史里本步骤已
+        resumed_protocol（全库核对二 高-5）：审批停车恢复时传入会话历史里本步骤已
         发生的协议消息，循环从中续跑。步骤内的 assistant(tool_calls)/tool 结果
         同步镜像进 state.messages——停车时随会话持久化，恢复时可见；原实现只留在
         局部列表里，恢复后整个步骤（含已执行的副作用）从头重做。
@@ -692,7 +692,7 @@ class SupervisorLoop(BaseLoop):
         reports: list[dict[str, Any]] = []
         handoffs: list[dict[str, Any]] = []
         start_round = 0
-        # 审批恢复（list.md 高-5）：已完成报告从 scratchpad 接回，在途子代理从其
+        # 审批恢复（全库核对二 高-5）：已完成报告从 scratchpad 接回，在途子代理从其
         # 转写续跑——原实现整个编排从头重跑：已完成 handoff 重复派发、已批准的
         # 危险工具以新 call id 二次请求审批。
         saved = state.scratchpad.get("supervisor") if isinstance(state.scratchpad, dict) else None
@@ -749,7 +749,7 @@ class SupervisorLoop(BaseLoop):
             try:
                 sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
             except ApprovalRequired:
-                # 停车快照（list.md 高-5）：子代理转写与已完成报告入 scratchpad，
+                # 停车快照（全库核对二 高-5）：子代理转写与已完成报告入 scratchpad，
                 # 恢复时续跑该子代理，而不是整个编排从头重跑。
                 self._save_supervisor_state(
                     state,
@@ -783,7 +783,7 @@ class SupervisorLoop(BaseLoop):
         inflight: dict[str, Any] | None,
         next_round: int,
     ) -> None:
-        """编排进度入 scratchpad（随会话持久化）——审批恢复续跑的依据（list.md 高-5）。"""
+        """编排进度入 scratchpad（随会话持久化）——审批恢复续跑的依据（全库核对二 高-5）。"""
         if isinstance(state.scratchpad, dict):
             state.scratchpad["supervisor"] = {
                 "reports": reports,
@@ -802,7 +802,7 @@ class SupervisorLoop(BaseLoop):
         *,
         subject: str,
     ) -> dict[str, Any] | None:
-        """续跑审批停车时在途的子代理（list.md 高-5）。
+        """续跑审批停车时在途的子代理（全库核对二 高-5）。
 
         审批后的 pending 工具结果由 runner 追加在父会话尾部——按 call_id 并回
         子代理转写再续跑；续跑中再次停车（子代理又调用了需审批的工具）用最新
@@ -879,7 +879,7 @@ class SupervisorLoop(BaseLoop):
         handoffs = [{"to": name, "round": round_no, "parallel": True} for name, _s, _i in assignments]
 
         async def run_one(name: str, sub_spec: AgentSpec, instruction: str) -> dict[str, Any]:
-            # 转交指令注入子代理的消息副本（list.md 中-11：原实现 instruction 只进
+            # 转交指令注入子代理的消息副本（全库核对一 中-11：原实现 instruction 只进
             # 事件与 handoffs 记录，子代理拿到的是原会话副本、直接回答原始问题——
             # "分类转交专家"名存实亡）
             sub_state = ConversationState(messages=self._instructed_messages(state.messages, instruction))
@@ -888,7 +888,7 @@ class SupervisorLoop(BaseLoop):
                 sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
                 return {"agent": name, "report": sub_result.final.content, "citations": sub_result.citations, "error": None}
             except ApprovalRequired:
-                # 审批停车必须上抛（list.md 高-5：原被下方 except Exception 吞成
+                # 审批停车必须上抛（全库核对二 高-5：原被下方 except Exception 吞成
                 # "执行失败"报告——危险工具的审批门在 fanout 路径形同虚设）。快照
                 # 在途转写供恢复续跑；其余并发子代理标记中断。
                 self._save_supervisor_state(

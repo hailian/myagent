@@ -147,7 +147,7 @@ class ContextBuilder:
         ``new_rolling_summary`` differs from the input when compaction ran this
         call; the caller persists it on the session. ``summarized_ids`` 是本次
         被压缩消息的 id 序列——调用方与摘要一起缓存并在下一次 build 传入
-        ``prior``，窗口未变化时直接复用摘要、不再调用 LLM（list.md 中-14：
+        ``prior``，窗口未变化时直接复用摘要、不再调用 LLM（全库核对一 中-14：
         ReAct 每步都 build，原实现每次都重新生成摘要，长会话模型调用翻倍）。
         """
         budget = ContextBudget(max_input_tokens=self.max_input_tokens)
@@ -189,7 +189,7 @@ class ContextBuilder:
             needed = count_tokens(window.summarized)
             budget.notes.append(f"compacting {len(window.summarized)} older messages (~{needed} tokens)")
             summary_basis = tuple(m.id for m in window.summarized)
-            # prior 前缀匹配（list.md 中-15）：真实 ReAct 每步追加 assistant/tool
+            # prior 前缀匹配（全库核对二 中-15）：真实 ReAct 每步追加 assistant/tool
             # 消息，被压缩窗口随之单调前移，prior 精确匹配永不命中——"窗口未变
             # 才复用"在真实循环里退化成每步全量重摘要。改为前缀匹配：增量很小
             # 时复用摘要、增量消息保留原文进 kept（零 LLM 调用、零内容丢失）。
@@ -244,7 +244,7 @@ class ContextBuilder:
                 budget.notes.append("emergency drop of one history message")
             budget.total_tokens = count_tokens(messages) + budget.tools_tokens
         # 返回**摘要实际覆盖**的基线（而非当前窗口）——复用路径下窗口已前移但摘要
-        # 未变，调用方据此缓存才能命中（list.md 中-15：原先返回当前窗口 id，复用
+        # 未变，调用方据此缓存才能命中（全库核对二 中-15：原先返回当前窗口 id，复用
         # 在真实循环里永不命中）。
         summarized_ids = summary_basis
         return messages, budget, (summary if summary != rolling_summary else None), summarized_ids

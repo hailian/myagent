@@ -67,7 +67,7 @@ class RunRecord:
     plan: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, Any] = field(default_factory=dict)
     routed_model: str | None = None
-    # 发起者角色快照（list.md 低-24）：_principals 是进程内存，重启后恢复分支
+    # 发起者角色快照（全库核对二 低-24）：_principals 是进程内存，重启后恢复分支
     # 回落 editor——viewer 发起的危险工具 run 经"重启→审批"以 editor 权限执行。
     principal_roles: list[str] | None = None
     created_at: float = field(default_factory=time.time)
@@ -166,7 +166,7 @@ class SessionStore:
         self._runs[run.id] = run
 
     async def transition_run_status(self, run_id: str, from_status: str, to_status: str) -> bool:
-        """条件状态迁移（list.md 高-3）：仅当当前状态匹配时更新，返回是否成功。
+        """条件状态迁移（全库核对一 高-3）：仅当当前状态匹配时更新，返回是否成功。
 
         检查与赋值之间无 await，asyncio 单线程下原子；DB 实现用条件 UPDATE。
         """
@@ -215,7 +215,7 @@ class AgentRunner:
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         # run → 发起者 principal（恢复时取回；终态随 done_callback 清理）
         self._principals: dict[str, Principal] = {}
-        # 会话持久化互斥（list.md 中-11）：_persist_session 的"读库→合并→写回"
+        # 会话持久化互斥（全库核对二 中-11）：_persist_session 的"读库→合并→写回"
         # 三步无锁时，同会话并发 run 的收尾互相踩——后写者读到旧基线、按前缀不
         # 符走全量重写，先写者的尾部消息被静默抹掉。每会话一把 asyncio.Lock。
         self._session_locks: dict[str, asyncio.Lock] = {}
@@ -347,7 +347,7 @@ class AgentRunner:
         spec = self.agents.get(agent_name)
         run = RunRecord(id=run_id or new_id("run"), session_id=session_id, agent=agent_name, input=content)
         effective = principal or Principal.from_roles(session.subject, ["editor"])
-        # 发起者角色随 run 持久化（list.md 低-24）：进程内 _principals 重启即失，
+        # 发起者角色随 run 持久化（全库核对二 低-24）：进程内 _principals 重启即失，
         # 审批恢复只能回落 editor——viewer 发起的危险工具 run 会以 editor 权限执行。
         run.principal_roles = list(effective.roles)
         await self.store.create_run(run)
@@ -385,15 +385,15 @@ class AgentRunner:
         self._principals.pop(run_id, None)
 
     async def _persist_session(self, session: SessionRecord, state: Any) -> None:
-        """会话持久化（list.md 高-7）：以库内现行为基线按消息 id 合并，本 run 只追加新消息。
+        """会话持久化（全库核对一 高-7）：以库内现行为基线按消息 id 合并，本 run 只追加新消息。
 
         同会话并发 run（上限 3）原先在收尾时用各自的 state 快照整体替换会话历史
         ——A 收尾抹掉 B 的消息、B 收尾再抹掉 A 的，静默丢历史。改为先读库内
         最新消息，把 state 中库内没有的消息（本 run 的问答）追加到尾部：无并发
         时与原行为完全一致，有并发时互不覆盖（顺序可能交错但不丢数据）。
         scratchpad 一并落库——plan_execute/supervisor 的恢复快照随会话持久化
-        （list.md 高-5），审批恢复跨进程也有效。
-        "读库→合并→写回"三步经每会话锁串行化（list.md 中-11）——无锁时后写者
+        （全库核对二 高-5），审批恢复跨进程也有效。
+        "读库→合并→写回"三步经每会话锁串行化（全库核对二 中-11）——无锁时后写者
         读到旧基线、按前缀不符回退全量重写，先写者的尾部消息被静默抹掉。
         """
         lock = self._session_locks.setdefault(session.id, asyncio.Lock())
@@ -492,7 +492,7 @@ class AgentRunner:
             # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
             # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
             await self._persist_session(session, state)
-            # 停车也持久化预算快照（list.md 中-22）：恢复时按已消耗步数/成本续算，
+            # 停车也持久化预算快照（全库核对一 中-22）：恢复时按已消耗步数/成本续算，
             # 否则恢复即归零、多次审批的 run 实际预算 N 倍、run.usage 低报。
             run.usage = {
                 **budget.usage.model_dump(),
@@ -566,7 +566,7 @@ class AgentRunner:
                 content=content,
             )
         except asyncio.CancelledError:
-            # 收尾窗口被取消（list.md 中-10）：不兜底则 run 永远停在 running、
+            # 收尾窗口被取消（全库核对二 中-10）：不兜底则 run 永远停在 running、
             # 无终态事件、取消也无法补救（并发 slot 泄漏）。按取消意图终态化。
             await self._fail_run(run, loop, RunCancelled("cancelled during finalization"), cancelled=True)
             raise
@@ -576,7 +576,7 @@ class AgentRunner:
 
     async def _fail_run(self, run: RunRecord, loop: Any, exc: BaseException, *, cancelled: bool = False) -> None:
         """统一的失败终态化：状态、错误、终态事件按 stage→update_run→flush 契约落库
-        （list.md 中-10；循环失败的 except 分支与收尾兜底共用）。"""
+        （全库核对二 中-10；循环失败的 except 分支与收尾兜底共用）。"""
         run.status = RunStatus.CANCELLED if cancelled else RunStatus.FAILED
         if cancelled:
             run.output = "(run cancelled)"
@@ -637,7 +637,7 @@ class AgentRunner:
         # Persist the conversation (request already in history; add the answer).
         session.rolling_summary = state.rolling_summary
         await self._persist_session(session, state)
-        # 终态原子落库（list.md 高-5）：终态事件先与状态同一事务写入、持久化完成后
+        # 终态原子落库（全库核对一 高-5）：终态事件先与状态同一事务写入、持久化完成后
         # 才推给订阅者。原实现先落状态、事件等记忆抽取/缓存写完再落——轮询客户端
         # （examples/CLI）看到 completed 即退出并 aclose()，收尾任务被取消，事件永久
         # 丢失；改成"emit 后再落库"又会让客户端在落库前收到终态帧。stage →
@@ -729,7 +729,7 @@ class AgentRunner:
         if run.status is not RunStatus.WAITING_APPROVAL or run.pending_call is None:
             raise ValueError(f"run '{run_id}' is not waiting for approval")
         pending = run.pending_call
-        # 校验全部前置到原子认领**之前**（list.md 高-3：原顺序先认领后校验——
+        # 校验全部前置到原子认领**之前**（全库核对二 高-3：原顺序先认领后校验——
         # 错误的 tool_call_id 在认领后才抛错，run 卡在 running、pending_call 未清、
         # 无执行任务；正确 id 重试 409、取消失败，永久占据并发 slot）。
         if tool_call_id and tool_call_id != pending.id:
@@ -738,7 +738,7 @@ class AgentRunner:
         if session is None:
             raise KeyError("session vanished")
         spec = self.agents.get(run.agent)
-        # 原子认领（第一轮 list.md 高-3）：仅当仍处 waiting_approval 时置 running，
+        # 原子认领（第一轮 全库核对二 高-3）：仅当仍处 waiting_approval 时置 running，
         # 并发/重复审批恰好一个生效。
         if not await self.store.transition_run_status(run.id, RunStatus.WAITING_APPROVAL.value, RunStatus.RUNNING.value):
             raise ValueError(f"run '{run_id}' is not waiting for approval (claimed by a concurrent request)")
@@ -766,7 +766,7 @@ class AgentRunner:
             max_cost=self.services.settings.agent.max_cost_per_run if self.services.settings else 2.0,
             deadline=time.monotonic() + self.max_seconds_per_run,
         )
-        # 恢复续算（list.md 中-22）：停车前已消耗的步数/工具调用/成本从 run.usage
+        # 恢复续算（全库核对一 中-22）：停车前已消耗的步数/工具调用/成本从 run.usage
         # 接回——原实现恢复即归零。
         prior_usage = run.usage or {}
         budget.steps = int(prior_usage.get("steps") or 0)
@@ -779,12 +779,12 @@ class AgentRunner:
             cached_tokens=int(prior_usage.get("cached_tokens") or 0),
             cost=float(prior_usage.get("cost") or 0),
         )
-        # 原发起者的 principal（list.md 中-22：原实现硬编码 editor——viewer 发起的
+        # 原发起者的 principal（全库核对一 中-22：原实现硬编码 editor——viewer 发起的
         # run 被批准后以 editor 权限继续）。进程内登记，重启后回退 session 属主的
         # editor 并产生告警日志。
         principal = self._principals.get(run_id)
         if principal is None and run.principal_roles:
-            # 重启后进程内登记表已失——用随 run 持久化的角色快照重建（list.md 低-24）
+            # 重启后进程内登记表已失——用随 run 持久化的角色快照重建（全库核对二 低-24）
             principal = Principal.from_roles(session.subject, run.principal_roles)
             logger.info("run %s resumed from persisted principal roles %s", run_id, run.principal_roles)
         if principal is None:
@@ -816,7 +816,7 @@ class AgentRunner:
                 self._drop_principal(run.id)
                 raise
         else:
-            # 与 approve 路径同款去重守卫（list.md 中-9）：停车时该 tool_call 请求
+            # 与 approve 路径同款去重守卫（全库核对二 中-9）：停车时该 tool_call 请求
             # 已随会话持久化，无条件补写会让模型看到两条同 id 请求 + sanitize_for_provider
             # 在两者之间合成的 "(tool result unavailable)" 假工具结果——严格 OpenAI
             # 兼容端点可能拒收，弱模型会被误导。
@@ -944,7 +944,7 @@ class AgentRunner:
         """停车 run 取消：原子认领（waiting_approval → cancelled），与并发审批互斥。
 
         认领失败说明 run 已被审批恢复（running）或已取消/终态化——返回 False，
-        不覆盖任何一方的状态（list.md 高-3：原实现无条件下写入，取消与批准
+        不覆盖任何一方的状态（全库核对一 高-3：原实现无条件下写入，取消与批准
         交叠时"已取消"会被审批覆盖、工具照常执行）。
         """
         run = await self.store.get_run(run_id)
@@ -957,7 +957,7 @@ class AgentRunner:
         run.pending_call = None
         run.finished_at = time.time()
         emitter = EventEmitter(run.id)
-        # 终态事件要推给在等 SSE 流的订阅者（list.md 中-12：原 emitter 无任何
+        # 终态事件要推给在等 SSE 流的订阅者（全库核对一 中-12：原 emitter 无任何
         # sink，停车取消后 SSE 只能等 600s 空闲超时才断）
         self._attach_fanout(emitter, run.id)
         # 重放历史事件再追加终态事件：seq 连续，SSE/持久化重放按原序看到取消

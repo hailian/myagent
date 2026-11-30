@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 
 # Redis 异常后的重试退避秒数：到期自动放行重试（成功即恢复，失败再退避），
-# 避免"一次抖动 → 永久降级 → 须重启进程"（list.md 中-20）
+# 避免"一次抖动 → 永久降级 → 须重启进程"（全库核对二 中-20）
 REDIS_RETRY_BACKOFF_SECONDS = 30.0
 
 
@@ -53,7 +53,7 @@ class RedisCacheBackend:
     @staticmethod
     def _serialize(entry: CacheEntry) -> bytes:
         # pickle → JSON：Redis 是多副本共享存储，pickle.loads 反序列化他人写入的
-        # 字节即成反序列化攻击面（list.md 中-20）。条目落盘字段全部是基本类型
+        # 字节即成反序列化攻击面（全库核对二 中-20）。条目落盘字段全部是基本类型
         # （query/answer 字符串 + metadata 基本类型字典，见 runner 调用点）；
         # metadata 若混入非 JSON 值按字符串显式降级而不是让写入失败。
         # embedding（ndarray）本就不跨副本传输，不序列化。

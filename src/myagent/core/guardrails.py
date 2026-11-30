@@ -89,7 +89,7 @@ class Guardrail:
         return GuardrailVerdict(True, sanitized=text)
 
     def check_output(self, text: str) -> GuardrailVerdict:
-        # 截断/脱敏只做"软修复"，不得短路 block 规则（list.md 中-13：原两处提前
+        # 截断/脱敏只做"软修复"，不得短路 block 规则（全库核对一 中-13：原两处提前
         # return 让命中 block 规则的内容以 allowed 放行）
         note: tuple[str, str] | None = None
         if len(text) > self.max_output_chars:

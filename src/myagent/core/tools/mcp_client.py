@@ -27,7 +27,7 @@ _CONTENT_LIMIT = 60_000
 def risk_from_annotations(annotations: Any) -> RiskLevel:
     """Conservative mapping of MCP annotations to our risk levels.
 
-    未知注解默认 DANGEROUS（list.md 中-23）：远端服务器对工具的副作用语义我们
+    未知注解默认 DANGEROUS（全库核对一 中-23）：远端服务器对工具的副作用语义我们
     无法验证，而默认审批策略只拦 dangerous 级——给 WRITE 等于"无注解的远端
     工具免审批执行"。显式声明 read_only_hint 的工具才降级到 READ。
     """

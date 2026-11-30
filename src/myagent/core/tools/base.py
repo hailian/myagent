@@ -111,7 +111,7 @@ class BaseTool(ABC):
     annotations: ToolAnnotations | None = None
     category: str = "general"
     source: str = "builtin"  # builtin | custom | mcp:<server>
-    # 逐工具审批覆盖（list.md 中-15）：True=无论全局策略如何都需人工审批；
+    # 逐工具审批覆盖（全库核对一 中-15）：True=无论全局策略如何都需人工审批；
     # None=按 registry.approval_policy 由风险级别决定
     approval: bool | None = None
 
@@ -311,7 +311,7 @@ class ToolRegistry:
 
     def requires_approval(self, item: BaseTool) -> bool:
         if item.approval is not None:
-            return item.approval  # 逐工具覆盖优先于全局策略（list.md 中-15）
+            return item.approval  # 逐工具覆盖优先于全局策略（全库核对一 中-15）
         level = item.risk_level.value
         if level == "dangerous":
             return self.approval_policy in ("dangerous", "write_and_dangerous")

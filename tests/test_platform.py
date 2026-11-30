@@ -99,7 +99,7 @@ def test_guardrail_masks_pii_and_truncates_output():
 
 
 def test_guardrail_block_rules_run_after_truncation_and_masking():
-    """截断/PII 脱敏不得短路 block 规则（list.md 中-13）：原两处提前 return 让
+    """截断/PII 脱敏不得短路 block 规则（全库核对一 中-13）：原两处提前 return 让
     命中 block 规则的内容以 allowed 放行。"""
     guardrail = Guardrail(blocked_patterns=[("secret", r"内部密钥")])
     # 含 PII + block 规则 → block（修复前：脱敏后放行）
@@ -334,7 +334,7 @@ def test_production_config_guardrails(tmp_path: Path):
         build(auth={"enabled": False}, cors_origins=["*"])
     with pytest.raises(ValueError, match="rate limiting"):
         build(auth={"enabled": False}, rate_limit={"enabled": False}, **compliant_cors)
-    # 弱 JWT secret 拒绝（list.md 低-6）。sandbox_dir 走 tools 嵌套（顶层 kwarg 会被
+    # 弱 JWT secret 拒绝（全库核对二 低-6）。sandbox_dir 走 tools 嵌套（顶层 kwarg 会被
     # extra="ignore" 吞掉；低-23 收紧派生路径护栏后必须显式设置才能过沙箱检查）
     with pytest.raises(ValueError, match="JWT secret"):
         build(auth={**base["auth"], "jwt_secret": "short"}, **compliant_cors, tools={"sandbox_dir": tmp_path / "sb"})
@@ -366,7 +366,7 @@ def test_dev_admin_key_is_random_and_host_defaults_loopback(tmp_path: Path):
 
 
 def test_weak_admin_key_warning_covers_fixed_key_and_effective_host(tmp_path: Path):
-    """非回环监听下的弱凭据告警：覆盖 dev- 前缀、固定默认 key 与生效地址（list.md 高-4）。
+    """非回环监听下的弱凭据告警：覆盖 dev- 前缀、固定默认 key 与生效地址（全库核对一 高-4）。
 
     原实现只匹配 dev- 前缀且只看 Settings.host——照抄 .env.example 固定 key 或
     `--host 0.0.0.0`（Settings.host 不变）两种路径都静默。
@@ -433,7 +433,7 @@ async def test_reconcile_orphan_runs(settings, tmp_path):
 
 
 def test_reconcile_on_startup_flag(tmp_path):
-    """启动收口开关（list.md 高-10）：默认开启；多副本部署可关闭以免误杀其他存活进程的 run。"""
+    """启动收口开关（全库核对一 高-10）：默认开启；多副本部署可关闭以免误杀其他存活进程的 run。"""
     from myagent.config import Settings
 
     assert Settings(_env_file=None, data_dir=tmp_path / "r1").reconcile_runs_on_startup is True
@@ -613,7 +613,7 @@ async def test_audit_sink_records_only_executed_tools():
 
 
 async def test_init_db_backfills_missing_columns(tmp_path):
-    """轻量列迁移（list.md 中-18）：create_all 不补旧库缺列——模拟旧库少一列，
+    """轻量列迁移（全库核对一 中-18）：create_all 不补旧库缺列——模拟旧库少一列，
     init_db 后补齐且数据保留。"""
     import sqlite3
 

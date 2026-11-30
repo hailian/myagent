@@ -105,7 +105,7 @@ export function App() {
   }, [apiKey]);
 
   const saveKey = (value: string, remember: boolean) => {
-    // 默认 sessionStorage（关标签页即清除）；勾选"记住"才落 localStorage（list.md 中-24）
+    // 默认 sessionStorage（关标签页即清除）；勾选"记住"才落 localStorage（全库核对一 中-24）
     sessionStorage.removeItem("myagent.apiKey");
     localStorage.removeItem("myagent.apiKey");
     (remember ? localStorage : sessionStorage).setItem("myagent.apiKey", value);

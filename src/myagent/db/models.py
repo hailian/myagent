@@ -152,7 +152,7 @@ def make_engine(database_url: str, *, echo: bool = False) -> AsyncEngine:
     connect_args: dict[str, Any] = {}
     if database_url.startswith("sqlite"):
         # 全新 CWD 首启：库文件父目录不存在时 aiosqlite 直接 "unable to open
-        # database file"（list.md 低-31）——建引擎前先补目录。:memory: 无文件。
+        # database file"（全库核对二 低-31）——建引擎前先补目录。:memory: 无文件。
         tail = database_url.split("///", 1)[-1].split("?", 1)[0]
         if tail and ":memory:" not in tail:
             Path(tail).parent.mkdir(parents=True, exist_ok=True)
@@ -186,14 +186,14 @@ async def init_db(engine: AsyncEngine) -> None:
 
 
 def _add_missing_columns(conn: Any) -> None:
-    """轻量列迁移（list.md 中-18）：create_all 只建缺表、不补缺列——升级加列后
+    """轻量列迁移（全库核对一 中-18）：create_all 只建缺表、不补缺列——升级加列后
     旧库 SELECT/INSERT 直接报 OperationalError。对每个 ORM 表做 PRAGMA 对照，
     缺列以 ADD COLUMN 补齐（带 default/nullable 声明的列可安全回填）。
 
     覆盖不到的场景（改类型/改名/删列、需要数据搬家的迁移）仍需人工介入或
     引入 alembic——当前模型演进只加过列，此路径够用且零依赖。
 
-    方言守卫（list.md 高-6）：PRAGMA 是 SQLite 专属语法，PostgreSQL 上直接
+    方言守卫（全库核对二 高-6）：PRAGMA 是 SQLite 专属语法，PostgreSQL 上直接
     语法错误 crashloop——非 sqlite 方言告警并跳过，PG 升级需人工或 alembic。
     """
     from sqlalchemy import text as sql_text
@@ -223,7 +223,7 @@ def _add_missing_columns(conn: Any) -> None:
                 value = column.default.arg
                 if callable(value):
                     # callable default（_now/datetime.now 等）先调用取值再字面量化，
-                    # 否则生成 DEFAULT <function …> 非法 DDL（list.md 低-32b）。
+                    # 否则生成 DEFAULT <function …> 非法 DDL（全库核对二 低-32b）。
                     # SQLAlchemy 会把 callable 统一包装成接收一个执行上下文位置
                     # 参数（内部闭包忽略之），这里传 None 仅用于推导 DDL 字面量。
                     value = value(None)

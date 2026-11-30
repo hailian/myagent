@@ -121,7 +121,7 @@ async def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
                 print(f"[dev] API key '{name}': {spec.key}")
                 print("[dev] 该 key 重启后会变；生产部署请显式配置 MYAGENT_AUTH__API_KEYS")
     # --host 命令行覆盖后 Settings.host 仍是回环，配置期告警不触发——用生效地址复查
-    # （list.md 高-4：Dockerfile 的 --host 0.0.0.0 路径此前静默）
+    # （全库核对一 高-4：Dockerfile 的 --host 0.0.0.0 路径此前静默）
     effective_host = args.host or settings.host
     if weak := settings.weak_admin_key_names(effective_host):
         print(
@@ -130,7 +130,7 @@ async def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
             file=sys.stderr,
         )
     # 配置期弱凭据告警按 Settings.host 判定，若 CLI 把生效地址覆盖回回环，告警
-    # 文案（"监听 0.0.0.0"）与事实相反——补一行说明实际监听地址（list.md 低-30）
+    # 文案（"监听 0.0.0.0"）与事实相反——补一行说明实际监听地址（全库核对二 低-30）
     if (
         args.host
         and args.host != settings.host
@@ -333,7 +333,7 @@ async def cmd_mcp(args: argparse.Namespace, settings: Settings) -> int:
 async def cmd_demo(args: argparse.Namespace, settings: Settings) -> int:
     """One-shot offline demos over the SSE protocol — useful for screenshots."""
     # demo 承诺离线（README/Makefile"离线一键演示"）：仓库根 .env 恰好配了
-    # 真实 key 时也强制走演示模型，避免"演示"悄悄烧真实额度（list.md 低-1）
+    # 真实 key 时也强制走演示模型，避免"演示"悄悄烧真实额度（全库核对一 低-1）
     settings.llm.api_key = ""
     for spec in settings.models.values():
         spec.api_key = None

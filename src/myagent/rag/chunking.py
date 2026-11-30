@@ -21,7 +21,7 @@ class Chunk:
     index: int
     heading: str = ""  # nearest enclosing Markdown heading, if any
     # 主内容（不含 overlap 尾巴与标题前缀）在**原文**中的起点——page_map 对齐用
-    # （list.md 中-13：原实现按"含前缀与尾巴的块文本长度"累计偏移，页码随块
+    # （全库核对二 中-13：原实现按"含前缀与尾巴的块文本长度"累计偏移，页码随块
     # 重叠系统性漂移、尾块丢页码）。
     start: int | None = None
 
@@ -72,7 +72,7 @@ def _pack(items: list[tuple[str, int, int]], size: int, overlap: int) -> list[tu
     """Merge small pieces up to ``size``, keeping ``overlap`` chars of context.
 
     返回 (packed_text, primary_start)：primary_start 是该块**主内容**（新 piece，
-    不含上一块的 overlap 尾巴）在原文中的起点，供页码对齐（list.md 中-13）。
+    不含上一块的 overlap 尾巴）在原文中的起点，供页码对齐（全库核对二 中-13）。
     """
     chunks: list[tuple[str, int]] = []
     buffer = ""
@@ -129,7 +129,7 @@ def chunk_with_metadata(
     """Chunk and attach 1-based page numbers when a page offset map is given.
 
     ``page_map`` maps (start_offset, end_offset) → page number, as produced by
-    the PDF parser. 页码按块**主内容的原文起点**判定（list.md 中-13）：原实现
+    the PDF parser. 页码按块**主内容的原文起点**判定（全库核对二 中-13）：原实现
     按含标题前缀与 overlap 尾的块文本长度累计偏移，页码随块重叠系统性漂移、
     尾块超出页界后恒为 None。
     """

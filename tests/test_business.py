@@ -136,7 +136,7 @@ def test_seed_demo_sqlite_roundtrip(tmp_path: Path):
 
 
 async def test_office_write_tools_require_approval(settings):
-    """send_email / create_calendar_event 需人工审批（list.md 中-15）。
+    """send_email / create_calendar_event 需人工审批（全库核对一 中-15）。
 
     README 声称办公场景"写操作先确认"，但默认策略只拦 dangerous 级——write 级
     的邮件/日程此前未经确认直接执行（examples/office.py 的审批分支是死代码）。

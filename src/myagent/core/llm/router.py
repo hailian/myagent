@@ -227,7 +227,7 @@ class ModelRouter:
             if spec is None:
                 raise NotFoundError(f"unknown model '{model}'", details={"available": sorted(self.specs)})
             llm = self.llm(spec.name)
-            # 如实报告实际服务的模型名（list.md 中-17）：离线 DemoLLM 报 demo-rules
+            # 如实报告实际服务的模型名（全库核对二 中-17）：离线 DemoLLM 报 demo-rules
             # 而非 spec.model（glm-4-flash）；真实 Provider 两者一致，行为不变。
             return RouteDecision(
                 spec_name=spec.name,
@@ -267,7 +267,7 @@ class ModelRouter:
         chosen_llm = self.llm(chosen.name)
         return RouteDecision(
             spec_name=chosen.name,
-            # 如实报告实际服务的模型名（list.md 中-17）——离线事件的 agent.started
+            # 如实报告实际服务的模型名（全库核对二 中-17）——离线事件的 agent.started
             # 原先谎报 glm-4-flash（demo-rules 修复只改了 LLM 实例名，事件读的是
             # 这里的 spec.model）。
             model=str(getattr(chosen_llm, "model", "") or chosen.model),

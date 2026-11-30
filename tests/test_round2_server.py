@@ -1,4 +1,4 @@
-"""第二轮审计修复（list.md 第二轮）回归测试：db / server / config / cli。
+"""第二轮审计修复（全库核对二 第二轮）回归测试：db / server / config / cli。
 
 只覆盖本轮改动面；测试一律离线（SQLite + stub / 进程内 ASGI 假服务，无真实网络）。
 """
@@ -41,7 +41,7 @@ class _StrictConn:
 
 
 def test_add_missing_columns_skips_non_sqlite_dialect():
-    """PG 启动必崩修复（list.md 高-6）：非 sqlite 方言不执行 PRAGMA，直接跳过。"""
+    """PG 启动必崩修复（全库核对二 高-6）：非 sqlite 方言不执行 PRAGMA，直接跳过。"""
     conn = _StrictConn("postgresql")
     _add_missing_columns(conn)  # 不抛、不执行任何语句
     assert conn.statements == []
@@ -63,7 +63,7 @@ async def test_init_db_sqlite_path_still_migrates(tmp_path):
 
 # ───────────────────────── 中-16：chat 需要 agent:run ─────────────────────────
 async def test_chat_requires_agent_run_permission(tmp_path: Path):
-    """零权限 key 不能发起 run（list.md 中-16）；viewer 等默认角色不受影响。"""
+    """零权限 key 不能发起 run（全库核对二 中-16）；viewer 等默认角色不受影响。"""
     from tests.test_api import _live_server
 
     settings = _settings_with_zero_key(tmp_path)
@@ -94,7 +94,7 @@ def test_zero_permission_principal_lacks_agent_run():
 
 # ───────────────────────── 低-18：端点权限缺口 ─────────────────────────
 async def test_kb_documents_and_evals_require_permissions(tmp_path: Path):
-    """GET /kb/documents 需 kb:read、GET /evals 需 eval:run（list.md 低-18）。"""
+    """GET /kb/documents 需 kb:read、GET /evals 需 eval:run（全库核对二 低-18）。"""
     from tests.test_api import _live_server
 
     settings = _settings_with_zero_key(tmp_path)
@@ -113,7 +113,7 @@ async def test_kb_documents_and_evals_require_permissions(tmp_path: Path):
 
 # ───────────────────────── 低-19：run_events 落库脱敏 ─────────────────────────
 async def test_run_events_redact_tool_call_arguments(settings, tmp_path):
-    """TOOL_CALL 事件的 arguments 落库前按审计同口径脱敏（list.md 低-19）。"""
+    """TOOL_CALL 事件的 arguments 落库前按审计同口径脱敏（全库核对二 低-19）。"""
     from myagent.core.events import AgentEvent
     from myagent.core.runtime.runner import RunRecord
     from myagent.db import DatabaseStore, make_session_factory
@@ -151,7 +151,7 @@ async def test_run_events_redact_tool_call_arguments(settings, tmp_path):
 
 # ───────────────────────── 低-22：负数 limit 钳制 ─────────────────────────
 async def test_negative_limit_clamped_to_zero(tmp_path: Path):
-    """limit=-1 不再绕过上限（SQLite LIMIT -1 = 无上限）（list.md 低-22）。"""
+    """limit=-1 不再绕过上限（SQLite LIMIT -1 = 无上限）（全库核对二 低-22）。"""
     from tests.test_api import _live_server, make_settings
 
     settings = make_settings(tmp_path)
@@ -173,7 +173,7 @@ async def test_negative_limit_clamped_to_zero(tmp_path: Path):
 
 # ───────────────────────── 低-23：production 沙箱目录护栏 ─────────────────────────
 def test_production_refuses_derived_default_sandbox_dir(tmp_path: Path):
-    """production + 自定义 data_dir 未显式设 sandbox_dir → 拒绝启动（list.md 低-23）。
+    """production + 自定义 data_dir 未显式设 sandbox_dir → 拒绝启动（全库核对二 低-23）。
 
     原检查只匹配字面量 Path("data/sandbox")，自定义 data_dir 的派生沙箱目录漏网。
     """
@@ -195,7 +195,7 @@ def test_production_refuses_derived_default_sandbox_dir(tmp_path: Path):
 
 # ───────────────────────── 低-31：data_dir 与 database_url 解耦 ─────────────────────────
 def test_explicit_data_dir_moves_default_sqlite_url(tmp_path: Path):
-    """显式 data_dir 时默认 SQLite 库跟随（list.md 低-31）；显式 database_url 不被覆盖。"""
+    """显式 data_dir 时默认 SQLite 库跟随（全库核对二 低-31）；显式 database_url 不被覆盖。"""
     from myagent.config import Settings
 
     moved = Settings(_env_file=None, data_dir=tmp_path / "custom-data")
@@ -215,7 +215,7 @@ def test_explicit_data_dir_moves_default_sqlite_url(tmp_path: Path):
 
 
 async def test_make_engine_creates_missing_sqlite_parent_dir(tmp_path: Path):
-    """make_engine 对 sqlite URL 先建库文件父目录（list.md 低-31）：全新 CWD 首启不再报错。"""
+    """make_engine 对 sqlite URL 先建库文件父目录（全库核对二 低-31）：全新 CWD 首启不再报错。"""
     deep = tmp_path / "a" / "b" / "c" / "myagent.db"
     assert not deep.parent.exists()
     engine = make_engine(f"sqlite+aiosqlite:///{deep}")
@@ -227,7 +227,7 @@ async def test_make_engine_creates_missing_sqlite_parent_dir(tmp_path: Path):
 
 # ───────────────────────── 低-32a：server 杂项 ─────────────────────────
 async def test_shutdown_disposes_db_engine():
-    """shutdown 释放 DB engine 连接池（list.md 低-32a①），不再拖到进程退出。"""
+    """shutdown 释放 DB engine 连接池（全库核对二 低-32a①），不再拖到进程退出。"""
     from myagent.server.state import shutdown
 
     class _Runner:
@@ -251,7 +251,7 @@ async def test_shutdown_disposes_db_engine():
 
 
 def test_create_app_reuses_existing_otel_bridge(settings, monkeypatch):
-    """create_app 复用 build_state 已创建的 OTelBridge（list.md 低-32a②），不再孤儿进程器。"""
+    """create_app 复用 build_state 已创建的 OTelBridge（全库核对二 低-32a②），不再孤儿进程器。"""
     settings.observability.otlp_endpoint = "http://127.0.0.1:4318"
     from myagent.server import app as server_app
 
@@ -268,7 +268,7 @@ def test_create_app_reuses_existing_otel_bridge(settings, monkeypatch):
 
 
 async def test_session_run_cap_returns_rate_limited_with_retry_after(tmp_path: Path):
-    """会话并发超限走限流语义：code=rate_limited + Retry-After（list.md 低-32a③）。"""
+    """会话并发超限走限流语义：code=rate_limited + Retry-After（全库核对二 低-32a③）。"""
     from tests.test_api import _live_server, make_settings
 
     settings = make_settings(tmp_path)
@@ -304,7 +304,7 @@ async def test_session_run_cap_returns_rate_limited_with_retry_after(tmp_path: P
 
 
 def test_chat_request_dead_field_removed():
-    """ChatRequest.create_session 死字段已删（list.md 低-32a⑤）；额外字段默认忽略不破坏客户端。"""
+    """ChatRequest.create_session 死字段已删（全库核对二 低-32a⑤）；额外字段默认忽略不破坏客户端。"""
     from myagent.server.routers import ChatRequest
 
     assert "create_session" not in ChatRequest.model_fields
@@ -313,7 +313,7 @@ def test_chat_request_dead_field_removed():
 
 
 async def test_run_task_holds_strong_reference(tmp_path: Path):
-    """chat 发起的执行任务进入模块级强引用集合（list.md 低-32a④），完成后移除。"""
+    """chat 发起的执行任务进入模块级强引用集合（全库核对二 低-32a④），完成后移除。"""
     import asyncio
 
     from myagent.server import routers
@@ -337,7 +337,7 @@ async def test_run_task_holds_strong_reference(tmp_path: Path):
 
 # ───────────────────────── 低-32b：列迁移 callable default ─────────────────────────
 async def test_column_migration_literalizes_callable_default(tmp_path: Path):
-    """带 callable default 的缺列不再生成 DEFAULT <function …> 非法 DDL（list.md 低-32b）。"""
+    """带 callable default 的缺列不再生成 DEFAULT <function …> 非法 DDL（全库核对二 低-32b）。"""
     import sqlite3
     from datetime import datetime
 
@@ -374,7 +374,7 @@ async def test_column_migration_literalizes_callable_default(tmp_path: Path):
 
 # ───────────────────────── 低-32c：save_session 前缀原地修改落库 ─────────────────────────
 async def test_save_session_persists_mutated_prefix_row(settings, tmp_path):
-    """前缀 id 相同但 content/metadata 被改写时执行 UPDATE（list.md 低-32c）。"""
+    """前缀 id 相同但 content/metadata 被改写时执行 UPDATE（全库核对二 低-32c）。"""
     from myagent.core.types import Message, Role
     from myagent.db import DatabaseStore, make_session_factory
 

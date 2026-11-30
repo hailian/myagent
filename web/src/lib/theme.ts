@@ -1,5 +1,5 @@
 /**
- * 主题解析与应用（list.md 低-29）：
+ * 主题解析与应用（全库核对二 低-29）：
  * - localStorage["myagent.theme"] 的显式选择优先；
  * - 无存储值时跟随系统 prefers-color-scheme（原来完全不感知）；
  * - 由 main.tsx 在 createRoot 渲染前同步调用，首帧即挂 .dark 类，

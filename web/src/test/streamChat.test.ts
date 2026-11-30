@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamChat, type RunEvent } from "../api";
 
-// list.md 低-29：SSE 断线续播——流中途读流出错后，用最后 seq 调
+// 全库核对二 低-29：SSE 断线续播——流中途读流出错后，用最后 seq 调
 // GET /runs/{id}/events?after_seq=N 重放补齐缺失事件且不重复；
 // 终态完成收尾 / 未终态超限上抛 / 无 runId 上抛原始错误。
 describe("streamChat 断线续播", () => {

@@ -209,7 +209,7 @@ class ToolsSettings(BaseModel):
     # auto=可用则隔离（unshare 不可用时降级直跑并告警）；on=强制，不可用即报错；
     # off=不隔离（旧行为）。生产强对抗场景仍建议容器级隔离。
     sandbox_isolate_net: Literal["auto", "on", "off"] = "auto"
-    # 沙箱文件系统监狱（list.md 高-2）：unshare -r -n -m 挂载命名空间 + tmpfs 根 +
+    # 沙箱文件系统监狱（全库核对一 高-2）：unshare -r -n -m 挂载命名空间 + tmpfs 根 +
     # 只读绑定 /usr /lib /etc + venv/工作区镜像——宿主任意路径（仓库 .env、数据库、
     # 其他目录）对沙箱代码不可见。auto=自检通过则启用，失败降级为仅网络隔离并告警；
     # on=强制，自检失败即报错；off=仅网络隔离。
@@ -321,7 +321,7 @@ class Settings(BaseSettings):
     ops_public: bool = False
     database_url: str = "sqlite+aiosqlite:///./data/myagent.db"
     data_dir: Path = Path("data")
-    # 启动时收口上一进程遗留的非终态 run（list.md 高-10）。单副本默认开启；
+    # 启动时收口上一进程遗留的非终态 run（全库核对一 高-10）。单副本默认开启；
     # 多 worker/多副本滚动发布会把**其他存活进程**正在跑的 run 误标 failed，
     # 多副本部署必须显式置 false（run_events/SSE/审批恢复本就是单副本设计）。
     reconcile_runs_on_startup: bool = True
@@ -349,7 +349,7 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _validate(self) -> Settings:
         if "database_url" not in self.model_fields_set and "data_dir" in self.model_fields_set:
-            # data_dir 与默认 SQLite 库解耦（list.md 低-31）：显式迁移 data_dir 时
+            # data_dir 与默认 SQLite 库解耦（全库核对二 低-31）：显式迁移 data_dir 时
             # 库文件跟随，而不是固定 CWD 相对 ./data/myagent.db。用户显式配置过
             # database_url（env/代码）时绝不覆盖。
             self.database_url = f"sqlite+aiosqlite:///{self.data_dir / 'myagent.db'}"
@@ -396,7 +396,7 @@ class Settings(BaseSettings):
             if self.rate_limit.enabled is False:
                 raise ValueError("refusing to start in production with rate limiting disabled")
             if self.sandbox_dir == (self.data_dir / "sandbox"):
-                # 与派生路径比较（list.md 低-23）：sandbox_dir 未显式设置时随
+                # 与派生路径比较（全库核对二 低-23）：sandbox_dir 未显式设置时随
                 # data_dir 走，只匹配字面量 "data/sandbox" 会漏掉自定义 data_dir
                 # 的生产部署
                 raise ValueError(
@@ -421,7 +421,7 @@ class Settings(BaseSettings):
         """绑定到非回环地址时视为"开发凭据"的 API key 名（空列表 = 不告警）。
 
         host 缺省用 Settings.host；CLI 的 --host 覆盖生效地址后应显式传入，
-        否则 Settings.host 仍是回环、告警不触发（list.md 高-4）。
+        否则 Settings.host 仍是回环、告警不触发（全库核对一 高-4）。
         """
         effective = self.host if host is None else host
         if not self.auth.enabled or effective in _LOOPBACK_HOSTS:

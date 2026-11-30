@@ -75,7 +75,7 @@ async def test_stream_text_usage_and_cost(mock_llm):
     assert accumulator.finish_reason == "stop"
     assert accumulator.usage.input_tokens == 1000 and accumulator.usage.output_tokens == 500
     assert llm.cost(accumulator.usage) == pytest.approx((1000 * 0.15 + 500 * 0.6) / 1e6)
-    # 流式 usage 自带计价（list.md 高-6：原实现 from_openai 只填 token，成本预算对
+    # 流式 usage 自带计价（全库核对一 高-6：原实现 from_openai 只填 token，成本预算对
     # 真实流式路径恒 0——旧测试只断言外部计算，测不出该缺陷）
     assert accumulator.usage.cost == pytest.approx((1000 * 0.15 + 500 * 0.6) / 1e6)
     sent = app.requests[0]
@@ -320,7 +320,7 @@ async def test_half_open_admits_a_single_probe():
 
 
 def test_breaker_record_aborted_releases_probe():
-    """探针被消费者取消：只释放闸门，不计成功也不计失败（list.md 高-9）。
+    """探针被消费者取消：只释放闸门，不计成功也不计失败（全库核对一 高-9）。
 
     原实现取消时两个 record 都不调——half-open 的 _probing 永不复位，
     该模型被永久跳过（单模型部署从此全部 no model available）。
@@ -337,7 +337,7 @@ def test_breaker_record_aborted_releases_probe():
 
 
 async def test_half_open_probe_cancelled_releases_gate():
-    """ResilientLLM.stream 集成：half-open 探针在途被消费者取消后，模型不被永久跳过（list.md 高-9）。"""
+    """ResilientLLM.stream 集成：half-open 探针在途被消费者取消后，模型不被永久跳过（全库核对一 高-9）。"""
     import time
 
     inner = _SlowStream()
@@ -594,7 +594,7 @@ def test_real_factory_builds_resilient_stack():
 
 # ───────────────────────── offline demo model + embeddings ─────────────────────────
 async def test_demo_tool_call_ids_unique_across_requests():
-    """演示模型跨请求的 tool_call id 必须唯一（list.md 中-16）。
+    """演示模型跨请求的 tool_call id 必须唯一（全库核对一 中-16）。
 
     原实现每个请求新建内部 ScriptedLLM、游标恒从 0 起——同一会话多步工具调用
     的 id 全是 call_0_0：前端按 call_id 配对工具卡、审计按 id 关联参数全部错乱。
@@ -662,7 +662,7 @@ class _HungFirstChunkStream(BaseLLM):
 
 
 async def test_half_open_probe_cancelled_before_first_chunk_releases_gate():
-    """list.md 高-4：half-open 探针在"首包等待中"被取消同样必须释放闸门。
+    """全库核对二 高-4：half-open 探针在"首包等待中"被取消同样必须释放闸门。
 
     原修复只盖住了首包之后的窗口（finally 的 aborted 分支）——首包窗口里
     CancelledError 不经 except Exception，_probing 永不复位，模型被永久跳过。

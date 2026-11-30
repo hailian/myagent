@@ -1,5 +1,5 @@
 /**
- * SSE 断线续播决策（list.md 低-29）：fetch POST 流中途断开后，
+ * SSE 断线续播决策（全库核对二 低-29）：fetch POST 流中途断开后，
  * 用已收到的最后 seq 调 GET /api/v1/runs/{id}/events?after_seq=N
  * （快照端点，非流）补齐缺失事件。抽出纯函数便于单测：
  * 断线 → 重放补齐 → 终态收尾 / 未终态有限次重试 / 超限上抛。

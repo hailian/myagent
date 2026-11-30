@@ -1,4 +1,4 @@
-"""第二轮全库核对（list.md）核心层修复回归测试。
+"""全库核对第二轮：核心层修复回归测试。
 
 测试归属：runner / loops / resilient / redact / router 等核心条目，
 与第一轮既有测试（test_agent_kernel / test_llm / test_platform）互补。
@@ -37,7 +37,7 @@ async def _wait_terminal(runner, run_id: str):
 
 
 async def test_stale_tool_call_id_does_not_wedge_run(settings):
-    """list.md 高-3：错误的 tool_call_id 必须在原子认领**之前**被拒绝——run 保持
+    """全库核对二 高-3：错误的 tool_call_id 必须在原子认领**之前**被拒绝——run 保持
     waiting_approval 可继续审批，而不是卡死 running、占死并发 slot。"""
     runner, _llm = make_kernel(
         [
@@ -69,7 +69,7 @@ _PLAN_JSON = '{"steps":[{"id":1,"title":"退款","detail":"调用退款工具"},
 
 
 async def test_plan_execute_resume_continues_from_park(settings):
-    """list.md 高-5：plan_execute 审批恢复从停车点续跑——不重新规划、已完成
+    """全库核对二 高-5：plan_execute 审批恢复从停车点续跑——不重新规划、已完成
     步骤不重跑、已批准的退款不再以新 call id 二次请求审批（原实现整个编排
     从头重跑）。"""
     runner, _llm = make_kernel(
@@ -112,7 +112,7 @@ _SUPERVISOR_SPEC = AgentSpec(
 
 
 async def test_supervisor_resume_continues_inflight_subagent(settings):
-    """list.md 高-5：supervisor 审批恢复续跑在途子代理——已完成 handoff 不重复
+    """全库核对二 高-5：supervisor 审批恢复续跑在途子代理——已完成 handoff 不重复
     派发、已批准的危险工具不二次请求审批（原实现整个编排从头重跑）。"""
     helper_spec = AgentSpec(name="helper", mode="react", system_prompt="你是退款专员", max_steps=4)
     runner, _llm = make_kernel(
@@ -143,7 +143,7 @@ async def test_supervisor_resume_continues_inflight_subagent(settings):
 
 
 async def test_deny_does_not_duplicate_tool_request_message(settings):
-    """list.md 中-9：deny 路径补写 assistant(tool_calls) 前必须去重——停车时该
+    """全库核对二 中-9：deny 路径补写 assistant(tool_calls) 前必须去重——停车时该
     请求已随会话持久化，重复补写让模型看到两条同 id 请求 + sanitize 合成的假
     工具结果。"""
     runner, _llm = make_kernel(
@@ -169,7 +169,7 @@ async def test_deny_does_not_duplicate_tool_request_message(settings):
 
 
 async def test_finalization_failure_fails_run_visibly(settings, monkeypatch):
-    """list.md 中-10：收尾窗口的故障必须把 run 终态化为 failed——原实现
+    """全库核对二 中-10：收尾窗口的故障必须把 run 终态化为 failed——原实现
     _finalize_success 在 try/except 链之外且自身无兜底，护栏/记忆/落库抛错
     会让 run 永远停在 running、无终态事件、取消也无法补救。"""
     runner, _llm = make_kernel([turn(content="正常回答。")], settings, specs=[REACT_SPEC])
@@ -205,7 +205,7 @@ class _SlowSessionStore:
 
 
 async def test_concurrent_persist_merges_without_loss(settings):
-    """list.md 中-11：并发收尾的"读库→合并→写回"经每会话锁串行化——两个 run
+    """全库核对二 中-11：并发收尾的"读库→合并→写回"经每会话锁串行化——两个 run
     各自的尾部消息都存活（无锁时后写者按前缀不符全量重写，先写者被抹掉）。"""
     from myagent.core.agents.loops import ConversationState
     from myagent.core.types import Message, Role, user_message
@@ -227,7 +227,7 @@ async def test_concurrent_persist_merges_without_loss(settings):
 
 
 async def test_bank_card_pii_redaction_uses_luhn(settings):
-    """list.md 中-12：银行卡脱敏改 Luhn 校验——16/19 位真实卡号（含空格分组）
+    """全库核对二 中-12：银行卡脱敏改 Luhn 校验——16/19 位真实卡号（含空格分组）
     被遮蔽，13 位毫秒时间戳/工单号不再被误改写（原正则只匹配 13-15 位，双向
     失准且与注释声称相反）。"""
     from myagent.security.redact import redact_text
@@ -242,7 +242,7 @@ async def test_bank_card_pii_redaction_uses_luhn(settings):
 
 
 async def test_router_reports_actual_model_name():
-    """list.md 中-17：RouteDecision.model 必须如实反映实际服务的 LLM 名——
+    """全库核对二 中-17：RouteDecision.model 必须如实反映实际服务的 LLM 名——
     低-3 的修复只改了 DemoLLM 实例名，事件路径读的是这里的 spec.model，
     离线 agent.started 仍谎报 glm-4-flash。"""
     from myagent.config import ModelSpec
@@ -267,7 +267,7 @@ async def test_router_reports_actual_model_name():
 
 
 async def test_parked_run_resume_keeps_roles_across_restart(settings):
-    """list.md 低-24：发起者角色随 run 持久化——重启后（进程内 _principals 失效）
+    """全库核对二 低-24：发起者角色随 run 持久化——重启后（进程内 _principals 失效）
     恢复分支用持久化快照重建 principal，不再统一回落 editor（快照含 editor
     之外的角色即可区分来源）。"""
     runner, _llm = make_kernel(
@@ -293,7 +293,7 @@ async def test_parked_run_resume_keeps_roles_across_restart(settings):
 
 
 def test_ssrf_blocklist_covers_cgnat():
-    """list.md 低-32i：SSRF 私网黑名单补 CGNAT 100.64.0.0/10（Tailscale/运营商
+    """全库核对二 低-32i：SSRF 私网黑名单补 CGNAT 100.64.0.0/10（Tailscale/运营商
     NAT 解析不被 is_private 覆盖）。"""
     import ipaddress
 
@@ -307,7 +307,7 @@ def test_ssrf_blocklist_covers_cgnat():
 
 
 def test_jail_bootstrap_uses_unique_temp_dir():
-    """list.md 低-32：监狱临时目录 mktemp 唯一化——pidns 下 $$ 恒为 1，固定名
+    """全库核对二 低-32：监狱临时目录 mktemp 唯一化——pidns 下 $$ 恒为 1，固定名
     使并发 jail 共享目录、先结束方拆掉后并发方 chroot 失败。"""
     from myagent.tools.sandbox import _JAIL_BOOTSTRAP, _JAIL_PROBE_SCRIPT
 
@@ -317,7 +317,7 @@ def test_jail_bootstrap_uses_unique_temp_dir():
 
 
 async def test_usage_counted_once_per_model_call(settings):
-    """list.md 低-32：逐 chunk 回报 usage 的兼容层不再把 token/成本按 chunk 数
+    """全库核对二 低-32：逐 chunk 回报 usage 的兼容层不再把 token/成本按 chunk 数
     成倍计入预算——每次模型调用只计最后一次（终帧权威）。"""
     from myagent.core.events import EventEmitter
     from myagent.core.llm.base import LLMChunk
@@ -345,7 +345,7 @@ async def test_usage_counted_once_per_model_call(settings):
 
 
 async def test_http_tool_pins_validated_resolution(monkeypatch):
-    """list.md 中-8：SSRF rebinding 防护改为"校验过的解析钉进 connect"——
+    """全库核对二 中-8：SSRF rebinding 防护改为"校验过的解析钉进 connect"——
     连接阶段不再二次解析，check_host 与连接之间的 TOCTOU 窗口关闭。
 
     实证方式：monkeypatch check_host 跳过前置校验后请求 localhost，统计

@@ -29,7 +29,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     setup_logging(settings.log_level, settings.log_format)
     state = build_state(settings)
-    # OTelBridge 复用 build_state 已创建的实例（list.md 低-32a：原实现二次 new，
+    # OTelBridge 复用 build_state 已创建的实例（全库核对二 低-32a：原实现二次 new，
     # 一份 BatchSpanProcessor 成孤儿、span 永不导出）
     if state.services.metrics is not None and settings.observability.otlp_endpoint and state.services.extra.get("otel") is None:
         state.services.extra["otel"] = OTelBridge(settings.observability.otlp_endpoint, settings.observability.service_name)
@@ -101,7 +101,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
-        # 通配 origins + 允许凭据是经典误配（list.md 中-23：实测任意 Origin 被反射
+        # 通配 origins + 允许凭据是经典误配（全库核对一 中-23：实测任意 Origin 被反射
         # 且带 ACAC=true）。本平台凭据走请求头（X-API-Key/Bearer），不依赖 Cookie，
         # 通配模式下关掉凭据不影响合法客户端；显式 origin 列表才允许凭据。
         allow_credentials="*" not in settings.cors_origins,
@@ -112,7 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ───────────────────────── error handling ─────────────────────────
     @app.exception_handler(AppError)
     async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
-        # 与限流中间件同口径（list.md 低-32a）：details 带 retry_after_seconds
+        # 与限流中间件同口径（全库核对二 低-32a）：details 带 retry_after_seconds
         # 的 429（会话并发超限）同样补 Retry-After 响应头
         headers = None
         if isinstance(exc.details, dict) and "retry_after_seconds" in exc.details:
@@ -175,7 +175,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/health", tags=["ops"])
     async def health():
         # 只暴露存活/运行形态，不暴露 agent 与工具清单——/health 必须公开（容器
-        # 健康检查依赖），不该成为拓扑探测面（list.md 中-23；拓扑信息走需认证的
+        # 健康检查依赖），不该成为拓扑探测面（全库核对一 中-23；拓扑信息走需认证的
         # /api/v1/agents 与 /openapi.json）。
         return {
             "status": "ok",
@@ -205,7 +205,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "Content-Security-Policy": (
                 "default-src 'self'; img-src 'self' data:;"
                 " style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self';"
-                " frame-ancestors 'self'"  # 防点击劫持（list.md 中-23：原无 frame-ancestors）
+                " frame-ancestors 'self'"  # 防点击劫持（全库核对一 中-23：原无 frame-ancestors）
             ),
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",

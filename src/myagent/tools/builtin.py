@@ -111,7 +111,7 @@ def current_time(timezone: str = "Asia/Shanghai") -> str:
 
 # ───────────────────────── HTTP (SSRF-guarded) ─────────────────────────
 def _is_private(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    # CGNAT 100.64.0.0/10（list.md 低-32）：Tailscale/运营商 NAT 等 overlay 内网，
+    # CGNAT 100.64.0.0/10（全库核对二 低-32）：Tailscale/运营商 NAT 等 overlay 内网，
     # is_private 不覆盖——解析到该段的 host 不应放行
     if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"):
         return True
@@ -119,7 +119,7 @@ def _is_private(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 
 def _peer_addr_of(response: Any) -> str | None:
-    """传输层对端地址（list.md 中-8）：httpx2/httpcore 不暴露 response.peer_addr
+    """传输层对端地址（全库核对二 中-8）：httpx2/httpcore 不暴露 response.peer_addr
     （原修复读的属性不存在，复检是死代码）；真实对端在 network_stream 的
     server_addr（= socket.getpeername）。取不到（如 ASGI 测试传输）返回 None，
     复检跳过、退回连接前 check_host。"""
@@ -140,7 +140,7 @@ def _peer_addr_of(response: Any) -> str | None:
 
 
 class _PinnedDNSBackend:
-    """把已校验的解析结果钉进 TCP 连接（list.md 中-8）。
+    """把已校验的解析结果钉进 TCP 连接（全库核对二 中-8）。
 
     connect 不再二次解析——check_host 校验与连接之间的 DNS rebinding TOCTOU
     窗口就此关闭；TLS 的 SNI/证书校验仍用域名（backend 只替换 TCP 目标 IP）。
@@ -166,7 +166,7 @@ class _PinnedDNSBackend:
 
 
 class _PinnedTransport(httpx2.AsyncHTTPTransport):
-    """内部 pool 换成钉住解析 IP 的 backend（list.md 中-8）；请求转换逻辑不动。"""
+    """内部 pool 换成钉住解析 IP 的 backend（全库核对二 中-8）；请求转换逻辑不动。"""
 
     def __init__(self, ip: str) -> None:
         super().__init__()
@@ -235,7 +235,7 @@ async def http_request(
         await asyncio.to_thread(check_host, target.host, allowed)
         pinned_ip: str | None = None
         if target.host not in allowed:
-            # 校验过的解析结果直接钉进 connect（list.md 中-8）：连接不再二次
+            # 校验过的解析结果直接钉进 connect（全库核对二 中-8）：连接不再二次
             # 解析，DNS rebinding 的 TOCTOU 窗口关闭。允许清单内的内部 API 走
             # 系统解析（管理员显式信任，可能有私有 DNS 语义）。
             try:

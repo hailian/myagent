@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyTheme, readStoredTheme, resolveInitialTheme, systemPrefersDark } from "../lib/theme";
 
-// list.md 低-29：主题初始化——显式选择优先，无存储值跟随系统偏好；
+// 全库核对二 低-29：主题初始化——显式选择优先，无存储值跟随系统偏好；
 // main.tsx 渲染前同步调用 resolveInitialTheme 消除深色 FOUC。
 describe("theme 解析", () => {
   afterEach(() => {

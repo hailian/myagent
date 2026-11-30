@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { activateOnEnterSpace } from "../lib/a11y";
 
-// list.md 低-28：role="button" 的非原生可点元素必须 Enter/Space 可触发，
+// 全库核对二 低-28：role="button" 的非原生可点元素必须 Enter/Space 可触发，
 // 且内部真实控件的按键不得冒泡越权触发。
 describe("activateOnEnterSpace", () => {
   const renderTarget = (onActivate: () => void) =>

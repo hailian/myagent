@@ -138,7 +138,7 @@ class CircuitBreaker:
         仅复位 half-open 探针闸门，让下一个窗口重新放行探针。原实现消费者取消
         时 record_success/record_failure 都不调——探针在途被取消后 `_probing`
         永不复位，该模型被永久跳过（单模型部署从此全部 no model available，
-        且无任何日志）（list.md 高-9）。
+        且无任何日志）（全库核对一 高-9）。
         """
         self._probing = False
 
@@ -234,7 +234,7 @@ class ResilientLLM(BaseLLM):
                         response = await llm.chat(messages, params)
                 except asyncio.CancelledError:
                     # 消费者取消（run 停止/SSE 断开）不是提供方故障：不计熔断失败，
-                    # 仅释放 half-open 探针闸门（list.md 高-9，与 stream 路径对齐）
+                    # 仅释放 half-open 探针闸门（全库核对一 高-9，与 stream 路径对齐）
                     breaker.record_aborted()
                     raise
                 except Exception as exc:  # noqa: BLE001 - normalized below
@@ -311,7 +311,7 @@ class ResilientLLM(BaseLLM):
                 except (asyncio.CancelledError, GeneratorExit):
                     # 消费者在首包等待中放弃（停止/断连）：与首包后的 finally（aborted
                     # 分支）和 chat 路径同口径——仅释放探针闸门、不计失败。漏掉这一步
-                    # _probing 永不复位，该模型被永久跳过（list.md 高-4）。
+                    # _probing 永不复位，该模型被永久跳过（全库核对二 高-4）。
                     breaker.record_aborted()
                     await agen.aclose()
                     raise

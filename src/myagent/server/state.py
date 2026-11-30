@@ -185,7 +185,7 @@ async def startup(state: AppState) -> None:
         # 会话并发 slot（审计 P1-10）。waiting_approval 是合法停车（可跨进程
         # 审批/取消），不收口——live-approval-259 复盘。全局收口在多副本下
         # 会误杀其他存活进程的 run，可用 MYAGENT_RECONCILE_RUNS_ON_STARTUP=false
-        # 关闭（list.md 高-10）。
+        # 关闭（全库核对一 高-10）。
         if state.settings.reconcile_runs_on_startup and hasattr(state.store, "reconcile_orphan_runs"):
             reclaimed = await state.store.reconcile_orphan_runs()
             if reclaimed:
@@ -210,7 +210,7 @@ async def shutdown(state: AppState) -> None:
     if callable(closer):
         await closer()
     if state.engine is not None:
-        # 释放连接池（list.md 低-32a）：否则 SQLite -wal/-shm 句柄与 PG 连接
+        # 释放连接池（全库核对二 低-32a）：否则 SQLite -wal/-shm 句柄与 PG 连接
         # 拖到进程退出才回收
         await state.engine.dispose()
 
@@ -221,7 +221,7 @@ def _install_demo_models(router: ModelRouter) -> None:
 
     for name, spec in router.specs.items():
         # 模型名如实报 demo-rules——原实现沿用 spec.model（glm-4-flash），离线
-        # 事件的 agent.started 谎报了真实模型名（list.md 低-3）
+        # 事件的 agent.started 谎报了真实模型名（全库核对一 低-3）
         router._llms[name] = DemoLLM(model="demo-rules", pricing=spec.pricing)  # noqa: SLF001
     router._factory = lambda spec, fallbacks, **kwargs: DemoLLM(model=spec.model, pricing=spec.pricing)  # noqa: SLF001
 

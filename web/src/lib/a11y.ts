@@ -1,7 +1,7 @@
 import type { KeyboardEvent } from "react";
 
 /**
- * 键盘激活处理（list.md 低-28）：给 role="button" 的非原生可点元素
+ * 键盘激活处理（全库核对二 低-28）：给 role="button" 的非原生可点元素
  * （如表格行 tr、含嵌套操作按钮的会话项 div）补齐 Enter/Space 触发，
  * 使其与原生 <button> 的键盘行为一致。
  *

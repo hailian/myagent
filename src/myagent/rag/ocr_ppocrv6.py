@@ -46,7 +46,7 @@ _DET_STD = np.array([0.225, 0.224, 0.229], dtype=np.float32)
 _DET_THRESH = 0.3
 _REC_HEIGHT = 48
 _REC_MAX_WIDTH = 3200
-_UNCLIP_MARGIN_RATIO = 0.2  # 检测框外扩比例（相对框高，list.md 低-32：固定 4px 对大字号/高分辨率首字符截断——'Invoice'→'nvoice'）
+_UNCLIP_MARGIN_RATIO = 0.2  # 检测框外扩比例（相对框高，全库核对二 低-32：固定 4px 对大字号首字符截断——'Invoice'→'nvoice'）
 _UNCLIP_MARGIN_MIN = 4  # px 外扩下限（小字号的官方近似）
 _UNCLIP_MARGIN_MAX = 10  # px 外扩上限（防止大框过度外扩引入相邻行串扰）
 _DESKEW_MIN_ANGLE = 0.3  # 小于此角度不旋转（双三次插值引入的模糊大于收益）
@@ -66,7 +66,7 @@ def _download(url: str, target: Path) -> None:
 
     logger.info("downloading %s -> %s", url, target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    # 原子落盘（list.md 中-17）：先写 .part 再 rename——断连留下的半截文件
+    # 原子落盘（全库核对一 中-17）：先写 .part 再 rename——断连留下的半截文件
     # 不会再因"存在且非空"被永久当作有效模型
     partial = target.with_suffix(target.suffix + ".part")
     try:
@@ -109,7 +109,7 @@ class PPocrv6OCR:
         if not path.exists() or path.stat().st_size == 0:
             source = url or (_HF_BASE.format(kind="det" if "det" in name else "rec"))
             _download(source, path)
-            # TOFU 固定指纹（list.md 中-17）：首次成功下载即记录哈希，后续加载校验
+            # TOFU 固定指纹（全库核对一 中-17）：首次成功下载即记录哈希，后续加载校验
             try:
                 sidecar.write_text(_sha256_of(path), encoding="utf-8")
             except OSError:

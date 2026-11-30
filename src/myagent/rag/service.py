@@ -64,7 +64,7 @@ class KnowledgeService:
 
             def _build(idx: BM25Index = index, rows: list[StoredChunk] = chunks) -> None:
                 for chunk in rows:
-                    idx.add(chunk.id, chunk.text)  # jieba 分词是 CPU 密集（list.md 低-32）
+                    idx.add(chunk.id, chunk.text)  # jieba 分词是 CPU 密集（全库核对二 低-32）
 
             await _to_thread(_build)
             self._indexed.add(kb)
@@ -92,7 +92,7 @@ class KnowledgeService:
 
         只有索引先前已建立时才增量 add——首次建索引走 _ensure_* 的全量加载
         （此时新块已入库、随构建一起进来），无条件 add 会把新块的 df 翻倍
-        （list.md 高-8 伴生缺陷）。
+        （全库核对一 高-8 伴生缺陷）。
         """
         already_kb = kb in self._indexed
         index = await self._ensure_index(kb)
@@ -127,7 +127,7 @@ class KnowledgeService:
         document_id = new_id("doc")
         # page_map：解析器产出的"清洗后文本偏移 → 页码"映射。纯文本/API 直传为 None；
         # ingest_bytes（文件上传）路径取到映射后透传进来，否则 PDF 页码引用恒为空
-        # （list.md 中-20：原实现硬编码 None，上传文件的引用全部丢页码）。
+        # （全库核对一 中-20：原实现硬编码 None，上传文件的引用全部丢页码）。
         chunks = chunk_with_metadata(text, size=chunk_size, overlap=chunk_overlap, title=title, page_map=page_map)
         vectors = await self.embedder.embed([c["text"] for c in chunks])
         stored = [
@@ -279,7 +279,7 @@ class KnowledgeService:
         if not query.strip():
             return []
         started = time.perf_counter()
-        # 词法腿用与检索范围一致的 BM25 索引（list.md 高-8：原实现从不传入，
+        # 词法腿用与检索范围一致的 BM25 索引（全库核对一 高-8：原实现从不传入，
         # retriever 落到空索引，BM25+向量融合的词法腿恒为空）
         bm25_index = await self._ensure_index(kb) if kb else await self._ensure_all_index()
         kbs = [kb] if kb else await self._all_kbs()
@@ -289,7 +289,7 @@ class KnowledgeService:
         if not chunks:
             return []
         query_vec = await self.embedder.embed_one(query)
-        # BM25 全库打分 + 余弦矩阵是 CPU 密集（AGENTS 约定走离载，list.md 低-32）
+        # BM25 全库打分 + 余弦矩阵是 CPU 密集（AGENTS 约定走离载，全库核对二 低-32）
         hits = await _to_thread(
             functools.partial(self.retriever.search, query, chunks, query_vec, top_k=max(top_k, 8), bm25=bm25_index)
         )
@@ -357,7 +357,7 @@ class KnowledgeService:
                     chunks.append(chunk)
         if hasattr(self.store, "recreate_collection_for_dim"):
             # Qdrant 类存储：集合维度固定且**全库共享一个集合**——recreate 删的是
-            # 整个集合，物理上影响所有 KB（list.md 高-7：原实现只回填选中 KB 的
+            # 整个集合，物理上影响所有 KB（全库核对二 高-7：原实现只回填选中 KB 的
             # 失配块，未选中 KB 的向量连同选中 KB 的已匹配块一起被静默清空，检索
             # 只剩 BM25 腿）。因此重建分支不受 kb 过滤限制：取全库全部块（必须在
             # recreate 之前——重建后旧点已不可读），凡维度不匹配当前模型的块一律
@@ -434,7 +434,7 @@ def build_knowledge(
     """Assemble the service from Settings (SQLite store under data_dir).
 
     ``metrics``：装配方传入的 Metrics——检索延迟/检索计数指标此前在生产装配下
-    永不产生（list.md 低-4：KnowledgeService 构造时拿不到 metrics）。
+    永不产生（全库核对一 低-4：KnowledgeService 构造时拿不到 metrics）。
     """
     store = build_vector_store(settings)
     reranker = LLMReranker(llm) if (llm is not None and settings.rerank.enabled) else None

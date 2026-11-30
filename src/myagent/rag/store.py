@@ -63,7 +63,7 @@ class VectorStore:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
-        # 共享连接的写操作互斥（list.md 中-14）：execute 与 commit 两步无锁时，
+        # 共享连接的写操作互斥（全库核对二 中-14）：execute 与 commit 两步无锁时，
         # A 线程的隐式事务会被 B 线程的 commit 提前收掉——"cannot commit - no
         # transaction is active" 随机崩溃（并发入库实测复现）。
         self._write_lock = threading.Lock()
@@ -93,7 +93,7 @@ class VectorStore:
             """
         )
         self._conn.execute("PRAGMA foreign_keys = ON")
-        # WAL + busy_timeout 对齐主库配置（list.md 低-25）：knowledge.db 原为
+        # WAL + busy_timeout 对齐主库配置（全库核对二 低-25）：knowledge.db 原为
         # journal_mode=delete，服务运行中并行跑离线脚本即 database is locked。
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")

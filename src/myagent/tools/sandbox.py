@@ -6,7 +6,7 @@ Threat model and mitigations (the model writes the code, so treat it as hostile)
 * **per-session working directory** – sessions cannot read each other's files;
 * **filesystem jail** – mount namespace + tmpfs root + bind mirrors: host paths
   (repo ``.env``, databases, other directories) are invisible to sandbox code,
-  system dirs are mounted read-only (list.md 高-2; degrades to net-only when
+  system dirs are mounted read-only (全库核对一 高-2; degrades to net-only when
   the kernel lacks userns/mountns and warns);
 * **network namespace** – unshare-based egress block, incl. loopback/metadata;
 * **resource limits** via ``resource.setrlimit`` in the child (CPU seconds, address
@@ -50,7 +50,7 @@ resource.setrlimit(resource.RLIMIT_CPU, ({cpu}, {cpu} + 1))
 resource.setrlimit(resource.RLIMIT_AS, ({mem}, {mem}))
 resource.setrlimit(resource.RLIMIT_FSIZE, ({fsize}, {fsize}))
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-# pidns 的 1 号进程不会收到无 handler 的默认信号（list.md 高-2 引入 -p 后）——
+# pidns 的 1 号进程不会收到无 handler 的默认信号（全库核对一 高-2 引入 -p 后）——
 # 显式安装 SIGXCPU handler 才能在软限制处及时退出；恶意代码改挂 SIG_IGN 的
 # 兜底是硬限制在 cpu+1s 的 SIGKILL，CPU 依然有界。
 import signal as _sg
@@ -175,7 +175,7 @@ def _unshare_path() -> str | None:
     return _UNSHARE_PATH or None
 
 
-# 文件系统监狱（list.md 高-2）：挂载命名空间内以 tmpfs 为根，只读绑定系统目录
+# 文件系统监狱（全库核对一 高-2）：挂载命名空间内以 tmpfs 为根，只读绑定系统目录
 # （/usr /lib /lib64 /bin /etc），venv 与工作区按**原绝对路径**镜像（pivot_root 后
 # 绝对路径不变，脚本与 venv 无需改写）。宿主其余路径（仓库 .env、数据库、
 # 其他目录）不在挂载表里 → 对沙箱代码彻底不可见。占位符用 replace 而非
@@ -183,7 +183,7 @@ def _unshare_path() -> str | None:
 _JAIL_BOOTSTRAP = """\
 set -eu
 mount --make-rprivate /
-# mktemp 保证唯一（list.md 低-32）：pidns 下 $$ 恒为 1，固定名让并发 jail 共享
+# mktemp 保证唯一（全库核对二 低-32）：pidns 下 $$ 恒为 1，固定名让并发 jail 共享
 # 同一目录——先结束方 umount+rm 后并发方 chroot 失败（fail-closed 但白丢一次执行）
 J=$(mktemp -d /tmp/.myagent-jail-XXXXXX)
 cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J"; }
@@ -196,7 +196,7 @@ mount -t tmpfs tmpfs "$J/tmp"
 mount -t tmpfs tmpfs "$J/dev/shm"
 mount -t tmpfs tmpfs "$J/run"
 chmod 1777 "$J/tmp" "$J/dev/shm" || true
-# 系统目录与 venv 一律只读绑定（list.md 高-2：可写 bind = 沙箱代码可写真实
+# 系统目录与 venv 一律只读绑定（全库核对二 高-2：可写 bind = 沙箱代码可写真实
 # venv 的 site-packages——塞一个 .pth 即宿主持久化代码执行）。ro 绑定失败时
 # 跳过该目录：宁缺勿滥，绝不回退到可写绑定。
 mount --bind -o ro /usr "$J/usr" 2>/dev/null || true
@@ -205,7 +205,7 @@ mount --bind -o ro /lib64 "$J/lib64" 2>/dev/null || true
 mount --bind -o ro /bin "$J/bin" 2>/dev/null || true
 mount --bind -o ro /etc "$J/etc" 2>/dev/null || true
 # /proc 由 unshare --mount-proc 在新 pidns 挂载（只见监狱内进程）——bind 进监狱，
-# 子侧 atexit 的后代清理才能工作（list.md 高-2：宿主进程列表同样不可见）
+# 子侧 atexit 的后代清理才能工作（全库核对一 高-2：宿主进程列表同样不可见）
 mount --bind /proc "$J/proc"
 mkdir -p "$J@VENV@" "$J@WORKSPACE@"
 mount --bind -o ro "@VENV@" "$J@VENV@"
@@ -214,7 +214,7 @@ touch "$J/dev/null" "$J/dev/urandom" "$J/dev/zero"
 mount --bind /dev/null "$J/dev/null"
 mount --bind /dev/urandom "$J/dev/urandom"
 mount --bind /dev/zero "$J/dev/zero"
-# pivot_root 替代 chroot（list.md 高-1：经典 double-chroot 逃逸——CAP_SYS_CHROOT
+# pivot_root 替代 chroot（全库核对二 高-1：经典 double-chroot 逃逸——CAP_SYS_CHROOT
 # 在 unshare -r 的命名空间里始终可用，chroot 子目录后 cwd 位于新根之外，向上爬
 # ".." 即回到宿主挂载树）。pivot_root 把 tmpfs 提升为本命名空间的**根挂载**并把
 # 旧根挪到 /.old_root 立即卸载：此后向上爬到 tmpfs 根的 ".." 在根挂载处被内核
@@ -366,7 +366,7 @@ def run_python(
     ``isolate_net``（审计 P1-2）：``auto`` —— 有可用 unshare 时在独立网络命名空间
     运行（沙箱代码无法外联，包括 127.0.0.1/云元数据），不可用则降级直跑；
     ``on`` —— 强制隔离，unshare 不可用即报错；``off`` —— 不隔离（旧行为）。
-    ``isolate_fs``（list.md 高-2）：``auto`` —— 挂载命名空间 + tmpfs 根 + bind 镜像
+    ``isolate_fs``（全库核对一 高-2）：``auto`` —— 挂载命名空间 + tmpfs 根 + bind 镜像
     的文件系统监狱，宿主任意路径不可见，自检失败降级为仅网络隔离；``on`` 强制；
     ``off`` 仅网络隔离。
     """

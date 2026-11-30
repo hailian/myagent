@@ -120,7 +120,7 @@ export interface EvalReport {
   }[];
 }
 
-/** 读取 API key：默认存 sessionStorage（关标签页即清除，list.md 中-24），
+/** 读取 API key：默认存 sessionStorage（关标签页即清除，全库核对一 中-24），
  * 勾选"记住"才落 localStorage。两处都读以兼容旧数据。 */
 export function readApiKey(): string {
   return sessionStorage.getItem("myagent.apiKey") || localStorage.getItem("myagent.apiKey") || "";

@@ -72,7 +72,7 @@ def _clean(text: str) -> str:
 
 
 def _clean_page(text: str) -> str:
-    """单页清洗（list.md 中-13）：实体/换行规整逐页进行，page_map 偏移才能与
+    """单页清洗（全库核对二 中-13）：实体/换行规整逐页进行，page_map 偏移才能与
     清洗后的文本对齐——原实现在整篇 join 后统一 _clean，实体解码与空白收缩
     使页界随清洗漂移（每处 1-5 字符、跨页累积）。"""
     text = html.unescape(text)

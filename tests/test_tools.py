@@ -215,7 +215,7 @@ async def test_http_tool_round_trip(settings):
             httpx,
             "AsyncClient",
             # 注入的 fake transport 始终覆盖——http 工具在可解析场景会传钉住解析的
-            # transport（list.md 中-8），round-trip 测试只关心请求/响应转换
+            # transport（全库核对二 中-8），round-trip 测试只关心请求/响应转换
             lambda **kw: original(transport=transport, **{k: v for k, v in kw.items() if k != "transport"}),
         )
     monkeypatch.setattr(builtin, "check_host", lambda host, allowed=(): None)
@@ -427,7 +427,7 @@ def _fs_jail_ready() -> bool:
 
 
 async def test_sandbox_fs_jail_hides_host_paths(settings, tmp_path: Path):
-    """文件系统监狱（list.md 高-2）：宿主任意路径（含仓库 .env 类敏感文件）不可见，
+    """文件系统监狱（全库核对一 高-2）：宿主任意路径（含仓库 .env 类敏感文件）不可见，
     工作区可读写、数据栈可用。auto 默认即启用。"""
     if sandbox._unshare_path() is None:  # noqa: SLF001 - 探测函数供测试复用
         pytest.skip("unshare/user namespaces 不可用")
@@ -459,7 +459,7 @@ async def test_sandbox_fs_jail_hides_host_paths(settings, tmp_path: Path):
 
 
 async def test_sandbox_fs_jail_blocks_double_chroot_escape(settings, tmp_path: Path):
-    """list.md 高-1：pivot_root 后经典 double-chroot 逃逸失效——chroot 子目录再向上爬
+    """全库核对二 高-1：pivot_root 后经典 double-chroot 逃逸失效——chroot 子目录再向上爬
     回不到宿主挂载树（tmpfs 已是命名空间根挂载），宿主标记文件不可见。"""
     if sandbox._unshare_path() is None:  # noqa: SLF001 - 探测函数供测试复用
         pytest.skip("unshare/user namespaces 不可用")
@@ -492,7 +492,7 @@ async def test_sandbox_fs_jail_blocks_double_chroot_escape(settings, tmp_path: P
 
 
 async def test_sandbox_fs_jail_venv_and_system_dirs_readonly(settings, tmp_path: Path):
-    """list.md 高-2：venv 与系统目录只读绑定——沙箱代码写 site-packages 必须失败，
+    """全库核对二 高-2：venv 与系统目录只读绑定——沙箱代码写 site-packages 必须失败，
     宿主侧不出现任何写入痕迹。"""
     if sandbox._unshare_path() is None:  # noqa: SLF001 - 探测函数供测试复用
         pytest.skip("unshare/user namespaces 不可用")

@@ -97,7 +97,7 @@ class ScriptedLLM(BaseLLM):
         self.on_exhausted = on_exhausted
         # tool_call id 偏移：DemoLLM 每个请求新建实例、游标都从 0 起——同一会话里
         # 多步工具调用的 id 全是 call_0_0，前端按 call_id 配对工具卡/审计关联全部错乱
-        # （list.md 中-16）。实例级递增偏移保证跨请求唯一。
+        # （全库核对一 中-16）。实例级递增偏移保证跨请求唯一。
         self.call_no_offset = call_no_offset
         self.calls: list[list[dict[str, Any]]] = []
         self.request_params: list[dict[str, Any]] = []
@@ -291,7 +291,7 @@ class DemoLLM(BaseLLM):
         self.calls: list[list[dict[str, Any]]] = []
         self.request_params: list[dict[str, Any]] = []
         # 每个请求新建内部 ScriptedLLM（游标恒从 0 起）——用实例级递增偏移保证
-        # 跨请求/跨步骤的 tool_call id 唯一（list.md 中-16）
+        # 跨请求/跨步骤的 tool_call id 唯一（全库核对一 中-16）
         self._call_seq = itertools.count(1)
 
     @staticmethod

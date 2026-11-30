@@ -53,7 +53,7 @@ describe("api 客户端", () => {
   });
 });
 
-// list.md 中-24：默认 sessionStorage、勾选"记住"才落 localStorage——readApiKey 两处都读
+// 全库核对一 中-24：默认 sessionStorage、勾选"记住"才落 localStorage——readApiKey 两处都读
 describe("readApiKey storage priority", () => {
   it("prefers sessionStorage over localStorage", () => {
     sessionStorage.setItem("myagent.apiKey", "session-key");

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { eventBelongsToCurrentSession } from "../lib/sessionScope";
 
-// list.md 中-26：流式进行中切换会话——旧流的 onEvent 写入前必须校验
+// 全库核对二 中-26：流式进行中切换会话——旧流的 onEvent 写入前必须校验
 // "仍是当前会话"，否则旧会话内容会串进新会话视图。
 describe("eventBelongsToCurrentSession", () => {
   it("会话 id 一致且流仍持有槽位时允许写入", () => {

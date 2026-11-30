@@ -387,7 +387,7 @@ class _CountingKnowledge:
 
 
 async def test_react_recalls_knowledge_once_per_run(settings):
-    """召回提升到循环外：两步 ReAct 只检索一次、citations 与 RETRIEVAL 事件不重复（list.md 高-1）。
+    """召回提升到循环外：两步 ReAct 只检索一次、citations 与 RETRIEVAL 事件不重复（全库核对一 高-1）。
 
     原实现把 memory/knowledge 召回放在 while 循环内——每步重复检索（可能含 LLM 重排），
     citations 逐步重复追加成 N 份。
@@ -409,7 +409,7 @@ async def test_react_recalls_knowledge_once_per_run(settings):
 
 
 async def test_knowledge_failure_is_logged_not_silent(settings, caplog):
-    """知识检索故障必须留痕：run 正常完成 + WARNING 日志（list.md 高-1，原裸 except 静默）。"""
+    """知识检索故障必须留痕：run 正常完成 + WARNING 日志（全库核对一 高-1，原裸 except 静默）。"""
     from myagent.core.agents.loops import logger as loops_logger
 
     class BrokenKnowledge:
@@ -430,7 +430,7 @@ async def test_knowledge_failure_is_logged_not_silent(settings, caplog):
 
 
 async def test_plan_execute_empty_progress_shows_placeholder(settings):
-    """空进度占位符"（无）"真实生效（list.md 高-1：原 `+ … or "（无）"` 因优先级恒不触发）。"""
+    """空进度占位符"（无）"真实生效（全库核对一 高-1：原 `+ … or "（无）"` 因优先级恒不触发）。"""
     runner, llm = make_kernel(
         [
             turn(content=PLAN_JSON),  # planner
@@ -453,7 +453,7 @@ async def test_plan_execute_empty_progress_shows_placeholder(settings):
 
 
 async def test_usage_estimate_carries_cost(settings):
-    """Provider 不回报 usage 时估算兜底也要计价，成本预算不至于恒 0（list.md 高-6 伴生）。"""
+    """Provider 不回报 usage 时估算兜底也要计价，成本预算不至于恒 0（全库核对一 高-6 伴生）。"""
     from myagent.core.llm.pricing import lookup_pricing
     from myagent.core.types import Usage
 
@@ -471,7 +471,7 @@ async def test_usage_estimate_carries_cost(settings):
 
 
 async def test_terminal_persist_includes_events_atomically(settings):
-    """终态原子落库：completed 状态与 run.completed 事件同一笔写入（list.md 高-5）。
+    """终态原子落库：completed 状态与 run.completed 事件同一笔写入（全库核对一 高-5）。
 
     原实现先落状态、事件等记忆抽取/缓存完成后再落——轮询客户端（examples/CLI
     demo）看到 completed 即退出并 aclose()，收尾任务被取消，事件永久丢失。
@@ -504,7 +504,7 @@ async def test_terminal_persist_includes_events_atomically(settings):
 
 
 async def test_overlapping_runs_do_not_erase_each_other(settings):
-    """同会话并发 run 收尾按消息 id 合并，互不覆盖（list.md 高-7）。
+    """同会话并发 run 收尾按消息 id 合并，互不覆盖（全库核对一 高-7）。
 
     原实现用各自 state 快照整体替换会话历史：A 收尾抹掉 B 的消息、B 收尾再抹掉 A 的。
     """
@@ -556,7 +556,7 @@ async def _wait_parked(runner, run_id: str, timeout_s: float = 5.0):
 
 
 async def test_double_approval_executes_dangerous_tool_once(settings):
-    """审批原子认领（list.md 高-3）：并发/重复审批只有一个生效，危险工具只执行一次。
+    """审批原子认领（全库核对一 高-3）：并发/重复审批只有一个生效，危险工具只执行一次。
 
     原实现在内存改状态、工具执行之后才落库——两个并发审批请求都能通过
     waiting_approval 检查，退款会执行两次。
@@ -595,7 +595,7 @@ async def test_double_approval_executes_dangerous_tool_once(settings):
 
 
 async def test_parked_cancel_claims_atomically(settings):
-    """停车取消原子认领（list.md 高-3）：重复取消第二次返回 False；取消后 run 为终态。"""
+    """停车取消原子认领（全库核对一 高-3）：重复取消第二次返回 False；取消后 run 为终态。"""
     runner, llm = make_kernel(
         [turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]), turn(content="好。")],
         settings,
@@ -612,7 +612,7 @@ async def test_parked_cancel_claims_atomically(settings):
 
 
 async def test_parked_cancel_pushes_terminal_event_to_subscribers(settings):
-    """停车取消必须把 run.cancelled 推给在等的 SSE 订阅者（list.md 中-12）。
+    """停车取消必须把 run.cancelled 推给在等的 SSE 订阅者（全库核对一 中-12）。
 
     原 _cancel_parked 的新 emitter 无任何 sink——订阅者只能等 600s 空闲超时才断。
     """
@@ -639,7 +639,7 @@ async def test_parked_cancel_pushes_terminal_event_to_subscribers(settings):
 
 
 async def test_context_summary_reused_while_window_unchanged():
-    """滚动摘要复用（list.md 中-14/中-15）：ReAct 每步 build 且每步追加消息，
+    """滚动摘要复用（全库核对二 中-14/中-15）：ReAct 每步 build 且每步追加消息，
     prior 精确匹配永不命中——改为前缀匹配：窗口未变零调用；小增量复用摘要、
     增量消息保留原文（零调用零丢失）；大增量才重新生成。"""
     calls: list[int] = []
@@ -709,7 +709,7 @@ async def test_plan_execute_runs_steps_and_synthesizes(settings):
 
 
 async def test_plan_loop_respects_max_steps_budget(settings):
-    """计划循环消费步数预算（list.md 中-21）：max_steps 必须约束 plan_execute。
+    """计划循环消费步数预算（全库核对一 中-21）：max_steps 必须约束 plan_execute。
 
     原实现从不调用 budget.next_step，budget.steps 恒 0——计划循环的步数只受
     提示词约束，最多 12 步 × 每步迭代全部跑完。
@@ -788,7 +788,7 @@ async def test_supervisor_hands_off_and_integrates(settings):
     assert run.handoffs and run.handoffs[0]["to"] == "kb_qa"
     assert EventType.HANDOFF.value in [e.type for e in run.events]
     assert "7 天" in run.output
-    # 转交指令必须送达子代理（list.md 中-11：原实现 instruction 只进事件，
+    # 转交指令必须送达子代理（全库核对一 中-11：原实现 instruction 只进事件，
     # 子代理直接回答原始问题）
     sub_call = llm.calls[1]
     assert "[主管指令] 查询退货政策" in " ".join(m["content"] for m in sub_call if m["role"] == "user")
@@ -987,7 +987,7 @@ def test_registry_defaults_cover_personas():
 
 
 async def test_approval_resume_carries_budget(settings):
-    """审批恢复续算预算（list.md 中-22）：停车前消耗的步数恢复后继续累计。
+    """审批恢复续算预算（全库核对一 中-22）：停车前消耗的步数恢复后继续累计。
 
     原实现恢复即新建 LoopBudget 归零——max_steps=1 的 run 停车一次、批准后
     还能再跑一步（实际消耗 2 步）；恢复续算后应按预算失败。
@@ -1016,7 +1016,7 @@ async def test_approval_resume_carries_budget(settings):
 
 
 async def test_approval_resume_keeps_original_principal(settings):
-    """恢复使用原发起者的 principal（list.md 中-22）：原实现硬编码 editor——
+    """恢复使用原发起者的 principal（全库核对一 中-22）：原实现硬编码 editor——
     任何角色发起的 run 被批准后都以 editor 权限继续。用 admin 发起构造可观察差异。"""
     from myagent.security.permissions import Principal
 

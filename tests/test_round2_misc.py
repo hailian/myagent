@@ -1,4 +1,4 @@
-"""第二轮审计修复杂项测试（list.md 中-20 / 低-21 / 低-32k），全部离线。"""
+"""第二轮审计修复杂项测试（全库核对二 中-20 / 低-21 / 低-32k），全部离线。"""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def _make_entry(query: str = "q", answer: str = "a", metadata: dict[str, Any] | 
 
 
 def test_redis_backend_stores_json_not_pickle():
-    """共享存储只落 JSON：pickle.loads 他人写入的字节即成反序列化攻击面（list.md 中-20）。"""
+    """共享存储只落 JSON：pickle.loads 他人写入的字节即成反序列化攻击面（全库核对二 中-20）。"""
     backend = _make_backend(_FakeRedis())
     backend.put("k1", _make_entry("退货政策", "7 天无理由", metadata={"agent": "cs", "subject": "alice"}))
     raw = backend._client.store["test:k1"]
@@ -75,7 +75,7 @@ def test_redis_backend_stores_json_not_pickle():
 
 
 def test_redis_backend_non_json_metadata_degrades_to_str():
-    """metadata 混入非 JSON 值时按字符串显式降级，写入不失败（list.md 中-20）。"""
+    """metadata 混入非 JSON 值时按字符串显式降级，写入不失败（全库核对二 中-20）。"""
     backend = _make_backend(_FakeRedis())
     backend.put("k2", _make_entry("q", "a", metadata={"tags": {"a", "b"}}))  # set 不可 JSON 序列化
     entry = backend.get("k2")
@@ -83,7 +83,7 @@ def test_redis_backend_non_json_metadata_degrades_to_str():
 
 
 def test_redis_backend_recovers_after_backoff(monkeypatch):
-    """Redis 异常 → 退避降级；时钟前拨 31s 后自动重试并恢复读写（list.md 中-20）。"""
+    """Redis 异常 → 退避降级；时钟前拨 31s 后自动重试并恢复读写（全库核对二 中-20）。"""
     import myagent.core.cache as cache_mod
 
     fake = _FakeRedis()
@@ -121,7 +121,7 @@ def _boom_shared_fastembed(model: str, cache_dir: str | None) -> Any:
 
 
 def test_fastembed_hf_endpoint_restored_on_load_failure(monkeypatch):
-    """加载抛错也必须恢复 HF_ENDPOINT：否则进程内后续 HuggingFace 下载被永久导向镜像（list.md 低-21）。"""
+    """加载抛错也必须恢复 HF_ENDPOINT：否则进程内后续 HuggingFace 下载被永久导向镜像（全库核对二 低-21）。"""
     from myagent.core.llm import embeddings as emb_mod
     from myagent.errors import EmbeddingError
 
@@ -178,7 +178,7 @@ def _eval_run_stub(events: list[Any]) -> tuple[Any, Any]:
 
 def test_eval_tool_counting_ignores_unexecuted_tool_calls():
     """TOOL_CALL 在执行前全量发出：审批停车/被拒的调用无 TOOL_RESULT，
-    不得计入已执行工具（list.md 低-32k，与审计链口径一致）。"""
+    不得计入已执行工具（全库核对二 低-32k，与审计链口径一致）。"""
     from myagent.core.events import EventType
     from myagent.evals.metrics import score_case
 

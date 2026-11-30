@@ -5,7 +5,7 @@ import {
   RECOVERY_RETRY_DELAY_MS,
 } from "../lib/sseRecovery";
 
-// list.md 低-29：SSE 断线续播决策纯函数——中断后按 lastSeq 重放，
+// 全库核对二 低-29：SSE 断线续播决策纯函数——中断后按 lastSeq 重放，
 // 终态收尾 / 未终态有限次重试 / 无 runId 或超限上抛。
 describe("nextRecoveryPlan", () => {
   it("尚未重放过且有 runId：以 lastSeq 为 after_seq 立即重放", () => {

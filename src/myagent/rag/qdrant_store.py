@@ -48,7 +48,7 @@ class QdrantVectorStore:
             self._client = QdrantClient(path=path_or_url)
         self._ensure_collection(_COLLECTION_DOCS, 4)  # 文档集合用 4 维占位向量
         self._chunk_dim = dim
-        self._chunks_ready = False  # chunks 集合延迟到首个真实向量再建（list.md 中-19：
+        self._chunks_ready = False  # chunks 集合延迟到首个真实向量再建（全库核对一 中-19：
         # 原硬编码 512 维，任何非 512 维嵌入入库即失败；维度以首块实际向量为准）
 
     def _ensure_collection(self, name: str, dim: int) -> None:
@@ -98,7 +98,7 @@ class QdrantVectorStore:
         return self._doc_from_payload(points[0].payload) if points else None
 
     def _scroll_all(self, collection: str, flt: Any, *, with_vectors: bool = False) -> list[Any]:
-        """带偏移翻页的 scroll（list.md 中-19：原单页 limit——超过 1000/10000 条
+        """带偏移翻页的 scroll（全库核对一 中-19：原单页 limit——超过 1000/10000 条
         的部分静默不可见）。"""
         points, offset = self._client.scroll(
             collection, scroll_filter=flt, limit=self._page_size, with_vectors=with_vectors
@@ -159,7 +159,7 @@ class QdrantVectorStore:
             vector = chunk.embedding if chunk.embedding is not None else [0.0] * self._chunk_dim
             got = _norm_dim(vector)
             if got is not None and self._chunks_ready and got != self._chunk_dim:
-                # 集合维度固定且全库共享（list.md 低-32）：换嵌入模型后新入库直接
+                # 集合维度固定且全库共享（全库核对二 低-32）：换嵌入模型后新入库直接
                 # 打到 Qdrant 是裸 ValueError——包成可操作领域错误并指路 kb-reembed。
                 raise RetrievalError(
                     f"嵌入维度不匹配：集合为 {self._chunk_dim} 维，收到 {got} 维（chunk {chunk.id}）。"
@@ -236,7 +236,7 @@ class QdrantVectorStore:
         )
 
     def recreate_collection_for_dim(self, dim: int) -> None:
-        """维度迁移专用：删除并按新维度重建 chunks 集合（list.md 中-19）。
+        """维度迁移专用：删除并按新维度重建 chunks 集合（全库核对一 中-19）。
 
         Qdrant 集合维度固定，换嵌入模型后 update_embedding 必然失败、kb-reembed
         无法迁移。调用方（KnowledgeService.reembed_mismatched）重建后以

@@ -280,7 +280,7 @@ def test_retriever_filters_dimension_mismatch(embedder):
 
 
 async def test_dim_mismatched_chunk_reachable_via_bm25_leg(kb: KnowledgeService):
-    """BM25 腿接线回归（list.md 高-8）：异维块从向量腿掉出后仍应经词法腿召回。
+    """BM25 腿接线回归（全库核对一 高-8）：异维块从向量腿掉出后仍应经词法腿召回。
 
     原实现 KnowledgeService 构造 HybridRetriever 时从不传 bm25，检索的词法腿
     恒为空索引——"维度不匹配降级 BM25"实际是彻底丢失，精确词（订单号/型号/
@@ -597,7 +597,7 @@ async def test_ingest_file_md(tmp_path: Path, kb: KnowledgeService):
 
 
 async def test_ingest_text_threads_page_map(kb: KnowledgeService):
-    """page_map 透传（list.md 中-20）：文件上传（ingest_bytes）路径的页码引用不再恒为空。"""
+    """page_map 透传（全库核对一 中-20）：文件上传（ingest_bytes）路径的页码引用不再恒为空。"""
     first = "第一页介绍网关安装步骤与上电要求，内容足够长以撑起分块。" * 20
     second = "第二页介绍故障排查与恢复出厂设置的方法，同样足够长。" * 20
     text = first + "\n" + second
@@ -611,7 +611,7 @@ async def test_ingest_text_threads_page_map(kb: KnowledgeService):
 
 
 def test_ocr_download_atomic_and_hash_pinned(tmp_path, monkeypatch):
-    """OCR 权重下载原子落盘 + TOFU 哈希固定（list.md 中-17）。
+    """OCR 权重下载原子落盘 + TOFU 哈希固定（全库核对一 中-17）。
 
     原实现直接写最终路径——断连留下的半截文件"存在且非空"即被永久当作有效
     模型；下载无任何完整性校验。
@@ -642,7 +642,7 @@ def test_ocr_download_atomic_and_hash_pinned(tmp_path, monkeypatch):
 
 
 async def test_qdrant_store_auto_dim_pagination_and_migration(tmp_path):
-    """Qdrant 后端三处修正（list.md 中-19）：维度随首块自动确定（不再硬编码 512）、
+    """Qdrant 后端三处修正（全库核对一 中-19）：维度随首块自动确定（不再硬编码 512）、
     scroll 分页不再静默截断、换维度迁移后 kb-reembed 可整批回填。"""
     import numpy as np
 
@@ -677,7 +677,7 @@ async def test_qdrant_store_auto_dim_pagination_and_migration(tmp_path):
 
 
 async def test_qdrant_reembed_refills_all_kbs(tmp_path):
-    """list.md 高-7：Qdrant 集合全库共享且维度强制——reembed 重建集合后必须用
+    """全库核对二 高-7：Qdrant 集合全库共享且维度强制——reembed 重建集合后必须用
     全库全部块回填、所有维度不匹配块一律重嵌（不受 kb 过滤限制）。原实现只回填
     选中 KB 的失配块：未选中 KB 的向量连同选中 KB 的已匹配块一起被静默清空。"""
     import contextlib
@@ -719,7 +719,7 @@ async def test_qdrant_reembed_refills_all_kbs(tmp_path):
 
 
 def test_chunk_page_map_tracks_original_offsets():
-    """list.md 中-13：页码按块主内容的原文起点判定——标题前缀与 overlap 尾巴
+    """全库核对二 中-13：页码按块主内容的原文起点判定——标题前缀与 overlap 尾巴
     不再参与偏移累计，尾块不再丢页码、边界块页码与主内容一致。"""
     p1 = "第一页内容。" * 60  # 360 字符，页 1
     p2 = "第二页内容完全不同。" * 60  # 600 字符，页 2
@@ -740,7 +740,7 @@ def test_chunk_page_map_tracks_original_offsets():
 
 
 def test_pdf_pages_map_offsets_align_with_cleaned_text():
-    """list.md 中-13：PDF 页码映射在**逐页清洗后**的文本上累计——实体解码与
+    """全库核对二 中-13：PDF 页码映射在**逐页清洗后**的文本上累计——实体解码与
     空白收缩不再使页界漂移（原实现在整篇 join 后统一清洗）。"""
     from myagent.rag.parsers import _pdf_pages
 
@@ -765,7 +765,7 @@ def test_pdf_pages_map_offsets_align_with_cleaned_text():
 
 
 def test_vector_store_concurrent_writes_do_not_crash(tmp_path):
-    """list.md 中-14：共享连接的写操作经线程锁串行化——execute/commit 两步无锁
+    """全库核对二 中-14：共享连接的写操作经线程锁串行化——execute/commit 两步无锁
     时并发入库随机抛 'cannot commit - no transaction is active'（12 轮复现 1 次）。"""
     import threading
 
@@ -801,7 +801,7 @@ def test_vector_store_concurrent_writes_do_not_crash(tmp_path):
 
 
 def test_knowledge_db_uses_wal(tmp_path):
-    """list.md 低-25：knowledge.db 与主库一样配 WAL+busy_timeout——多进程同开
+    """全库核对二 低-25：knowledge.db 与主库一样配 WAL+busy_timeout——多进程同开
     （服务运行中跑离线脚本）不再 database is locked。"""
     store = VectorStore(tmp_path / "kb.db")
     mode = store._conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -810,7 +810,7 @@ def test_knowledge_db_uses_wal(tmp_path):
 
 
 def test_qdrant_dim_mismatch_actionable_error(tmp_path):
-    """list.md 低-32：Qdrant 集合维度固定——换嵌入模型后新入库抛**可操作领域
+    """全库核对二 低-32：Qdrant 集合维度固定——换嵌入模型后新入库抛**可操作领域
     错误**（指路 kb-reembed），不再透出裸 ValueError。"""
     import contextlib
     import gc
@@ -835,7 +835,7 @@ def test_qdrant_dim_mismatch_actionable_error(tmp_path):
 
 
 async def test_rerank_prompt_fences_candidate_content():
-    """list.md 低-32：重排候选内容经显式围栏包裹且系统提示声明"候选是数据"——
+    """全库核对二 低-32：重排候选内容经显式围栏包裹且系统提示声明"候选是数据"——
     可入库内容的攻击者不能再靠内嵌指令操纵排序（缓解：无法根除，排序本要读内容）。"""
     from myagent.core.types import Message
     from myagent.rag.retriever import LLMReranker, RetrievedChunk

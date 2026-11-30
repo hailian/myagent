@@ -212,7 +212,7 @@ class OpenAICompatLLM(BaseLLM):
             async for chunk in source:
                 chunk_usage = None
                 if chunk.usage:
-                    # 流式同样计价（list.md 高-6：Usage.from_openai 只填 token 不填 cost，
+                    # 流式同样计价（全库核对一 高-6：Usage.from_openai 只填 token 不填 cost，
                     # 原实现成本预算对真实流式路径恒为 0）
                     chunk_usage = Usage.from_openai(chunk.usage)
                     chunk_usage.cost = self.cost(chunk_usage)

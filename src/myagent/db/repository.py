@@ -118,7 +118,7 @@ class DatabaseStore(SessionStore):
                 overlaps = len(existing_ids)
                 # 前缀行也可能被原地修改（同 id 重写 content/metadata）：逐行
                 # 比对内容，变了执行 UPDATE——原实现只看 id，改写静默不落库
-                # （list.md 低-32c）。
+                # （全库核对二 低-32c）。
                 for row, message in zip(existing, record.messages[:overlaps], strict=False):
                     metadata_json = json.dumps(message.metadata, ensure_ascii=False, default=str)
                     if row.content == message.content and (row.metadata_json or "{}") == metadata_json:
@@ -169,7 +169,7 @@ class DatabaseStore(SessionStore):
             for event in run.events:
                 if event.seq <= stored_max:
                     continue
-                # TOOL_CALL 参数与审计同口径脱敏（list.md 低-19）：run_events 落库
+                # TOOL_CALL 参数与审计同口径脱敏（全库核对二 低-19）：run_events 落库
                 # 与 GET /runs/{id}/events 回放均不带明文凭证。
                 data = redact_mapping(event.data) if event.type == EventType.TOOL_CALL.value else event.data
                 session.add(
@@ -185,7 +185,7 @@ class DatabaseStore(SessionStore):
             await session.commit()
 
     async def transition_run_status(self, run_id: str, from_status: str, to_status: str) -> bool:
-        """条件状态迁移（原子，list.md 高-3）：仅当当前状态匹配时更新，返回是否成功。
+        """条件状态迁移（原子，全库核对一 高-3）：仅当当前状态匹配时更新，返回是否成功。
 
         审批认领（waiting_approval → running）与停车取消（→ cancelled）用它做
         互斥：原实现的状态检查在内存、落库在工具执行之后，两个并发审批都能
