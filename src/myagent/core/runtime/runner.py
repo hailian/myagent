@@ -212,6 +212,10 @@ class AgentRunner:
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         # run → 发起者 principal（恢复时取回；终态随 done_callback 清理）
         self._principals: dict[str, Principal] = {}
+        # 会话持久化互斥（list.md 中-11）：_persist_session 的"读库→合并→写回"
+        # 三步无锁时，同会话并发 run 的收尾互相踩——后写者读到旧基线、按前缀不
+        # 符走全量重写，先写者的尾部消息被静默抹掉。每会话一把 asyncio.Lock。
+        self._session_locks: dict[str, asyncio.Lock] = {}
         # services.registry carries the approval policy so tool gating matches.
         self.services.registry.approval_policy = approval_policy
 
@@ -383,22 +387,26 @@ class AgentRunner:
         时与原行为完全一致，有并发时互不覆盖（顺序可能交错但不丢数据）。
         scratchpad 一并落库——plan_execute/supervisor 的恢复快照随会话持久化
         （list.md 高-5），审批恢复跨进程也有效。
+        "读库→合并→写回"三步经每会话锁串行化（list.md 中-11）——无锁时后写者
+        读到旧基线、按前缀不符回退全量重写，先写者的尾部消息被静默抹掉。
         """
-        try:
-            fresh = await self.store.get_session(session.id)
-        except Exception:  # noqa: BLE001 - 存储不可用时退回原行为，由 save_session 报错
-            fresh = None
-        if fresh is not None:
-            known = {m.id for m in fresh.messages}
-            merged = list(fresh.messages)
-            for message in state.messages:
-                if message.id not in known:
-                    merged.append(message)
-            session.messages = merged
-        else:
-            session.messages = list(state.messages)
-        session.scratchpad = state.scratchpad
-        await self.store.save_session(session)
+        lock = self._session_locks.setdefault(session.id, asyncio.Lock())
+        async with lock:
+            try:
+                fresh = await self.store.get_session(session.id)
+            except Exception:  # noqa: BLE001 - 存储不可用时退回原行为，由 save_session 报错
+                fresh = None
+            if fresh is not None:
+                known = {m.id for m in fresh.messages}
+                merged = list(fresh.messages)
+                for message in state.messages:
+                    if message.id not in known:
+                        merged.append(message)
+                session.messages = merged
+            else:
+                session.messages = list(state.messages)
+            session.scratchpad = state.scratchpad
+            await self.store.save_session(session)
 
     async def _execute(
         self, run: RunRecord, session: SessionRecord, loop: Any, spec: AgentSpec, principal: Principal, content: str

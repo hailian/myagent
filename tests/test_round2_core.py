@@ -181,3 +181,43 @@ async def test_finalization_failure_fails_run_visibly(settings, monkeypatch):
     assert "db down" in (run.error or "")
     types = [e.type for e in run.events]
     assert EventType.RUN_FAILED.value in types, "必须发出 run.failed 终态事件"
+
+
+class _SlowSessionStore:
+    """get/save 之间留真实挂起点的仓储包装——给读-合并-写竞态一个确定性窗口。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):  # noqa: ANN204
+        return getattr(self._inner, name)
+
+    async def get_session(self, session_id):
+        await asyncio.sleep(0.01)
+        return await self._inner.get_session(session_id)
+
+    async def save_session(self, session):
+        await asyncio.sleep(0.01)
+        return await self._inner.save_session(session)
+
+
+async def test_concurrent_persist_merges_without_loss(settings):
+    """list.md 中-11：并发收尾的"读库→合并→写回"经每会话锁串行化——两个 run
+    各自的尾部消息都存活（无锁时后写者按前缀不符全量重写，先写者被抹掉）。"""
+    from myagent.core.agents.loops import ConversationState
+    from myagent.core.types import Message, Role, user_message
+
+    runner, _llm = make_kernel([turn(content="x")], settings, specs=[REACT_SPEC])
+    runner.store = _SlowSessionStore(runner.store)
+    session = await runner.create_session("alice", "cs")
+    base = await runner.store.get_session(session.id)
+    state_a = ConversationState(
+        messages=[*base.messages, user_message("A 的问题", id="a_user"), Message(role=Role.ASSISTANT, content="A 的回答", id="a_ans")]
+    )
+    state_b = ConversationState(
+        messages=[*base.messages, user_message("B 的问题", id="b_user"), Message(role=Role.ASSISTANT, content="B 的回答", id="b_ans")]
+    )
+    await asyncio.gather(runner._persist_session(session, state_a), runner._persist_session(session, state_b))
+    stored = await runner.store.get_session(session.id)
+    contents = [m.content for m in stored.messages]
+    assert "A 的回答" in contents and "B 的回答" in contents, f"并发收尾丢消息：{contents}"
