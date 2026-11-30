@@ -218,7 +218,8 @@ async def test_http_tool_round_trip(settings):
             # transport（全库核对二 中-8），round-trip 测试只关心请求/响应转换
             lambda **kw: original(transport=transport, **{k: v for k, v in kw.items() if k != "transport"}),
         )
-    monkeypatch.setattr(builtin, "check_host", lambda host, allowed=(): None)
+    # 解析钉住路径（高-1 后校验+钉住同源）返回公网地址；MockTransport 覆盖真实连接
+    monkeypatch.setattr(builtin, "_resolve", lambda host: ["93.184.216.34"])
     try:
         ctx = _ctx(settings)
         result = await builtin.http_request.run(

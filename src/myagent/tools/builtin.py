@@ -185,14 +185,37 @@ def check_host(host: str, allowed_hosts: list[str] | tuple[str, ...] = ()) -> No
     """Reject hosts that resolve to private/reserved ranges unless explicitly allowed."""
     if any(host == rule or host.endswith(f".{rule}") for rule in allowed_hosts):
         return
+    _check_addresses(host, _resolve_or_raise(host))
+
+
+def _resolve_or_raise(host: str) -> list[str]:
     try:
-        addresses = _resolve(host)
+        return _resolve(host)
     except (socket.gaierror, OSError) as exc:
         raise ValueError(f"cannot resolve host '{host}'") from exc
+
+
+def _check_addresses(host: str, addresses: list[str]) -> None:
     for address in addresses:
         ip = ipaddress.ip_address(address)
         if _is_private(ip):
             raise PermissionError(f"host '{host}' resolves to a non-public address ({ip}); blocked to prevent SSRF")
+
+
+def _resolve_pinned(host: str, allowed_hosts: tuple[str, ...]) -> str | None:
+    """解析一次：私网校验与连接钉住落在**同一份**解析结果上（全库核对四 高-1）。
+
+    原实现 check_host 校验解析#1 后又独立解析#2 并直接钉住其首址——TTL-0 DNS
+    rebinding 可在两次解析之间切换应答，钉进 TCP 连接的地址从未过私网检查。
+    现在同一份解析先校验全部地址、再把首址钉进 connect，「校验过的解析直接钉进
+    连接」的承诺真正成立。允许清单内的内部 API 返回 None 走系统解析（管理员
+    显式信任，可能有私有 DNS 语义）；不可解析交给 httpx2 自然失败。
+    """
+    if any(host == rule or host.endswith(f".{rule}") for rule in allowed_hosts):
+        return None
+    addresses = _resolve_or_raise(host)
+    _check_addresses(host, addresses)
+    return addresses[0] if addresses else None
 
 
 def _split_url(url: str) -> httpx2.URL:
@@ -244,17 +267,7 @@ async def http_request(
     truncated = False
     # 每跳独立 client：钉住解析的 backend 只对该跳的目标有效
     for _hop in range(4):  # manual redirects so every hop is re-checked
-        await asyncio.to_thread(check_host, target.host, allowed)
-        pinned_ip: str | None = None
-        if target.host not in allowed:
-            # 校验过的解析结果直接钉进 connect（全库核对二 中-8）：连接不再二次
-            # 解析，DNS rebinding 的 TOCTOU 窗口关闭。允许清单内的内部 API 走
-            # 系统解析（管理员显式信任，可能有私有 DNS 语义）。
-            try:
-                resolved = await asyncio.to_thread(_resolve, target.host)
-                pinned_ip = resolved[0] if resolved else None
-            except ValueError:
-                pinned_ip = None  # 不可解析：交给 httpx2 自然失败
+        pinned_ip = await asyncio.to_thread(_resolve_pinned, target.host, tuple(allowed))
         async with (
             httpx2.AsyncClient(
                 timeout=timeout,

@@ -345,15 +345,13 @@ async def test_usage_counted_once_per_model_call(settings):
 
 
 async def test_http_tool_pins_validated_resolution(monkeypatch):
-    """全库核对二 中-8：SSRF rebinding 防护改为"校验过的解析钉进 connect"——
-    连接阶段不再二次解析，check_host 与连接之间的 TOCTOU 窗口关闭。
+    """全库核对二 中-8 + 全库核对四 高-1：校验与钉住同源后的解析次数契约。
 
-    实证方式：monkeypatch check_host 跳过前置校验后请求 localhost，统计
-    socket.getaddrinfo 对该主机的解析次数——钉住生效时恰为 1 次（只有工具
-    自己的解析；旧实现连接时 httpcore2 会第二次解析）。传输层对端复检
-    （_peer_addr_of）是独立防线且真实生效（全库核对三 中-12 改流式读取后，
-    stream 上下文里 server_addr 可取到，回环对端会被拦）——本测试聚焦钉住
-    语义，故将其置 None 隔离。"""
+    高-1 后「校验过的解析钉进 connect」由 `_resolve_pinned` 一次解析同时完成
+    （非 allowed 主机的钉住地址断言在 tests/test_round4_fixes.py 用计数器钉住）。
+    本测试改钉另一条真实路径：allowed 清单内主机不解析不钉住（零工具级解析），
+    连接由 httpcore2 用系统解析完成——对该主机 getaddrinfo 恰好 1 次。
+    """
     import asyncio
     import socket as _socket
 
@@ -370,11 +368,14 @@ async def test_http_tool_pins_validated_resolution(monkeypatch):
             writer.close()
 
     class _Tools:
-        http_allowed_hosts: list[str] = []
+        http_allowed_hosts: list[str] = ["localhost"]  # allowed 主机走系统解析（高-1 后 _resolve_pinned 早退）
         http_timeout = 5.0
 
+    class _Settings:
+        tools = _Tools()
+
     class _Services:
-        settings = None
+        settings = _Settings()  # http_request 经 settings.tools.http_allowed_hosts 取允许清单
         tools = _Tools()
 
     class _Ctx:
@@ -390,14 +391,12 @@ async def test_http_tool_pins_validated_resolution(monkeypatch):
         return real_gai(host, *args, **kwargs)
 
     monkeypatch.setattr(_socket, "getaddrinfo", counting_gai)
-    monkeypatch.setattr(builtin, "check_host", lambda host, allowed: None)
-    monkeypatch.setattr(builtin, "_peer_addr_of", lambda response: None)  # 对端复核独立成线，见 docstring
     try:
         result = await builtin.http_request.fn(f"http://localhost:{port}/", ctx=_Ctx())
         assert "HTTP 200" in result.output
-        host_resolves = [h for h in calls if h == "localhost"]
+        host_resolves = [h for h in calls if (h.decode() if isinstance(h, bytes) else h) == "localhost"]  # httpcore2 以 bytes 传入
         assert len(host_resolves) == 1, (
-            f"钉住后连接不应二次解析（旧实现 httpcore2 会再解析一次）：{calls}"
+            f"allowed 主机零工具级解析，连接系统解析恰好 1 次：{calls}"
         )
     finally:
         server.close()

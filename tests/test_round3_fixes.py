@@ -501,7 +501,7 @@ async def test_http_request_caps_response_bytes(settings, monkeypatch):
     original = httpx.AsyncClient
     mp = pytest.MonkeyPatch()
     mp.setattr(httpx, "AsyncClient", lambda **kw: original(transport=transport, **{k: v for k, v in kw.items() if k != "transport"}))
-    mp.setattr(builtin, "check_host", lambda host, allowed=(): None)
+    mp.setattr(builtin, "_resolve", lambda host: ["93.184.216.34"])  # 高-1 后校验+钉住同源，公网解析即可通过
     try:
         ctx = _r3_tool_ctx(settings)
         result = await builtin.http_request.run({"url": "https://big.example/blob", "max_chars": 4000}, ctx)
