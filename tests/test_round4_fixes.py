@@ -577,3 +577,65 @@ async def test_approval_required_event_redacted_on_persist(tmp_path):
     for event in loaded.events:
         if event.type in ("tool.call", "approval.required"):
             assert event.data["arguments"]["headers"]["Authorization"] != "Bearer sk-live-secret"
+
+
+# ───────────────────────── 中-11：分句正则不得切割点式标识符 ─────────────────────────
+
+
+def test_sentence_split_preserves_dotted_identifiers():
+    """修复前分句正则 lookbehind 含 `.` 且 `\\s*` 允许空匹配——长文本中
+    192.168.1.1 存为 "192.\\n168.\\n1.\\n1"，块文本偏离原文，点式标识符
+    （IP/版本号/日期）的嵌入、BM25 精确匹配与引用展示同时失效。"""
+    from myagent.rag.chunking import chunk_text
+
+    filler = "这是一段用于触发分句器的中文填充内容，句子较长且超过块大小限制。"
+    text = f"{filler * 12}网关地址是 192.168.1.1，版本号 2.4.1，发布日期 2024.01.02。{filler * 12}"
+    chunks = chunk_text(text, size=200, overlap=20)
+    joined = "\n".join(c.text for c in chunks)
+    assert "192.168.1.1" in joined, "IP 被分句正则切碎"
+    assert "2.4.1" in joined and "2024.01.02" in joined, "版本号/日期被切碎"
+    assert "192.\n168" not in joined
+    assert any(c.text.rstrip().endswith("。") for c in chunks), "中文句读切分不得失效"
+
+
+# ───────────────────────── 中-12：BM25Index 并发防护 ─────────────────────────
+
+
+def test_bm25_index_concurrent_add_and_search_is_safe():
+    """修复前 search 迭代 `_tf.items()` 与 add/remove 的变异无锁：并发时
+    RuntimeError（dictionary changed size）落 500，或 df 读改写竞争双计（IDF
+    系统性低估、重启前不自愈）。"""
+    import threading
+
+    from myagent.rag.retriever import BM25Index
+
+    index = BM25Index()
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(3)
+
+    def adder() -> None:
+        try:
+            barrier.wait()
+            for i in range(2000):
+                index.add(f"c{i}", f"订单 ORD{i} 状态查询与物流跟踪 售后政策 保修条款 退款流程 说明文档内容")
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def searcher() -> None:
+        try:
+            barrier.wait()
+            for _ in range(50):
+                index.search("订单 ORD5 状态查询 售后政策 保修条款", top_k=5)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=adder), threading.Thread(target=searcher), threading.Thread(target=searcher)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    assert len(index) == 2000
+    assert index._df["订单"] == 2000, f"df 被并发读改写双计：{index._df.get('订单')}"
+    hits = index.search("ORD5", top_k=3)
+    assert hits and hits[0][0] == "c5", f"精确标识符命中失败：{hits[:2]}"

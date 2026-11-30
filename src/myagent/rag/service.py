@@ -92,16 +92,22 @@ class KnowledgeService:
 
         只有索引先前已建立时才增量 add——首次建索引走 _ensure_* 的全量加载
         （此时新块已入库、随构建一起进来），无条件 add 会把新块的 df 翻倍
-        （全库核对一 高-8 伴生缺陷）。
+        （全库核对一 高-8 伴生缺陷）。增量 add 走 _to_thread（全库核对四 低-22）：
+        jieba 分词是 CPU 密集，构建路径（_ensure_*）已离载而增量路径原先直跑在
+        事件循环上——大文档多块时阻塞并发请求，且该循环线程变异与 worker 线程
+        检索并发正是 BM25Index 竞态窗口（中-12）的变异源。
         """
+
+        def _add_all(idx: BM25Index, items: list[StoredChunk]) -> None:
+            for chunk in items:
+                idx.add(chunk.id, chunk.text)
+
         already_kb = kb in self._indexed
         index = await self._ensure_index(kb)
         if already_kb:
-            for chunk in stored:
-                index.add(chunk.id, chunk.text)
+            await _to_thread(_add_all, index, stored)
         if self._all_indexed and self._all_index is not None:
-            for chunk in stored:
-                self._all_index.add(chunk.id, chunk.text)
+            await _to_thread(_add_all, self._all_index, stored)
 
     # ───────────────────────── ingestion ─────────────────────────
     async def ingest_text(

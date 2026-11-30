@@ -67,10 +67,20 @@ class RetrievedChunk:
 
 
 class BM25Index:
-    """In-memory Okapi BM25 over tokenized chunks (rebuilt lazily)."""
+    """In-memory Okapi BM25 over tokenized chunks (rebuilt lazily).
+
+    并发防护（全库核对四 中-12）：检索与构建/增量维护并发时，search 迭代
+    ``_tf.items()`` 会撞上 add/remove 的变异——RuntimeError（dictionary changed
+    size）落 500，或 df 读改写竞争双计（IDF 系统性低估、重启前不自愈）。读侧
+    锁内取快照、锁外打分；tf/doc_len 按文档整体替换（快照引用安全），df 原地
+    变异故拷贝。
+    """
 
     def __init__(self, *, k1: float = 1.5, b: float = 0.75) -> None:
+        import threading
+
         self.k1, self.b = k1, b
+        self._lock = threading.RLock()
         self._docs: dict[str, list[str]] = {}
         self._tf: dict[str, dict[str, int]] = {}
         self._df: dict[str, int] = {}
@@ -79,44 +89,53 @@ class BM25Index:
 
     def add(self, chunk_id: str, text: str) -> None:
         tokens = _tokenize(text)
-        self._docs[chunk_id] = tokens
         tf: dict[str, int] = {}
         for token in tokens:
             tf[token] = tf.get(token, 0) + 1
-        self._tf[chunk_id] = tf
-        self._doc_len[chunk_id] = len(tokens)
-        for token in tf:
-            self._df[token] = self._df.get(token, 0) + 1
-        self._avg_len = sum(self._doc_len.values()) / max(1, len(self._doc_len))
+        with self._lock:
+            self._docs[chunk_id] = tokens
+            self._tf[chunk_id] = tf
+            self._doc_len[chunk_id] = len(tokens)
+            for token in tf:
+                self._df[token] = self._df.get(token, 0) + 1
+            self._avg_len = sum(self._doc_len.values()) / max(1, len(self._doc_len))
 
     def ids(self) -> list[str]:
-        return list(self._docs)
+        with self._lock:
+            return list(self._docs)
 
     def remove(self, chunk_id: str) -> None:
-        for token in self._tf.pop(chunk_id, {}):
-            if self._df.get(token, 0) <= 1:
-                self._df.pop(token, None)
-            else:
-                self._df[token] -= 1
-        self._docs.pop(chunk_id, None)
-        self._doc_len.pop(chunk_id, None)
-        if self._doc_len:
-            self._avg_len = sum(self._doc_len.values()) / len(self._doc_len)
+        with self._lock:
+            for token in self._tf.pop(chunk_id, {}):
+                if self._df.get(token, 0) <= 1:
+                    self._df.pop(token, None)
+                else:
+                    self._df[token] -= 1
+            self._docs.pop(chunk_id, None)
+            self._doc_len.pop(chunk_id, None)
+            if self._doc_len:
+                self._avg_len = sum(self._doc_len.values()) / len(self._doc_len)
 
     def search(self, query: str, top_k: int = 10) -> list[tuple[str, float]]:
-        if not self._docs:
-            return []
+        with self._lock:
+            if not self._docs:
+                return []
+            # 锁内快照（df 原地变异必须拷贝；tf/doc_len 按文档整体替换，引用安全）
+            tf_snapshot = list(self._tf.items())
+            df = dict(self._df)
+            doc_len = dict(self._doc_len)
+            avg_len = self._avg_len
+            n_docs = len(self._docs)
         tokens = _tokenize(query)
         scores: dict[str, float] = {}
-        n_docs = len(self._docs)
-        for chunk_id, tf in self._tf.items():
+        for chunk_id, tf in tf_snapshot:
             score = 0.0
-            length_norm = 1 - self.b + self.b * self._doc_len[chunk_id] / max(1.0, self._avg_len)
+            length_norm = 1 - self.b + self.b * doc_len[chunk_id] / max(1.0, avg_len)
             for token in tokens:
                 freq = tf.get(token)
                 if not freq:
                     continue
-                idf = math.log(1 + (n_docs - self._df[token] + 0.5) / (self._df[token] + 0.5))
+                idf = math.log(1 + (n_docs - df[token] + 0.5) / (df[token] + 0.5))
                 score += idf * (freq * (self.k1 + 1)) / (freq + self.k1 * length_norm)
             if score > 0:
                 scores[chunk_id] = score
@@ -124,7 +143,8 @@ class BM25Index:
         return ranked[:top_k]
 
     def __len__(self) -> int:
-        return len(self._docs)
+        with self._lock:
+            return len(self._docs)
 
 
 def rrf_fuse(

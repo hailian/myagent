@@ -12,7 +12,11 @@ import re
 from dataclasses import dataclass
 
 _HEADING_RE = re.compile(r"^#{1,6}\s", re.M)
-_SENTENCE_RE = re.compile(r"(?<=[。！？!?；;.])\s*")
+# 中文句读零宽切分；ASCII 的 . 与 ; 只在**后随空白**时切分（全库核对四 中-11）：
+# 原正则 lookbehind 含 `.` 且 `\s*` 允许空匹配——"192.168.1.1" 被切成
+# "192.\n168.\n1.\n1"，块文本系统性偏离原文，点式标识符（IP/版本号/日期）的
+# 嵌入、BM25 精确匹配与引用展示三处同时失效。
+_SENTENCE_RE = re.compile(r"(?<=[。！？!?；])\s*|(?<=[.;])[ \t]+")
 
 
 @dataclass

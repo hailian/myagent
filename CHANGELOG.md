@@ -31,6 +31,8 @@
 
 - **评测数据集非法 JSON 与未知 agent 统一 422**（中-10 + 低-28）：中-10——`EvalDataset.load` 的 `json.loads` 抛 `JSONDecodeError` 未映射，"文件存在但不是合法 JSON"的数据集实测 500 internal_error（3b8249d 只映射了 schema 非法的 ValidationError 半边），CLI eval 同样裸 traceback；现在 load 内统一映射 `InvalidInputError`（422 信封，schema 校验错误的回显改为截断的消息列表，不再携带 pydantic 的 input 字段）。低-28——数据集用例的 `agent` 字段未校验，未知 agent 直传 create_session → spec KeyError 未捕获 → 500（与三高-5 对 /chat 的同类修复不一致）；body 级未知 agent 原先返回 200 空报告（语义含糊）。现在 EvalRunner 用例级预检 + 路由 body 级预检均 422。回归测试：坏 JSON 文件 → 422 "not valid JSON"；ghost agent 用例 → 422；body 级未知 agent → 422（修复前分别 500/500/200）。
 
+- **分句正则不再切割点式标识符 + BM25Index 并发防护 + 增量索引离载**（中-11/中-12/低-22，RAG 簇）。中-11——`chunking.py` 的分句正则 lookbehind 含 `.` 且 `\s*` 允许空匹配：长文本中 `192.168.1.1` 被切成 `192.\n168.\n1.\n1`（版本号/日期同碎），落库的块文本系统性偏离原文，嵌入、BM25 精确匹配（retriever 自述的 BM25 价值场景：订单号/型号/错误码）与引用展示三处同时失效；现中文句读零宽切分、ASCII 的 `.`/`;` 仅在后随空白时切分。中-12——`BM25Index.search` 迭代 `_tf.items()` 与 add/remove 的变异无锁：并发检索与构建/增量维护时 RuntimeError（dictionary changed size）落 500，或 df 读改写竞争双计（IDF 系统性低估、重启前不自愈）；现读侧锁内取快照（df 原地变异故拷贝）、锁外打分，写侧全量持锁。低-22——`service._index_new_chunks` 的增量 add 直跑在事件循环上（jieba 分词 CPU 密集；构建路径已离载而高-8 修复新增的增量路径漏了同样的 `_to_thread`），大文档入库阻塞并发请求，且该循环线程正是中-12 竞态窗口的变异源；现同样离载。回归测试：点式标识符完整保留且中文句读不失效；并发 add+search 无异常、df 精确、ORD5 精确命中（竞态复现为概率性，测试同时钉住功能不变量）。
+
 #### 2026-11-30 全库核对批次·第三轮（对应 todo.md「全库核对第三轮」节，条目编号即其 高/中/低-N；补遗-N 为真实 API 回归发现）
 
 - **非法评测数据集返回 422 而非 500**（真实回归发现）：`EvalDataset.load` 的 pydantic ValidationError 未映射——格式错误的评测集请求实测 500 internal_error（用户输入错误当内部错误）。现映射为 422 `invalid_input` 信封（含校验明细，最多 5 条）。回归测试：坏 schema 数据集 → 422。
