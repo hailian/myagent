@@ -29,7 +29,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     setup_logging(settings.log_level, settings.log_format)
     state = build_state(settings)
-    if state.services.metrics is not None and settings.observability.otlp_endpoint:
+    # OTelBridge 复用 build_state 已创建的实例（list.md 低-32a：原实现二次 new，
+    # 一份 BatchSpanProcessor 成孤儿、span 永不导出）
+    if state.services.metrics is not None and settings.observability.otlp_endpoint and state.services.extra.get("otel") is None:
         state.services.extra["otel"] = OTelBridge(settings.observability.otlp_endpoint, settings.observability.service_name)
 
     @asynccontextmanager
@@ -110,7 +112,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ───────────────────────── error handling ─────────────────────────
     @app.exception_handler(AppError)
     async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
-        return JSONResponse(status_code=exc.status_code, content={"error": exc.to_dict()})
+        # 与限流中间件同口径（list.md 低-32a）：details 带 retry_after_seconds
+        # 的 429（会话并发超限）同样补 Retry-After 响应头
+        headers = None
+        if isinstance(exc.details, dict) and "retry_after_seconds" in exc.details:
+            headers = {"Retry-After": str(max(1, int(float(exc.details["retry_after_seconds"]) + 0.5)))}
+        return JSONResponse(status_code=exc.status_code, content={"error": exc.to_dict()}, headers=headers)
 
     from starlette.exceptions import HTTPException as StarletteHTTPException
 

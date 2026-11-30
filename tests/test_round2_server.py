@@ -223,3 +223,113 @@ async def test_make_engine_creates_missing_sqlite_parent_dir(tmp_path: Path):
     await init_db(engine)  # 全新深路径首启可直接建表
     await engine.dispose()
     assert deep.exists()
+
+
+# ───────────────────────── 低-32a：server 杂项 ─────────────────────────
+async def test_shutdown_disposes_db_engine():
+    """shutdown 释放 DB engine 连接池（list.md 低-32a①），不再拖到进程退出。"""
+    from myagent.server.state import shutdown
+
+    class _Runner:
+        async def aclose(self) -> None:
+            return None
+
+    class _Services:
+        async def aclose(self) -> None:
+            return None
+
+    class _Engine:
+        def __init__(self) -> None:
+            self.disposed = 0
+
+        async def dispose(self) -> None:
+            self.disposed += 1
+
+    state = SimpleNamespace(runner=_Runner(), services=_Services(), engine=_Engine())
+    await shutdown(state)
+    assert state.engine.disposed == 1
+
+
+def test_create_app_reuses_existing_otel_bridge(settings, monkeypatch):
+    """create_app 复用 build_state 已创建的 OTelBridge（list.md 低-32a②），不再孤儿进程器。"""
+    settings.observability.otlp_endpoint = "http://127.0.0.1:4318"
+    from myagent.server import app as server_app
+
+    created: list[object] = []
+
+    class _CountingBridge:
+        def __init__(self, *_args, **_kwargs) -> None:
+            created.append(self)
+
+    monkeypatch.setattr(server_app, "OTelBridge", _CountingBridge)
+    app = server_app.create_app(settings)
+    assert app.state.platform.services.extra.get("otel") is not None
+    assert created == [], "create_app 不应再新建 OTelBridge（build_state 已创建）"
+
+
+async def test_session_run_cap_returns_rate_limited_with_retry_after(tmp_path: Path):
+    """会话并发超限走限流语义：code=rate_limited + Retry-After（list.md 低-32a③）。"""
+    from tests.test_api import _live_server, make_settings
+
+    settings = make_settings(tmp_path)
+    settings.rate_limit.enabled = True
+    settings.rate_limit.max_runs_per_session = 1
+    settings.rate_limit.chat_per_minute = 100
+    settings.rate_limit.requests_per_minute = 100
+    async with _live_server(settings) as (http, _state):
+        headers = {"X-API-Key": EDITOR_KEY}
+        session = (
+            await http.post("/api/v1/sessions", headers=headers, json={"agent": "customer_service"})
+        ).json()["session"]
+        run_id = None
+        async with http.stream(
+            "POST", "/api/v1/chat", headers=headers, json={"content": "给订单 ORD20240002 退款", "session_id": session["id"]}
+        ) as response:
+            buffer = ""
+            async for chunk in response.aiter_text():
+                buffer += chunk
+                if "approval.required" in buffer:
+                    break
+        for line in buffer.splitlines():
+            if line.startswith("id: "):
+                run_id = line[4:].split(":")[0]
+        assert run_id, "应先收到 approval.required（占住并发 slot）"
+        second = await http.post("/api/v1/chat", headers=headers, json={"content": "随便说点什么", "session_id": session["id"]})
+        assert second.status_code == 429
+        error = second.json()["error"]
+        assert error["code"] == "rate_limited", error
+        assert int(second.headers.get("retry-after", "0")) >= 1
+        # 收尾：deny 占位 run，让它走到终态释放 slot（不泄漏后台任务）
+        await http.post(f"/api/v1/runs/{run_id}/approval", headers=headers, json={"decision": "deny"})
+
+
+def test_chat_request_dead_field_removed():
+    """ChatRequest.create_session 死字段已删（list.md 低-32a⑤）；额外字段默认忽略不破坏客户端。"""
+    from myagent.server.routers import ChatRequest
+
+    assert "create_session" not in ChatRequest.model_fields
+    body = ChatRequest(content="hi", create_session=False)  # 旧客户端多传的字段被忽略
+    assert body.content == "hi"
+
+
+async def test_run_task_holds_strong_reference(tmp_path: Path):
+    """chat 发起的执行任务进入模块级强引用集合（list.md 低-32a④），完成后移除。"""
+    import asyncio
+
+    from myagent.server import routers
+    from tests.test_api import _live_server, make_settings, parse_sse
+
+    settings = make_settings(tmp_path)
+    async with _live_server(settings) as (http, _state):
+        response = await http.post(
+            "/api/v1/chat", headers={"X-API-Key": EDITOR_KEY}, json={"content": "帮我算 12*8+5", "agent": "general"}
+        )
+        assert response.status_code == 200
+        run_id = parse_sse(response.text)[-1]["run_id"]
+        assert run_id, "应从 SSE 取到 run_id"
+        deadline = asyncio.get_running_loop().time() + 5
+        while asyncio.get_running_loop().time() < deadline:
+            if not routers._background_tasks:  # noqa: SLF001
+                break
+            await asyncio.sleep(0.05)
+        assert not routers._background_tasks, "任务完成后应从强引用集合移除"  # noqa: SLF001

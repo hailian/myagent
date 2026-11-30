@@ -9,10 +9,14 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from ..errors import AppError, ConflictError, PermissionDeniedError
+from ..errors import AppError, ConflictError, PermissionDeniedError, RateLimitedError
 from ..security.permissions import can_access_session, require
 from ..utils import new_id, resolve_asset
 from .deps import PrincipalDep, StateDep
+
+# run 执行任务的强引用（list.md 低-32a）：asyncio.create_task 只有弱引用，事件
+# 循环可能在任务完成前回收；完成后由 done_callback 移除，不泄漏。
+_background_tasks: set[asyncio.Task] = set()
 
 
 # ───────────────────────── request/response models ─────────────────────────
@@ -20,7 +24,6 @@ class ChatRequest(BaseModel):
     content: str = Field(min_length=1, max_length=24_000)
     session_id: str | None = None
     agent: str | None = None
-    create_session: bool = True
 
 
 class ApprovalRequest(BaseModel):
@@ -172,9 +175,11 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     # run 仍占 slot，终态自动释放）
     active_runs = [r for r in await state.runner.list_runs(session.id) if r.status.value in ("running", "waiting_approval")]
     if len(active_runs) >= state.settings.rate_limit.max_runs_per_session:
-        raise AppError(
+        # 限流语义（list.md 低-32a）：信封 code=rate_limited + Retry-After（与
+        # 限流中间件同口径），不再是裸 AppError 的 app_error
+        raise RateLimitedError(
             f"该会话已有 {len(active_runs)} 个运行在进行（含等待审批），请先处理或取消",
-            status_code=429,
+            details={"retry_after_seconds": 5},
         )
     queue = state.runner.subscribe(run_id)
     # 对话发起入审计链（审计链：原仅工具直调与运维动作有审计）
@@ -185,7 +190,11 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     async def event_stream():
         try:
             # Subscribe already done; now start the run (events flow into `queue`).
-            asyncio.create_task(state.runner.start_run(session.id, body.content, principal=principal, agent=agent, run_id=run_id))
+            task = asyncio.create_task(
+                state.runner.start_run(session.id, body.content, principal=principal, agent=agent, run_id=run_id)
+            )
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
             idle = 0.0
             while True:
                 try:

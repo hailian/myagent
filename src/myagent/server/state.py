@@ -209,6 +209,10 @@ async def shutdown(state: AppState) -> None:
     closer = getattr(state.services, "aclose", None)
     if callable(closer):
         await closer()
+    if state.engine is not None:
+        # 释放连接池（list.md 低-32a）：否则 SQLite -wal/-shm 句柄与 PG 连接
+        # 拖到进程退出才回收
+        await state.engine.dispose()
 
 
 def _install_demo_models(router: ModelRouter) -> None:
