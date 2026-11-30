@@ -606,3 +606,34 @@ async def test_audit_sink_records_only_executed_tools():
         {"tool": "boom", "tool_call_id": "c2", "success": False, "output": "err", "latency_ms": 0.5},
     )
     assert len(records) == 2 and records[1]["outcome"] == "error"
+
+
+async def test_init_db_backfills_missing_columns(tmp_path):
+    """轻量列迁移（list.md 中-18）：create_all 不补旧库缺列——模拟旧库少一列，
+    init_db 后补齐且数据保留。"""
+    import sqlite3
+
+    from myagent.db.models import init_db, make_engine
+
+    db = tmp_path / "legacy.db"
+    engine = make_engine(f"sqlite+aiosqlite:///{db}")
+    await init_db(engine)  # 建全量表
+    await engine.dispose()
+    # 造一个"旧库"：按旧 schema 重建 messages 表（不含后来加的 reasoning 列）
+    conn = sqlite3.connect(db)
+    conn.execute("DROP TABLE messages")
+    conn.execute(
+        "CREATE TABLE messages (id VARCHAR(64) PRIMARY KEY, session_id VARCHAR(64), idx INTEGER, "
+        "role VARCHAR(16), content TEXT DEFAULT '', created_at FLOAT)"
+    )
+    conn.execute("INSERT INTO messages (id, session_id, idx, role) VALUES ('m1', 's1', 0, 'user')")
+    conn.commit()
+    conn.close()
+    # 再跑 init_db：缺列被补回，旧数据保留
+    engine = make_engine(f"sqlite+aiosqlite:///{db}")
+    await init_db(engine)
+    await engine.dispose()
+    conn = sqlite3.connect(db)
+    assert "reasoning" in [r[1] for r in conn.execute("pragma table_info(messages)")]
+    assert conn.execute("select id from messages").fetchall() == [("m1",)]
+    conn.close()

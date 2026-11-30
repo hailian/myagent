@@ -173,6 +173,36 @@ def make_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession
 async def init_db(engine: AsyncEngine) -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_add_missing_columns)
+
+
+def _add_missing_columns(conn: Any) -> None:
+    """轻量列迁移（list.md 中-18）：create_all 只建缺表、不补缺列——升级加列后
+    旧库 SELECT/INSERT 直接报 OperationalError。对每个 ORM 表做 PRAGMA 对照，
+    缺列以 ADD COLUMN 补齐（带 default/nullable 声明的列可安全回填）。
+
+    覆盖不到的场景（改类型/改名/删列、需要数据搬家的迁移）仍需人工介入或
+    引入 alembic——当前模型演进只加过列，此路径够用且零依赖。
+    """
+    from sqlalchemy import text as sql_text
+
+    for table in Base.metadata.sorted_tables:
+        columns = [row[1] for row in conn.execute(sql_text(f"PRAGMA table_info({table.name})"))]
+        if not columns:
+            continue  # 新库 create_all 已建全
+        for column in table.columns:
+            if column.name in columns:
+                continue
+            ddl = f"ALTER TABLE {table.name} ADD COLUMN {column.name} {column.type.compile()}"
+            if column.nullable is False and column.default is None and column.primary_key is False:
+                raise RuntimeError(
+                    f"表 {table.name} 新增非空且无默认值的列 {column.name}，自动迁移无法回填——请人工迁移"
+                )
+            default = ""
+            if column.default is not None and getattr(column.default, "arg", None) is not None:
+                value = column.default.arg
+                default = f" DEFAULT {value!r}" if isinstance(value, str) else f" DEFAULT {value}"
+            conn.execute(sql_text(ddl + default + (" NOT NULL" if column.nullable is False else "")))
 
 
 __all__ = [
