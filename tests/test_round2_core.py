@@ -236,3 +236,28 @@ async def test_bank_card_pii_redaction_uses_luhn(settings):
     assert redact_text("ts=1751270400000") == "ts=1751270400000", "13 位时间戳不应被误改写"
     assert redact_text("TK-1751270400011") == "TK-1751270400011", "工单号不应被误改写"
     assert redact_text("order 1234567890123") == "order 1234567890123", "非 Luhn 长数字不遮蔽"
+
+
+async def test_router_reports_actual_model_name():
+    """list.md 中-17：RouteDecision.model 必须如实反映实际服务的 LLM 名——
+    低-3 的修复只改了 DemoLLM 实例名，事件路径读的是这里的 spec.model，
+    离线 agent.started 仍谎报 glm-4-flash。"""
+    from myagent.config import ModelSpec
+    from myagent.core.llm.fake import DemoLLM
+    from myagent.core.llm.router import ModelRouter
+
+    specs = {"default": ModelSpec(name="default", model="glm-4-flash", tier="medium")}
+
+    def demo_factory(spec, fallbacks, **kwargs):
+        return DemoLLM(model="demo-rules")
+
+    router = ModelRouter(specs, llm_factory=demo_factory)  # type: ignore[arg-type]
+    decision = router.select()
+    assert decision.model == "demo-rules", f"应报实际模型名而非 spec.model：{decision.model}"
+    assert decision.llm.model == "demo-rules"
+
+    def real_factory(spec, fallbacks, **kwargs):
+        return DemoLLM(model=spec.model)  # 真实 Provider：实例名与 spec.model 一致
+
+    router2 = ModelRouter(specs, llm_factory=real_factory)  # type: ignore[arg-type]
+    assert router2.select().model == "glm-4-flash", "真实 Provider 行为不变"

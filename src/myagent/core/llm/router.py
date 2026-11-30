@@ -226,13 +226,16 @@ class ModelRouter:
             spec = self.specs.get(model) or next((s for s in self.specs.values() if s.model == model), None)
             if spec is None:
                 raise NotFoundError(f"unknown model '{model}'", details={"available": sorted(self.specs)})
+            llm = self.llm(spec.name)
+            # 如实报告实际服务的模型名（list.md 中-17）：离线 DemoLLM 报 demo-rules
+            # 而非 spec.model（glm-4-flash）；真实 Provider 两者一致，行为不变。
             return RouteDecision(
                 spec_name=spec.name,
-                model=spec.model,
+                model=str(getattr(llm, "model", "") or spec.model),
                 tier=spec.tier,
                 reason="explicitly requested",
                 estimated_cost=self._estimated_cost(spec, hint),
-                llm=self.llm(spec.name),
+                llm=llm,
             )
 
         candidates = list(self.specs.values())
@@ -261,13 +264,17 @@ class ModelRouter:
         else:
             chosen = capable[0]
             reason = "first configured model"
+        chosen_llm = self.llm(chosen.name)
         return RouteDecision(
             spec_name=chosen.name,
-            model=chosen.model,
+            # 如实报告实际服务的模型名（list.md 中-17）——离线事件的 agent.started
+            # 原先谎报 glm-4-flash（demo-rules 修复只改了 LLM 实例名，事件读的是
+            # 这里的 spec.model）。
+            model=str(getattr(chosen_llm, "model", "") or chosen.model),
             tier=chosen.tier,
             reason=reason,
             estimated_cost=self._estimated_cost(chosen, hint),
-            llm=self.llm(chosen.name),
+            llm=chosen_llm,
         )
 
     async def aclose(self) -> None:
