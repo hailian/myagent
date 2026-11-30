@@ -537,28 +537,48 @@ class AgentRunner:
             self._drop_principal(run.id)
             return
         except Exception as exc:  # noqa: BLE001 - any loop failure fails the run visibly
-            run.status = RunStatus.FAILED
-            run.error = f"{exc.__class__.__name__}: {exc}"
-            run.finished_at = time.time()
-            staged = loop.events.stage(EventType.RUN_FAILED, {"error": run.error})
-            run.events = list(loop.events.events)
-            with contextlib.suppress(Exception):
-                self._export_otel_spans(run, run.events)
+            await self._fail_run(run, loop, exc)
+            return
+        try:
+            await self._finalize_success(
+                run=run,
+                session=session,
+                loop=loop,
+                spec=spec,
+                budget=budget,
+                state=state,
+                result=result,
+                subject=subject,
+                content=content,
+            )
+        except asyncio.CancelledError:
+            # 收尾窗口被取消（list.md 中-10）：不兜底则 run 永远停在 running、
+            # 无终态事件、取消也无法补救（并发 slot 泄漏）。按取消意图终态化。
+            await self._fail_run(run, loop, RunCancelled("cancelled during finalization"), cancelled=True)
+            raise
+        except Exception as exc:  # noqa: BLE001 - 收尾故障（护栏/记忆/缓存/落库）也必须终态化
+            await self._fail_run(run, loop, exc)
+            return
+
+    async def _fail_run(self, run: RunRecord, loop: Any, exc: BaseException, *, cancelled: bool = False) -> None:
+        """统一的失败终态化：状态、错误、终态事件按 stage→update_run→flush 契约落库
+        （list.md 中-10；循环失败的 except 分支与收尾兜底共用）。"""
+        run.status = RunStatus.CANCELLED if cancelled else RunStatus.FAILED
+        if cancelled:
+            run.output = "(run cancelled)"
+        run.error = f"{exc.__class__.__name__}: {exc}"
+        run.finished_at = time.time()
+        event_type = EventType.RUN_CANCELLED if cancelled else EventType.RUN_FAILED
+        staged = loop.events.stage(event_type, {"error": run.error, "reason": "cancelled by user" if cancelled else run.error})
+        run.events = list(loop.events.events)
+        with contextlib.suppress(Exception):
+            self._export_otel_spans(run, run.events)
+        try:
             await self.store.update_run(run)
             await loop.events.flush(staged)
-            self._drop_principal(run.id)
-            return
-        await self._finalize_success(
-            run=run,
-            session=session,
-            loop=loop,
-            spec=spec,
-            budget=budget,
-            state=state,
-            result=result,
-            subject=subject,
-            content=content,
-        )
+        except Exception:  # noqa: BLE001 - 终态化自身的存储故障只记日志（调用方已在异常处理中）
+            logger.exception("failed to persist terminal state for run %s", run.id)
+        self._drop_principal(run.id)
 
     async def _finalize_success(
         self,

@@ -163,3 +163,21 @@ async def test_deny_does_not_duplicate_tool_request_message(settings):
     assert len(requests) == 1, f"同 id 的 tool_call 请求出现 {len(requests)} 次"
     results = [m for m in messages if m.role.value == "tool" and m.tool_call_id == pending_id]
     assert len(results) == 1, f"同 id 的 tool 结果出现 {len(results)} 条"
+
+
+async def test_finalization_failure_fails_run_visibly(settings, monkeypatch):
+    """list.md 中-10：收尾窗口的故障必须把 run 终态化为 failed——原实现
+    _finalize_success 在 try/except 链之外且自身无兜底，护栏/记忆/落库抛错
+    会让 run 永远停在 running、无终态事件、取消也无法补救。"""
+    runner, _llm = make_kernel([turn(content="正常回答。")], settings, specs=[REACT_SPEC])
+
+    async def boom(session, state):
+        raise RuntimeError("db down during finalization")
+
+    monkeypatch.setattr(runner, "_persist_session", boom)
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "hi", wait=True)
+    assert run.status is RunStatus.FAILED, f"收尾故障后 run 应为 failed：{run.status}"
+    assert "db down" in (run.error or "")
+    types = [e.type for e in run.events]
+    assert EventType.RUN_FAILED.value in types, "必须发出 run.failed 终态事件"
