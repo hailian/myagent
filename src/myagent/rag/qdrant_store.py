@@ -20,6 +20,7 @@ from typing import Any
 
 import numpy as np
 
+from ..errors import RetrievalError
 from .store import Document, StoredChunk
 
 logger = logging.getLogger(__name__)
@@ -156,6 +157,14 @@ class QdrantVectorStore:
         points = []
         for chunk in chunks:
             vector = chunk.embedding if chunk.embedding is not None else [0.0] * self._chunk_dim
+            got = _norm_dim(vector)
+            if got is not None and self._chunks_ready and got != self._chunk_dim:
+                # 集合维度固定且全库共享（list.md 低-32）：换嵌入模型后新入库直接
+                # 打到 Qdrant 是裸 ValueError——包成可操作领域错误并指路 kb-reembed。
+                raise RetrievalError(
+                    f"嵌入维度不匹配：集合为 {self._chunk_dim} 维，收到 {got} 维（chunk {chunk.id}）。"
+                    "请先运行 myagent kb-reembed 迁移历史向量，或改回原嵌入模型后再入库。"
+                )
             points.append(
                 PointStruct(
                     id=str(uuid.uuid5(uuid.NAMESPACE_URL, chunk.id)),

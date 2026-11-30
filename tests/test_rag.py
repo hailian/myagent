@@ -807,3 +807,28 @@ def test_knowledge_db_uses_wal(tmp_path):
     mode = store._conn.execute("PRAGMA journal_mode").fetchone()[0]
     assert mode == "wal", f"journal_mode 应为 wal：{mode}"
     store.close()
+
+
+def test_qdrant_dim_mismatch_actionable_error(tmp_path):
+    """list.md 低-32：Qdrant 集合维度固定——换嵌入模型后新入库抛**可操作领域
+    错误**（指路 kb-reembed），不再透出裸 ValueError。"""
+    import contextlib
+    import gc
+
+    import numpy as np
+
+    try:
+        from myagent.rag.qdrant_store import QdrantVectorStore
+    except ImportError:
+        pytest.skip("qdrant-client 未安装")
+
+    store = QdrantVectorStore(str(tmp_path / "q"), dim=64)
+    store.add_chunks([StoredChunk(id="c1", document_id="d", kb="kb", index=0, text="x", embedding=np.ones((64,), dtype=np.float32))])
+    with pytest.raises(Exception) as exc_info:  # noqa: PT011 - 断言领域错误与指引，见下
+        store.add_chunks([StoredChunk(id="c2", document_id="d", kb="kb", index=1, text="y", embedding=np.ones((128,), dtype=np.float32))])
+    assert "kb-reembed" in str(exc_info.value), f"报错必须可操作：{exc_info.value}"
+    assert not isinstance(exc_info.value, ValueError), "不得透出裸 ValueError"
+    with contextlib.suppress(Exception):
+        store.close()
+    del store
+    gc.collect()
