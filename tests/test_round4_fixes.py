@@ -5,14 +5,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
+import time
 from typing import Any
 
 import pytest
 
+from myagent.core.agents.spec import AgentSpec
+from myagent.core.llm.fake import turn
+from myagent.core.runtime.runner import RunStatus
+from myagent.core.tools.base import RiskLevel, tool
 from myagent.tools import builtin
 
+from .test_agent_kernel import make_kernel
 from .test_tools import _ctx  # noqa: F401  复用工具层同款构造；settings 夹具来自 conftest
 
 # ───────────────────────── 高-1：SSRF 钉住解析必须来自通过校验的同一份解析 ─────────────────────────
@@ -148,3 +155,85 @@ async def test_eval_traversal_and_input_echo(tmp_path):
         assert "TOPSECRET-VALUE" not in r.text, "422 明细不得回显整个文件内容"
         body = r.json()["error"]["details"]
         assert body["errors"] and all(len(str(e.get("input", ""))) <= 200 for e in body["errors"])
+
+
+# ───────────────────────── 高-3：fanout 停车/取消后不得留下孤儿兄弟任务 ─────────────────────────
+
+
+@tool(description="慢工具（0.8s，占用 worker 线程）", risk_level=RiskLevel.READ, name="slow_tool")
+def _slow_tool() -> str:
+    time.sleep(0.8)
+    return "slow done"
+
+
+async def test_fanout_parking_converges_sibling_tasks(settings):
+    """一个专家撞审批门停车时，其余并发专家必须先被取消收敛再上抛——修复前
+    兄弟成为孤儿：停车（乃至取消）后继续执行工具、发起 LLM 调用，且再次撞审批门
+    会覆盖停车快照。脚本顺序无关：两个兄弟的首轮分别是慢工具与退款（审批门），
+    无论谁先消费哪一轮，都恰好一个停车、另一个在慢工具中被取消，第 4 轮报告
+    （孤儿的后续 LLM 调用）永远不被消费。"""
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=3)
+    cs = AgentSpec(name="customer_service", mode="react", system_prompt="客服助手", max_steps=3)
+    supervisor = AgentSpec(
+        name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8
+    )
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"fanout": [{"agent": "kb_qa"}, {"agent": "customer_service"}]}, ensure_ascii=False)),
+            turn(tool_calls=[("slow_tool", {})]),  # 兄弟甲：进入慢工具
+            turn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 1.0})]),  # 兄弟乙：撞审批门
+            turn(content="孤儿兄弟的后续报告（修复后不应被消费）"),
+        ],
+        settings,
+        specs=[supervisor, kb, cs],
+        extra_tools=(_slow_tool,),
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "查政策并退款 ORD-1", wait=True)
+    assert run.status is RunStatus.WAITING_APPROVAL and run.pending_call is not None
+    assert run.pending_call.name == "process_refund"
+    # 停车恰好消费 3 轮（决策 + 两个兄弟首轮）；快照标记 fanout 且转写可恢复
+    assert len(llm.calls) == 3
+    stored = await runner.store.get_session(session.id)
+    snapshot = (stored.scratchpad or {}).get("supervisor") if isinstance(stored.scratchpad, dict) else None
+    assert snapshot and snapshot["inflight"]["fanout"] is True
+    assert snapshot["inflight"]["agent"] in {"kb_qa", "customer_service"}
+    # 取消停车 run：收敛窗口之后不得再有任何 LLM 调用（修复前孤儿兄弟会消费第 4 轮）
+    assert await runner.request_cancel(run.id) is True
+    await asyncio.sleep(1.2)  # 慢工具（0.8s）完成+报告调用的时间——孤儿若存在必在此窗口出现
+    assert len(llm.calls) == 3, f"取消后出现孤儿 LLM 调用：{len(llm.calls)}"
+    final = await runner.get_run(run.id)
+    assert final.status is RunStatus.CANCELLED
+
+
+async def test_fanout_run_level_cancel_converges_all_siblings(settings):
+    """run 级取消命中 fanout 等待段时，全部在途兄弟一并收敛——不留孤儿继续执行。"""
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", max_steps=3)
+    cs = AgentSpec(name="customer_service", mode="react", system_prompt="客服助手", max_steps=3)
+    supervisor = AgentSpec(
+        name="sup", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8
+    )
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"fanout": [{"agent": "kb_qa"}, {"agent": "customer_service"}]}, ensure_ascii=False)),
+            turn(tool_calls=[("slow_tool", {})], delay=0.2),  # 两个兄弟都在慢工具里
+            turn(tool_calls=[("slow_tool", {})], delay=0.2),
+            turn(content="不该被消费"),
+        ],
+        settings,
+        specs=[supervisor, kb, cs],
+        extra_tools=(_slow_tool,),
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "并行查询", wait=False)
+    await asyncio.sleep(0.35)  # 决策完成、两个兄弟都进入慢工具
+    assert len(llm.calls) == 3
+    assert await runner.request_cancel(run.id) is True
+    for _ in range(100):
+        final = await runner.get_run(run.id)
+        if final.status not in (RunStatus.RUNNING, RunStatus.WAITING_APPROVAL):
+            break
+        await asyncio.sleep(0.05)
+    assert final.status is RunStatus.CANCELLED
+    await asyncio.sleep(1.0)
+    assert len(llm.calls) == 3, f"取消后兄弟仍在发起 LLM 调用：{len(llm.calls)}"

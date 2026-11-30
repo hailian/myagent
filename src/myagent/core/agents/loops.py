@@ -892,31 +892,69 @@ class SupervisorLoop(BaseLoop):
             try:
                 sub_result = await sub_loop.run(sub_state, ctx, budget, subject=subject)
                 return {"agent": name, "report": sub_result.final.content, "citations": sub_result.citations, "error": None}
-            except ApprovalRequired:
+            except ApprovalRequired as exc:
                 # 审批停车必须上抛（全库核对二 高-5：原被下方 except Exception 吞成
                 # "执行失败"报告——危险工具的审批门在 fanout 路径形同虚设）。快照
                 # 在途转写供恢复续跑；其余并发子代理标记中断。
-                self._save_supervisor_state(
-                    state,
-                    reports=[],
-                    handoffs=handoffs,
-                    inflight={
-                        "agent": name,
-                        "instruction": instruction,
-                        "round": round_no,
-                        "fanout": True,
-                        "fanout_siblings": [n for n, _s, _i in assignments if n != name],
-                        "messages": _msgs_to_json(sub_state.messages),
-                    },
-                    next_round=round_no,
-                )
+                exc.park_snapshot = {  # type: ignore[attr-defined]
+                    "agent": name,
+                    "instruction": instruction,
+                    "round": round_no,
+                    "fanout": True,
+                    "fanout_siblings": [n for n, _s, _i in assignments if n != name],
+                    "messages": _msgs_to_json(sub_state.messages),
+                }
                 raise
             except Exception as exc:  # noqa: BLE001 - 单专家失败不影响整批
                 return {"agent": name, "report": f"（{name} 执行失败：{exc}）", "citations": [], "error": str(exc)}
 
-        results = await asyncio.gather(
-            *(run_one(name, spec, instruction or "协助完成用户请求") for name, spec, instruction in assignments)
-        )
+        # gather 不收敛兄弟任务（全库核对四 高-3）：一个子代理抛 ApprovalRequired 时
+        # gather 立即上抛使 run 停车，其余子任务按 asyncio 语义不会被取消——成为孤儿
+        # 继续调模型、执行带副作用的工具，其再次撞审批门还会覆盖停车快照。改为
+        # FIRST_EXCEPTION 等待：首个失败（停车）后先取消并收敛其余兄弟任务，再上抛。
+        tasks = [
+            asyncio.create_task(run_one(name, spec, instruction or "协助完成用户请求"))
+            for name, spec, instruction in assignments
+        ]
+        first_failure: BaseException | None = None
+        pending = set(tasks)
+        results: list[dict[str, Any]] = []
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
+                for task in done:
+                    if task.cancelled():
+                        continue
+                    exc = task.exception()
+                    if exc is None:
+                        results.append(task.result())
+                    elif first_failure is None:
+                        first_failure = exc
+                        # 停车即收敛：取消其余兄弟并等它们落地，杜绝停车/取消后的孤儿执行
+                        for other in pending:
+                            other.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        pending = set()
+        except asyncio.CancelledError:
+            # run 级取消命中本段：在途子任务一并收敛，不留孤儿
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        if first_failure is not None:
+            if isinstance(first_failure, ApprovalRequired):
+                snapshot = getattr(first_failure, "park_snapshot", None)
+                if snapshot is not None:
+                    # 并发命中审批门的兄弟会互相覆盖快照——收敛后以首个停车者为权威
+                    self._save_supervisor_state(
+                        state,
+                        reports=[],
+                        handoffs=handoffs,
+                        inflight=snapshot,
+                        next_round=round_no,
+                    )
+            raise first_failure
         batch_reports = list(results)
         batch_citations: list[dict[str, Any]] = []
         for report in batch_reports:
