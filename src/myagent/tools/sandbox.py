@@ -194,16 +194,19 @@ mount -t tmpfs tmpfs "$J/tmp"
 mount -t tmpfs tmpfs "$J/dev/shm"
 mount -t tmpfs tmpfs "$J/run"
 chmod 1777 "$J/tmp" "$J/dev/shm" || true
-mount --bind /usr "$J/usr"
-mount --bind /lib "$J/lib" 2>/dev/null || true
-mount --bind /lib64 "$J/lib64" 2>/dev/null || true
-mount --bind /bin "$J/bin" 2>/dev/null || true
-mount --bind -o ro /etc "$J/etc" || mount --bind /etc "$J/etc"
+# 系统目录与 venv 一律只读绑定（list.md 高-2：可写 bind = 沙箱代码可写真实
+# venv 的 site-packages——塞一个 .pth 即宿主持久化代码执行）。ro 绑定失败时
+# 跳过该目录：宁缺勿滥，绝不回退到可写绑定。
+mount --bind -o ro /usr "$J/usr" 2>/dev/null || true
+mount --bind -o ro /lib "$J/lib" 2>/dev/null || true
+mount --bind -o ro /lib64 "$J/lib64" 2>/dev/null || true
+mount --bind -o ro /bin "$J/bin" 2>/dev/null || true
+mount --bind -o ro /etc "$J/etc" 2>/dev/null || true
 # /proc 由 unshare --mount-proc 在新 pidns 挂载（只见监狱内进程）——bind 进监狱，
 # 子侧 atexit 的后代清理才能工作（list.md 高-2：宿主进程列表同样不可见）
 mount --bind /proc "$J/proc"
 mkdir -p "$J@VENV@" "$J@WORKSPACE@"
-mount --bind "@VENV@" "$J@VENV@"
+mount --bind -o ro "@VENV@" "$J@VENV@"
 mount --bind "@WORKSPACE@" "$J@WORKSPACE@"
 touch "$J/dev/null" "$J/dev/urandom" "$J/dev/zero"
 mount --bind /dev/null "$J/dev/null"
@@ -232,10 +235,10 @@ trap cleanup EXIT
 mkdir -p "$J"
 mount -t tmpfs tmpfs "$J"
 mkdir -p "$J/usr" "$J/lib" "$J/lib64" "$J/bin" "$J/proc" "$J/.old_root"
-mount --bind /usr "$J/usr"
-mount --bind /lib "$J/lib" 2>/dev/null || true
-mount --bind /lib64 "$J/lib64" 2>/dev/null || true
-mount --bind /bin "$J/bin"
+mount --bind -o ro /usr "$J/usr"
+mount --bind -o ro /lib "$J/lib" 2>/dev/null || true
+mount --bind -o ro /lib64 "$J/lib64" 2>/dev/null || true
+mount --bind -o ro /bin "$J/bin"
 mount --bind /proc "$J/proc"
 cd "$J"
 pivot_root "$J" "$J/.old_root"

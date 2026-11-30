@@ -485,6 +485,36 @@ async def test_sandbox_fs_jail_blocks_double_chroot_escape(settings, tmp_path: P
     )
 
 
+async def test_sandbox_fs_jail_venv_and_system_dirs_readonly(settings, tmp_path: Path):
+    """list.md 高-2：venv 与系统目录只读绑定——沙箱代码写 site-packages 必须失败，
+    宿主侧不出现任何写入痕迹。"""
+    if sandbox._unshare_path() is None:  # noqa: SLF001 - 探测函数供测试复用
+        pytest.skip("unshare/user namespaces 不可用")
+    if not sandbox._fs_jail_works(sandbox._unshare_path()):  # noqa: SLF001
+        pytest.skip("文件系统监狱自检失败，auto 会降级")
+    workspace = tmp_path / "sandbox" / "ro"
+    workspace.mkdir(parents=True)
+    code = (
+        "import os, sys, sysconfig\n"
+        "site = sysconfig.get_paths()['purelib']\n"
+        "try:\n"
+        "    open(os.path.join(site, 'zc_probe_write.txt'), 'w').write('x')\n"
+        "    print('WROTE')\n"
+        "except OSError as exc:\n"
+        "    print('RO', type(exc).__name__)\n"
+        "import numpy as np\n"
+        "print('NP:' + np.__version__)\n"
+    )
+    result = sandbox.run_python(code, workspace, timeout=30)
+    assert "WROTE" not in result["stdout"], f"沙箱写穿 venv：{result['stdout'][:300]}"
+    assert "RO" in result["stdout"], f"写入应被只读绑定拒绝：{result['stdout'][:300]}"
+    assert "NP:" in result["stdout"], "只读 venv 下 numpy 仍必须可用"
+    import sysconfig as _sysconfig
+
+    host_probe = Path(_sysconfig.get_paths()["purelib"]) / "zc_probe_write.txt"
+    assert not host_probe.exists(), "宿主 site-packages 被沙箱写入"
+
+
 async def test_sandbox_fs_jail_off_reads_host_file(settings, tmp_path: Path):
     """sandbox_isolate_fs=off 显式关闭监狱：恢复旧行为（宿主文件可读），用于对照。"""
     if sandbox._unshare_path() is None:  # noqa: SLF001
