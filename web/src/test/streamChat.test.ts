@@ -13,6 +13,13 @@ describe("streamChat 断线续播", () => {
     return encoder.encode(`id: ${id}\nevent: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
   }
 
+  // 服务端真实形状：data 帧是完整 AgentEvent dump（载荷嵌在 .data 里）
+  function sseEventBlock(id: string, type: string, data: Record<string, unknown>): Uint8Array {
+    return encoder.encode(
+      `id: ${id}\nevent: ${type}\ndata: ${JSON.stringify({ type, seq: Number(id.split(":")[1] ?? 0), data })}\n\n`,
+    );
+  }
+
   function eventResponse(payload: { events: Partial<RunEvent>[]; status: string }): Response {
     return new Response(JSON.stringify(payload), {
       status: 200,
@@ -138,5 +145,31 @@ describe("streamChat 断线续播", () => {
     await expect(
       streamChat({ content: "你好" }, { onEvent: () => undefined }, { recoveryRetryDelayMs: 1 }),
     ).rejects.toThrow("run not found");
+  });
+
+  it("完整 AgentEvent 帧归一化为内层 payload（全库核对四补遗：实时工具卡/审批卡此前显示 undefined）", async () => {
+    const frames = [
+      sseEventBlock("run-x:1", "tool.call", { tool: "process_refund", arguments: { order_id: "ORD-1" }, tool_call_id: "c1" }),
+      sseEventBlock("run-x:2", "approval.required", { tool: "process_refund", tool_call_id: "c1", arguments: {} }),
+      sseEventBlock("run-x:3", "run.completed", {}),
+    ];
+    let index = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index < frames.length) controller.enqueue(frames[index++]);
+        else controller.close();
+      },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } })),
+    );
+    const seen: { type?: string; data?: Record<string, unknown> }[] = [];
+    await streamChat({ content: "退款", session_id: "s1" }, { onEvent: (e) => seen.push({ type: e.type, data: e.data }) });
+    expect(seen[0].data?.tool).toBe("process_refund");
+    expect(seen[0].data?.tool_call_id).toBe("c1");
+    expect(seen[1].type).toBe("approval.required");
+    expect(seen[1].data?.tool).toBe("process_refund");
+    expect(seen[2].type).toBe("run.completed");
   });
 });

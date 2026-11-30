@@ -281,7 +281,15 @@ async function readSseStream(
           } else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
         }
         if (dataLines.length) {
-          const data = JSON.parse(dataLines.join("\n"));
+          const parsed = JSON.parse(dataLines.join("\n"));
+          // SSE data 帧是完整 AgentEvent dump（真实载荷嵌在 .data 里）——归一化为
+          // 内层 payload，与 after_seq 重放路径（直接返回 event.data）对齐。
+          // 原实现把整个事件当 payload 透传：对话页实时工具卡/审批卡的
+          // data.tool 全部 undefined（重放路径却是好的，两条路径不一致）。
+          const data =
+            parsed && typeof parsed === "object" && "type" in parsed && "data" in parsed
+              ? (parsed.data as Record<string, unknown>)
+              : parsed;
           if (runId) progress.runId = runId;
           // lastSeq 在 onEvent 成功之后才推进（全库核对四 杂项）：先推进后投递
           // 会把投递失败的事件标记为已消费，续播时被跳过。
