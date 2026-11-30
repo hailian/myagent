@@ -351,8 +351,9 @@ async def test_http_tool_pins_validated_resolution(monkeypatch):
     实证方式：monkeypatch check_host 跳过前置校验后请求 localhost，统计
     socket.getaddrinfo 对该主机的解析次数——钉住生效时恰为 1 次（只有工具
     自己的解析；旧实现连接时 httpcore2 会第二次解析）。传输层对端复检
-    （_peer_addr_of）保留为纵深防御：httpx2/httpcore2 的 server_addr 在常用
-    组合下返回 None，取不到时跳过。"""
+    （_peer_addr_of）是独立防线且真实生效（全库核对三 中-12 改流式读取后，
+    stream 上下文里 server_addr 可取到，回环对端会被拦）——本测试聚焦钉住
+    语义，故将其置 None 隔离。"""
     import asyncio
     import socket as _socket
 
@@ -390,6 +391,7 @@ async def test_http_tool_pins_validated_resolution(monkeypatch):
 
     monkeypatch.setattr(_socket, "getaddrinfo", counting_gai)
     monkeypatch.setattr(builtin, "check_host", lambda host, allowed: None)
+    monkeypatch.setattr(builtin, "_peer_addr_of", lambda response: None)  # 对端复核独立成线，见 docstring
     try:
         result = await builtin.http_request.fn(f"http://localhost:{port}/", ctx=_Ctx())
         assert "HTTP 200" in result.output

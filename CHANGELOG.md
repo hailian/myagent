@@ -18,6 +18,7 @@
 
 #### 2026-11-30 全库核对批次·第三轮（对应仓库根 list.md，条目编号即其 高/中/低-N）
 
+- **http_request 改流式读取响应体并设字节上限**（中-12）：`response.text` 无上限地读完整个 body 之后才 `truncate_text`——模型诱导访问大文件（合法公网 URL）即服务端 OOM 面。改为 `client.stream` 按块读取，有效上限取 `max_chars×4` 与 5MB 硬上限的较小值，达到上限给截断标记；每跳重定向的逐跳复检语义不变。顺带修正：流式上下文里传输层对端复核（DNS rebinding 纵深防御）第一次真实可取到 server_addr——回环对端会被拦（原 `client.request()` 组合下恒 None，复核形同虚设；"钉住解析"测试相应隔离该独立防线并注明）。回归测试：2MB 响应体在 max_chars=4000 下输出远小于响应体且带截断标记。
 - **沙箱监狱 tmpfs 挂载加显式 size 配额**（中-11）：三个 tmpfs（根/`/tmp`/`/dev/shm`）原先用默认大小（物理内存一半），而 RLIMIT_AS 只约束子进程地址空间、tmpfs 页计入 shmem/页缓存、RLIMIT_FSIZE 只限单文件 50MB——沙箱代码可以写任意多个 50MB 文件把宿主内存耗尽，四重命名空间与 rlimits 都拦不住。现在根 16m、`/tmp` 与 `/dev/shm` 各 32m（大产物走宿主盘工作区 bind，受 FSIZE 约束）。回归测试（监狱自检通过的环境）：33MB 写入 `/tmp` 被 ENOSPC 拒绝且沙箱正常返回。
 - **会话写路径统一纳入每会话锁**（中-10）：`_persist_session` 有锁而其余三个写方无锁——`start_run` 的用户消息追加写并发时各持陈旧副本互相整表覆盖（用户消息丢失）；`rename_session`/`archive_session` 持调用时读出的陈旧全量消息落库，触发 `save_session` 前缀不符的整表重写，可抹掉并发 run（含停车 run）刚持久化的协议消息。现在四个写方（start_run/rename/archive/delete）统一走每会话锁，且锁内**重读**最新消息再写。回归测试：并发 start_run 用户消息齐全、rename/archive 后消息不丢。
 - **审批审计移到原子认领成功之后**（中-9）：路由原先先落审计再调 `decide_approval`——stale `tool_call_id` 的审批返回 409，却已留下一行 `outcome=ok` 的"批准"记录；随后真正批准又落一行，同一 run 出现两次成功批准（实测复现）。现在 pending（工具名/参数，live-approval-259 的认领前快照语义保持）先捕获、审计在认领成功后落库；认领失败的 409 不留审计行。回归测试：409 后无审计行、成功审批恰好一条且带工具名与参数。

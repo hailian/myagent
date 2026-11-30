@@ -480,3 +480,37 @@ async def test_sandbox_tmpfs_quota_bounds_writes(settings, tmp_path):
     )
     assert "OSERR 28" in result["stdout"], f"33MB 写入应被 tmpfs 配额拒绝（ENOSPC）：{result['stdout']!r} {result['stderr']!r}"
     assert result["exit_code"] == 0
+
+
+async def test_http_request_caps_response_bytes(settings, monkeypatch):
+    """中-12：http_request 流式读取并按字节上限截断——原实现 response.text 无上限
+    读完整个 body 才截断，模型诱导访问大文件即服务端 OOM 面。"""
+    import httpx2 as httpx
+
+    from myagent.tools import builtin
+
+    big = "x" * 2_000_000  # 2MB 响应体，远超 max_chars×4 的有效上限
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=big)
+
+    transport = httpx.MockTransport(handler)
+    original = httpx.AsyncClient
+    mp = pytest.MonkeyPatch()
+    mp.setattr(httpx, "AsyncClient", lambda **kw: original(transport=transport, **{k: v for k, v in kw.items() if k != "transport"}))
+    mp.setattr(builtin, "check_host", lambda host, allowed=(): None)
+    try:
+        ctx = _r3_tool_ctx(settings)
+        result = await builtin.http_request.run({"url": "https://big.example/blob", "max_chars": 4000}, ctx)
+    finally:
+        mp.undo()
+    assert result.success and "HTTP 200" in result.output
+    assert len(result.output) < 100_000, f"输出必须远小于响应体：{len(result.output)}"
+    assert "已截断" in result.output, "达到字节上限应给出截断标记"
+
+
+def _r3_tool_ctx(settings):
+    from myagent.core.tools.base import ToolContext
+    from tests.test_agent_kernel import _ContainerStub
+
+    return ToolContext(user_id="bob", services=_ContainerStub(settings))

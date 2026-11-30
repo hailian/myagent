@@ -202,6 +202,12 @@ def _split_url(url: str) -> httpx2.URL:
     return parsed
 
 
+# 响应体读取的硬字节上限（全库核对三 中-12）：response.text 无上限地读完整个
+# body 才截断——模型诱导访问大文件（合法公网 URL）即服务端 OOM 面。有效上限
+# 取 max_chars×4（CJK UTF-8 约 3 字节/字符，留余量）与该硬上限的较小值。
+_MAX_RESPONSE_BYTES = 5_000_000
+
+
 @tool(
     risk_level=RiskLevel.WRITE,
     category="web",
@@ -230,6 +236,12 @@ async def http_request(
     if payload is not None:
         request_headers.setdefault("Content-Type", "application/json")
     target = _split_url(url)
+    byte_cap = min(_MAX_RESPONSE_BYTES, max(40_000, max_chars * 4))
+    status_code: int | None = None
+    reason_phrase = ""
+    content_type = ""
+    text = ""
+    truncated = False
     # 每跳独立 client：钉住解析的 backend 只对该跳的目标有效
     for _hop in range(4):  # manual redirects so every hop is re-checked
         await asyncio.to_thread(check_host, target.host, allowed)
@@ -243,35 +255,53 @@ async def http_request(
                 pinned_ip = resolved[0] if resolved else None
             except ValueError:
                 pinned_ip = None  # 不可解析：交给 httpx2 自然失败
-        async with httpx2.AsyncClient(
-            timeout=timeout,
-            follow_redirects=False,
-            **({"transport": _PinnedTransport(pinned_ip)} if pinned_ip else {}),
-        ) as client:
-            response = await client.request(method, str(target), content=payload, headers=request_headers)
-        # DNS rebinding 纵深防御：传输层能取到实际对端时仍复核（部分平台/代理
-        # 传输返回 None 则跳过——钉住解析已覆盖主路径）。
-        peer = _peer_addr_of(response)
-        if peer is not None and target.host not in allowed:
-            try:
-                peer_ip = ipaddress.ip_address(str(peer))
-            except ValueError:
-                peer_ip = None
-            if peer_ip is not None and _is_private(peer_ip):
-                raise PermissionError(f"connected peer {peer_ip} is a non-public address; blocked (DNS rebinding guard)")
-        if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
-            target = _split_url(str(target.join(response.headers["location"])))
-            if response.status_code == 303 or (response.status_code in (301, 302) and method == "POST"):
-                method, payload = "GET", None
-            continue
+        async with (
+            httpx2.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                **({"transport": _PinnedTransport(pinned_ip)} if pinned_ip else {}),
+            ) as client,
+            client.stream(method, str(target), content=payload, headers=request_headers) as response,
+        ):
+            # DNS rebinding 纵深防御：传输层能取到实际对端时仍复核（部分平台/代理
+            # 传输返回 None 则跳过——钉住解析已覆盖主路径）。
+            peer = _peer_addr_of(response)
+            if peer is not None and target.host not in allowed:
+                try:
+                    peer_ip = ipaddress.ip_address(str(peer))
+                except ValueError:
+                    peer_ip = None
+                if peer_ip is not None and _is_private(peer_ip):
+                    raise PermissionError(
+                        f"connected peer {peer_ip} is a non-public address; blocked (DNS rebinding guard)"
+                    )
+            if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
+                target = _split_url(str(target.join(response.headers["location"])))
+                if response.status_code == 303 or (response.status_code in (301, 302) and method == "POST"):
+                    method, payload = "GET", None
+                continue
+            status_code = response.status_code
+            reason_phrase = response.reason_phrase
+            content_type = response.headers.get("content-type") or ""
+            encoding = getattr(response, "encoding", None) or "utf-8"
+            pieces: list[bytes] = []
+            received = 0
+            async for piece in response.aiter_bytes():
+                pieces.append(piece)
+                received += len(piece)
+                if received >= byte_cap:
+                    break
+            text = b"".join(pieces).decode(encoding, errors="replace")
+            truncated = received >= byte_cap
         break
     else:
         raise ValueError("too many redirects")
-    text = response.text
+    if truncated:
+        text += f"\n…[响应超过 {byte_cap} 字节已截断]"
 
     return ToolResult.ok(
-        f"HTTP {response.status_code} {response.reason_phrase}\n{truncate_text(text, max_chars)}",
-        data={"status": response.status_code, "content_type": response.headers.get("content-type")},
+        f"HTTP {status_code} {reason_phrase}\n{truncate_text(text, max_chars)}",
+        data={"status": status_code, "content_type": content_type},
     )
 
 
