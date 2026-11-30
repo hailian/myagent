@@ -14,7 +14,7 @@ from myagent.rag.chunking import Chunk, chunk_text, chunk_with_metadata
 from myagent.rag.parsers import guess_title, parse_file
 from myagent.rag.retriever import BM25Index, HybridRetriever, LLMReranker, rrf_fuse
 from myagent.rag.service import KnowledgeService
-from myagent.rag.store import StoredChunk, VectorStore
+from myagent.rag.store import Document, StoredChunk, VectorStore
 from myagent.security.permissions import Principal
 from tests.fake_embedder import FakeEmbedder
 
@@ -762,3 +762,39 @@ def test_pdf_pages_map_offsets_align_with_cleaned_text():
         f"页界与清洗后文本错位：p2 offset={p2_offset}, map={page_map}"
     )
     assert page_map[0][1] <= p2_offset, "第一页区间不得覆盖第二页内容"
+
+
+def test_vector_store_concurrent_writes_do_not_crash(tmp_path):
+    """list.md 中-14：共享连接的写操作经线程锁串行化——execute/commit 两步无锁
+    时并发入库随机抛 'cannot commit - no transaction is active'（12 轮复现 1 次）。"""
+    import threading
+
+    store = VectorStore(tmp_path / "kb.db")
+    embedder = FakeEmbedder(16)
+    errors: list[Exception] = []
+
+    def worker(n: int) -> None:
+        try:
+            for i in range(5):
+                text = f"线程{n}文档第{i}段：退货政策与路由器固件。"
+                chunks = chunk_text(text, size=30, overlap=0, title=f"t{n}")
+                vecs = embedder.embed_sync([c.text for c in chunks])
+                doc = Document(id=f"d{n}_{i}", kb="kb", title=f"doc{n}-{i}", source="", chunk_count=len(chunks), created_at=0.0)
+                store.add_document(doc)
+                store.add_chunks(
+                    [
+                        StoredChunk(id=f"{doc.id}:{c.index}", document_id=doc.id, kb="kb", index=c.index, text=c.text, embedding=v)
+                        for c, v in zip(chunks, vecs, strict=False)
+                    ]
+                )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(n,)) for n in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert not errors, f"并发写崩溃：{errors[:3]}"
+    assert len(store.list_documents("kb")) == 30, "并发写入不得丢文档"
+    store.close()

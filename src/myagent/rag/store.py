@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +63,10 @@ class VectorStore:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        # 共享连接的写操作互斥（list.md 中-14）：execute 与 commit 两步无锁时，
+        # A 线程的隐式事务会被 B 线程的 commit 提前收掉——"cannot commit - no
+        # transaction is active" 随机崩溃（并发入库实测复现）。
+        self._write_lock = threading.Lock()
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS documents (
@@ -95,20 +100,21 @@ class VectorStore:
 
     # ───────────────────────── documents ─────────────────────────
     def add_document(self, document: Document) -> Document:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO documents "
-            "(id, kb, title, source, chunk_count, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                document.id,
-                document.kb,
-                document.title,
-                document.source,
-                document.chunk_count,
-                document.created_at,
-                json.dumps(document.metadata, ensure_ascii=False),
-            ),
-        )
-        self._conn.commit()
+        with self._write_lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO documents "
+                "(id, kb, title, source, chunk_count, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    document.id,
+                    document.kb,
+                    document.title,
+                    document.source,
+                    document.chunk_count,
+                    document.created_at,
+                    json.dumps(document.metadata, ensure_ascii=False),
+                ),
+            )
+            self._conn.commit()
         return document
 
     def get_document(self, document_id: str) -> Document | None:
@@ -123,14 +129,16 @@ class VectorStore:
         return [self._doc_from_row(row) for row in rows]
 
     def delete_document(self, document_id: str) -> bool:
-        cursor = self._conn.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
-        cursor2 = self._conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
-        self._conn.commit()
+        with self._write_lock:
+            cursor = self._conn.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
+            cursor2 = self._conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+            self._conn.commit()
         return cursor2.rowcount > 0 or cursor.rowcount > 0
 
     def rename_document(self, document_id: str, title: str) -> bool:
-        cursor = self._conn.execute("UPDATE documents SET title = ? WHERE id = ?", (title, document_id))
-        self._conn.commit()
+        with self._write_lock:
+            cursor = self._conn.execute("UPDATE documents SET title = ? WHERE id = ?", (title, document_id))
+            self._conn.commit()
         return cursor.rowcount > 0
 
     @staticmethod
@@ -147,33 +155,35 @@ class VectorStore:
 
     # ───────────────────────── chunks ─────────────────────────
     def add_chunks(self, chunks: list[StoredChunk]) -> int:
-        self._conn.executemany(
-            "INSERT OR REPLACE INTO chunks "
-            "(id, document_id, kb, idx, text, embedding, page, heading) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    chunk.id,
-                    chunk.document_id,
-                    chunk.kb,
-                    chunk.index,
-                    chunk.text,
-                    chunk.embedding.astype(np.float32).tobytes() if chunk.embedding is not None else None,
-                    chunk.page,
-                    chunk.heading,
-                )
-                for chunk in chunks
-            ],
-        )
-        self._conn.commit()
+        with self._write_lock:
+            self._conn.executemany(
+                "INSERT OR REPLACE INTO chunks "
+                "(id, document_id, kb, idx, text, embedding, page, heading) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        chunk.id,
+                        chunk.document_id,
+                        chunk.kb,
+                        chunk.index,
+                        chunk.text,
+                        chunk.embedding.astype(np.float32).tobytes() if chunk.embedding is not None else None,
+                        chunk.page,
+                        chunk.heading,
+                    )
+                    for chunk in chunks
+                ],
+            )
+            self._conn.commit()
         return len(chunks)
 
     def update_embedding(self, chunk_id: str, embedding: np.ndarray) -> None:
         """In-place vector refresh (re-embed migration, keeps text/index intact)."""
-        self._conn.execute(
-            "UPDATE chunks SET embedding = ? WHERE id = ?",
-            (embedding.astype(np.float32).tobytes(), chunk_id),
-        )
-        self._conn.commit()
+        with self._write_lock:
+            self._conn.execute(
+                "UPDATE chunks SET embedding = ? WHERE id = ?",
+                (embedding.astype(np.float32).tobytes(), chunk_id),
+            )
+            self._conn.commit()
 
     def dim_histogram(self, kb: str | None = None) -> dict[int, int]:
         """Vector byte-size histogram — dims*4 per chunk (0 = chunk without vector)."""
