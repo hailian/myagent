@@ -143,7 +143,6 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
         max_input_tokens=settings.context.max_input_tokens,
         keep_last=settings.context.keep_last,
         tool_result_max_tokens=settings.context.tool_result_max_tokens,
-        summary_trigger_ratio=settings.context.summary_trigger_ratio,
         summarizer=summarizer,
     )
     loop_services = LoopServices(

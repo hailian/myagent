@@ -122,13 +122,11 @@ class ContextBuilder:
         max_input_tokens: int,
         keep_last: int = 12,
         tool_result_max_tokens: int = 3_000,
-        summary_trigger_ratio: float = 0.7,
         summarizer: Summarizer | None = None,
     ) -> None:
         self.max_input_tokens = max_input_tokens
         self.keep_last = keep_last
         self.tool_result_max_tokens = tool_result_max_tokens
-        self.summary_trigger_ratio = summary_trigger_ratio
         self.summarizer = summarizer
 
     async def build(

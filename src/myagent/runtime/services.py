@@ -62,7 +62,6 @@ class AppServices:
             max_input_tokens=cfg.max_input_tokens,
             keep_last=cfg.keep_last,
             tool_result_max_tokens=cfg.tool_result_max_tokens,
-            summary_trigger_ratio=cfg.summary_trigger_ratio,
             summarizer=summarizer,
         )
 

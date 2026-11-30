@@ -202,6 +202,8 @@ def _server_settings(tmp_path, *, examples_dir_set: bool):
     cfg.auth.api_keys = {
         "admin": ApiKeySpec(key="r3-admin-key", subject="alice", roles=["admin"]),
         "editor": ApiKeySpec(key="r3-editor-key", subject="bob", roles=["editor"]),
+        "viewer": ApiKeySpec(key="r3-viewer-key", subject="carol", roles=["viewer"]),
+        "noperm": ApiKeySpec(key="r3-noperm-key", subject="dave", roles=[], permissions=[]),
     }
     cfg.cache.enabled = False
     cfg.ensure_dirs()
@@ -514,3 +516,56 @@ def _r3_tool_ctx(settings):
     from tests.test_agent_kernel import _ContainerStub
 
     return ToolContext(user_id="bob", services=_ContainerStub(settings))
+
+
+def test_dead_configs_and_permissions_removed():
+    """低-13：死配置与死权限清理——traces_enabled/log_prompts/summary_trigger_ratio/
+    agent.parallel_tool_calls 定义后从未被读取；agent:read/trace:read/memory:own
+    从未被 require。feedback:write 保留并接线到反馈端点。"""
+    from myagent.config import Settings
+
+    cfg = Settings(_env_file=None)
+    assert not hasattr(cfg.observability, "traces_enabled")
+    assert not hasattr(cfg.audit, "log_prompts")
+    assert not hasattr(cfg.context, "summary_trigger_ratio")
+    assert not hasattr(cfg.agent, "parallel_tool_calls")
+
+    from myagent.security.permissions import ROLE_PERMISSIONS, Principal, has_permission
+
+    for role in ("admin", "editor", "viewer"):
+        assert "trace:read" not in ROLE_PERMISSIONS.get(role, frozenset())
+        assert "agent:read" not in ROLE_PERMISSIONS.get(role, frozenset())
+        assert "memory:own" not in ROLE_PERMISSIONS.get(role, frozenset())
+    assert "feedback:write" in ROLE_PERMISSIONS["viewer"], "feedback:write 保留（已接线）"
+    editor = Principal.from_roles("x", ["editor"])
+    assert has_permission(editor, "feedback:write")
+    zero = Principal(subject="dave")
+    assert not has_permission(zero, "feedback:write")
+
+
+async def test_feedback_endpoint_requires_permission(tmp_path):
+    """低-13（接线面）：feedback:write 现在被真实检查——零权限 key 403，
+    viewer 正常打分。"""
+    async with _r3_live_server(tmp_path) as http:
+        headers = {"X-API-Key": "r3-viewer-key"}
+        session = (await http.post("/api/v1/sessions", headers=headers, json={"agent": "general"})).json()["session"]["id"]
+        # viewer 自己发起一次 run（离线 demo 模型直接完成）
+        stream = await http.post(
+            "/api/v1/chat",
+            headers=headers,
+            json={"session_id": session, "content": "现在几点了"},
+            timeout=30,
+        )
+        assert stream.status_code == 200
+        runs = (await http.get("/api/v1/runs", headers=headers, params={"session_id": session})).json()["runs"]
+        assert runs, "应产生一次 run"
+        run_id = runs[0]["id"]
+
+        r_zero = await http.post(
+            f"/api/v1/runs/{run_id}/feedback", headers={"X-API-Key": "r3-noperm-key"}, json={"rating": 1}
+        )
+        assert r_zero.status_code == 403, r_zero.text
+        r_viewer = await http.post(
+            f"/api/v1/runs/{run_id}/feedback", headers={"X-API-Key": "r3-viewer-key"}, json={"rating": 1}
+        )
+        assert r_viewer.status_code == 200, r_viewer.text

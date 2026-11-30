@@ -336,6 +336,9 @@ async def decide_approval(run_id: str, body: ApprovalRequest, state: StateDep, p
 
 @runs_router.post("/runs/{run_id}/feedback")
 async def add_feedback(run_id: str, body: FeedbackRequest, state: StateDep, principal: PrincipalDep):
+    # feedback:write 原先定义后从未被检查（全库核对三 低-13）：现在接线，零权限
+    # 自定义 key 不再能对任意可读 run 打分
+    require(principal, "feedback:write")
     run = await state.runner.get_run(run_id)
     if run is None:
         raise HTTPException(404, detail="run not found")

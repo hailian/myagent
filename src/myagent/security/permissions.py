@@ -20,7 +20,6 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "editor": frozenset(
         {
             "agent:run",
-            "agent:read",
             "agent:write",
             # 注意：editor 不持有 session:*——会话是属主私有的，跨属主访问
             # 只留给 admin（can_access_session，审计 P1-4）。editor 仍可创建
@@ -34,7 +33,6 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
             "tool:invoke:dangerous",
             "mcp:use",
             "eval:run",
-            "trace:read",
             "audit:read",
             "feedback:write",
             "approval:decide",
@@ -43,9 +41,7 @@ ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "viewer": frozenset(
         {
             "agent:run",
-            "agent:read",
             "kb:read",
-            "memory:own",
             "tool:invoke:safe",
             "tool:invoke:read",
             "feedback:write",

@@ -178,13 +178,11 @@ class ContextSettings(BaseModel):
     max_input_tokens: int = 24_000
     keep_last: int = 12
     tool_result_max_tokens: int = 3_000
-    summary_trigger_ratio: float = 0.7
 
 
 class AgentSettings(BaseModel):
     max_steps: int = 12
     step_max_iterations: int = 5  # ReAct iterations allowed per plan step
-    parallel_tool_calls: bool = True
     approval_policy: Literal["never", "dangerous", "write_and_dangerous"] = "dangerous"
     max_cost_per_run: float = 2.0
     max_seconds_per_run: float = 300.0
@@ -279,7 +277,6 @@ class AuthSettings(BaseModel):
 
 class AuditSettings(BaseModel):
     enabled: bool = True
-    log_prompts: bool = False  # include full prompts/outputs in audit records
     retention_days: int = 90
     purge_on_startup: bool = False  # true 时启动即清理一次（生产建议配合 cron/系统定时）
     # 设置后由 lifespan 起周期清理任务（小时）；None=不启用（仅启动一次性+手动）
@@ -289,7 +286,6 @@ class AuditSettings(BaseModel):
 
 
 class ObservabilitySettings(BaseModel):
-    traces_enabled: bool = True
     metrics_enabled: bool = True
     service_name: str = "myagent"
     otlp_endpoint: str | None = None  # enables the OpenTelemetry bridge
