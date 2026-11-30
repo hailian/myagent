@@ -29,6 +29,8 @@
 
 - **`approval.required` 事件落库脱敏**（中-9）：停车事件携带待审批调用的**原始 arguments**，而 `update_run` 的脱敏白名单没有 approval.required——Bearer 凭证明文落 run_events（保留期默认 14 天）并进 DB 备份、经 `GET /runs/{id}/events` 回放可见（实测复现）；同一次停车的 tool.call 事件却是 `"Authorization": "***"`，两份持久化口径不一致，与「run_events 不带明文凭证」的自述契约（二低-19）直接矛盾。现在 approval.required 与 tool.call 同走 `redact_mapping` 键名脱敏。回归测试：带凭证参数的危险工具停车后，DB 读回的事件无明文凭证且两事件口径一致。
 
+- **评测数据集非法 JSON 与未知 agent 统一 422**（中-10 + 低-28）：中-10——`EvalDataset.load` 的 `json.loads` 抛 `JSONDecodeError` 未映射，"文件存在但不是合法 JSON"的数据集实测 500 internal_error（3b8249d 只映射了 schema 非法的 ValidationError 半边），CLI eval 同样裸 traceback；现在 load 内统一映射 `InvalidInputError`（422 信封，schema 校验错误的回显改为截断的消息列表，不再携带 pydantic 的 input 字段）。低-28——数据集用例的 `agent` 字段未校验，未知 agent 直传 create_session → spec KeyError 未捕获 → 500（与三高-5 对 /chat 的同类修复不一致）；body 级未知 agent 原先返回 200 空报告（语义含糊）。现在 EvalRunner 用例级预检 + 路由 body 级预检均 422。回归测试：坏 JSON 文件 → 422 "not valid JSON"；ghost agent 用例 → 422；body 级未知 agent → 422（修复前分别 500/500/200）。
+
 #### 2026-11-30 全库核对批次·第三轮（对应 todo.md「全库核对第三轮」节，条目编号即其 高/中/低-N；补遗-N 为真实 API 回归发现）
 
 - **非法评测数据集返回 422 而非 500**（真实回归发现）：`EvalDataset.load` 的 pydantic ValidationError 未映射——格式错误的评测集请求实测 500 internal_error（用户输入错误当内部错误）。现映射为 422 `invalid_input` 信封（含校验明细，最多 5 条）。回归测试：坏 schema 数据集 → 422。

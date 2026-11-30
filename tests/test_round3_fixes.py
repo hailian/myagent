@@ -780,4 +780,5 @@ async def test_invalid_eval_dataset_returns_422(tmp_path):
         r = await http.post("/api/v1/evals/run", headers={"X-API-Key": "r3-editor-key"}, json={"dataset": "bad"})
         assert r.status_code == 422, r.text
         body = r.json()["error"]
-        assert body["code"] == "invalid_input" and "bad" in body["message"]
+        # 四中-10 后由 EvalDataset.load 统一映射 InvalidInputError（消息不再含数据集名）
+        assert body["code"] == "invalid_input" and "not a valid eval dataset" in body["message"]

@@ -13,6 +13,7 @@ import uuid
 from typing import Any
 
 from ..core.runtime.runner import AgentRunner
+from ..errors import InvalidInputError
 from ..security.permissions import Principal
 from .dataset import EvalDataset
 from .metrics import JUDGE_PASS_THRESHOLD, CaseResult, LLMJudge, aggregate, score_case
@@ -37,6 +38,14 @@ class EvalRunner:
         results: list[CaseResult] = []
         for case in dataset.filter(tags=tags, agent=agent):
             agent_name = agent or case.agent
+            # 用例级 agent 预检（全库核对四 低-28）：未知 agent 原先直传
+            # create_session → spec KeyError 未捕获 → 500（与三高-5 对 /chat 的
+            # 同类修复不一致）。坏数据集是调用方输入，422 快速失败。
+            if agent_name not in self.runner.agents.names():
+                raise InvalidInputError(
+                    f"dataset case '{case.id}' references unknown agent '{agent_name}'",
+                    details={"known": self.runner.agents.names()},
+                )
             session = await self.runner.create_session(f"eval:{eval_id}", agent_name, title=f"eval {case.id}")
             try:
                 run = await self.runner.start_run(session.id, case.query, principal=self.principal, agent=agent_name, wait=True)

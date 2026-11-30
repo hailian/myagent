@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
 from ..errors import AppError, ConflictError, InvalidInputError, PermissionDeniedError, RateLimitedError
 from ..security.permissions import can_access_session, require
@@ -530,20 +530,11 @@ async def evals_run(body: EvalRunRequest, state: StateDep, principal: PrincipalD
     from ..evals.metrics import LLMJudge
     from ..evals.runner import EvalRunner
 
-    try:
-        dataset = EvalDataset.load(dataset_path)
-    except ValidationError as exc:
-        # 数据集格式错误是调用方输入问题：422 而非裸 500（真实回归补遗：
-        # pydantic ValidationError 未映射，实测 500 internal_error）。
-        # input 回显截断：顶层非 dict 的文件会把整个文件内容放进 input——
-        # 422 明细不应成为文件内容外泄通道（全库核对四 高-2 配套）。
-        errors = [
-            {**err, "input": str(err.get("input"))[:200]} for err in exc.errors(include_url=False)[:5]
-        ]
-        raise InvalidInputError(
-            f"dataset '{body.dataset}' is not a valid eval dataset: {exc.error_count()} validation error(s)",
-            details={"path": str(dataset_path), "errors": errors},
-        ) from exc
+    # body 级 agent 预检（全库核对四 低-28）：未知 agent 原先返回 200 空报告（语义含糊）
+    if body.agent and body.agent not in state.runner.agents.names():
+        raise InvalidInputError(f"unknown agent '{body.agent}'", details={"known": state.runner.agents.names()})
+    # 数据集格式/JSON 非法由 EvalDataset.load 统一映射 InvalidInputError（中-10）
+    dataset = EvalDataset.load(dataset_path)
     judge = LLMJudge(state.services.router.llm()) if body.use_judge else None
     evaluator = EvalRunner(state.runner, judge=judge, principal=principal)
     report = await evaluator.run(dataset, agent=body.agent, tags=body.tags, use_judge=body.use_judge)

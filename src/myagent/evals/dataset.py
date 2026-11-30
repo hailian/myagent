@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+
+from ..errors import InvalidInputError
 
 
 class EvalCase(BaseModel):
@@ -40,8 +42,22 @@ class EvalDataset(BaseModel):
 
     @classmethod
     def load(cls, path: Path | str) -> EvalDataset:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls.model_validate(data)
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            # 文件存在但不是合法 JSON：调用方输入错误 → 422 信封而非裸 500
+            # （全库核对四 中-10——3b8249d 只映射了 schema 非法的 ValidationError
+            # 这一半；CLI 侧同样收到可操作的报错而不是 traceback）。
+            raise InvalidInputError(
+                f"dataset file is not valid JSON: {path} ({exc.msg} at line {exc.lineno})"
+            ) from exc
+        try:
+            return cls.model_validate(data)
+        except ValidationError as exc:
+            raise InvalidInputError(
+                f"dataset is not a valid eval dataset: {exc.error_count()} validation error(s)",
+                details={"errors": [e.get("msg") for e in exc.errors(include_url=False)[:5]]},
+            ) from exc
 
     def save(self, path: Path | str) -> None:
         Path(path).write_text(self.model_dump_json(indent=2), encoding="utf-8")

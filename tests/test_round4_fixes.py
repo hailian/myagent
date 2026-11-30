@@ -10,6 +10,7 @@ import json
 import socket
 import time
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -133,6 +134,42 @@ def test_eval_dataset_name_pattern_blocks_traversal():
     assert EvalRunRequest(dataset="customer_service").dataset == "customer_service"
 
 
+async def test_eval_bad_json_and_unknown_agent_422(tmp_path):
+    """中-10：文件存在但不是合法 JSON → 422 信封（修复前 500 internal_error，
+    3b8249d 只映射了 schema 非法那一半）；低-28：数据集用例引用未知 agent →
+    422（修复后端任务里裸 KeyError → 500），body 级未知 agent → 422 而非 200 空报告。"""
+    from myagent.errors import InvalidInputError
+    from myagent.evals.dataset import EvalDataset
+
+    bad_file = tmp_path / "not-json.json"
+    bad_file.write_text('{"name": "x", "cases": [}', encoding="utf-8")
+    with pytest.raises(InvalidInputError, match="not valid JSON"):
+        EvalDataset.load(bad_file)
+
+    from .test_round3_fixes import _r3_live_server
+
+    datasets = tmp_path / "datasets"
+    datasets.mkdir()
+    (datasets / "broken.json").write_text("not json at all {{{", encoding="utf-8")
+    (datasets / "ghost.json").write_text(
+        json.dumps({"name": "g", "cases": [{"id": "c1", "query": "hi", "agent": "ghost-agent"}]}), encoding="utf-8"
+    )
+    async with _r3_live_server(tmp_path, examples_dir_set=True) as http:
+        headers = {"X-API-Key": "r3-editor-key"}
+        # body 级未知 agent 预检需要一个存在且合法的数据集（夹具 examples_dir 指向 tmp）
+        smoke_src = Path(__file__).resolve().parents[1] / "datasets" / "smoke.json"
+        (tmp_path / "datasets" / "smoke.json").write_text(smoke_src.read_text(encoding="utf-8"), encoding="utf-8")
+        r = await http.post("/api/v1/evals/run", headers=headers, json={"dataset": "broken"})
+        assert r.status_code == 422 and r.json()["error"]["code"] == "invalid_input", r.text
+        assert "not valid JSON" in r.json()["error"]["message"]
+        r = await http.post("/api/v1/evals/run", headers=headers, json={"dataset": "ghost"})
+        assert r.status_code == 422, r.text
+        assert "ghost-agent" in r.json()["error"]["message"]
+        r = await http.post("/api/v1/evals/run", headers=headers, json={"dataset": "smoke", "agent": "no-such"})
+        assert r.status_code == 422, r.text
+        assert "unknown agent" in r.json()["error"]["message"]
+
+
 async def test_eval_traversal_and_input_echo(tmp_path):
     """黑盒：穿越名 → 422 且不触碰文件系统；顶层非 dict 数据集 → 422 且 details
     的 input 回显截断（修复前整个文件内容经 errors[0].input 原样回显）。"""
@@ -156,7 +193,8 @@ async def test_eval_traversal_and_input_echo(tmp_path):
         assert r.status_code == 422, r.text
         assert "TOPSECRET-VALUE" not in r.text, "422 明细不得回显整个文件内容"
         body = r.json()["error"]["details"]
-        assert body["errors"] and all(len(str(e.get("input", ""))) <= 200 for e in body["errors"])
+        # 中-10 后校验错误由 EvalDataset.load 统一映射：errors 为截断的消息列表（无 input 回显）
+        assert body["errors"] and all(isinstance(e, str) and len(e) <= 200 for e in body["errors"])
 
 
 # ───────────────────────── 高-3：fanout 停车/取消后不得留下孤儿兄弟任务 ─────────────────────────
