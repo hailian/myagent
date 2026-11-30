@@ -46,7 +46,9 @@ _DET_STD = np.array([0.225, 0.224, 0.229], dtype=np.float32)
 _DET_THRESH = 0.3
 _REC_HEIGHT = 48
 _REC_MAX_WIDTH = 3200
-_UNCLIP_MARGIN = 4  # px expansion around detected text boxes (input scale)
+_UNCLIP_MARGIN_RATIO = 0.2  # 检测框外扩比例（相对框高，list.md 低-32：固定 4px 对大字号/高分辨率首字符截断——'Invoice'→'nvoice'）
+_UNCLIP_MARGIN_MIN = 4  # px 外扩下限（小字号的官方近似）
+_UNCLIP_MARGIN_MAX = 10  # px 外扩上限（防止大框过度外扩引入相邻行串扰）
 _DESKEW_MIN_ANGLE = 0.3  # 小于此角度不旋转（双三次插值引入的模糊大于收益）
 _DESKEW_MAX_ANGLE = 15.0  # 大于此视为非扫描件（照片/海报），不做激进校正
 
@@ -267,7 +269,8 @@ class PPocrv6OCR:
             if bw < 3 or bh < 3:
                 continue
             # expand a little (text strokes sit inside the prob region) and map back
-            pad = _UNCLIP_MARGIN
+            # 外扩随框高自适应：小字号保持官方近似 4px，大字号按比例放大并封顶
+            pad = max(_UNCLIP_MARGIN_MIN, min(int(bh * _UNCLIP_MARGIN_RATIO), _UNCLIP_MARGIN_MAX))
             x0 = max(0, int((x - pad) / scale))
             y0 = max(0, int((y - pad) / scale))
             x1 = int((x + bw + pad) / scale)
