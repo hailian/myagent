@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import httpcore2
 import httpx2
 from pydantic import BaseModel
 
@@ -117,6 +118,61 @@ def _is_private(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified
 
 
+def _peer_addr_of(response: Any) -> str | None:
+    """传输层对端地址（list.md 中-8）：httpx2/httpcore 不暴露 response.peer_addr
+    （原修复读的属性不存在，复检是死代码）；真实对端在 network_stream 的
+    server_addr（= socket.getpeername）。取不到（如 ASGI 测试传输）返回 None，
+    复检跳过、退回连接前 check_host。"""
+    extensions = getattr(response, "extensions", None) or {}
+    stream = extensions.get("network_stream")
+    if stream is None:
+        return None
+    getter = getattr(stream, "get_extra_info", None) or getattr(stream, "get_extra", None)
+    if not callable(getter):
+        return None
+    try:
+        addr = getter("server_addr")
+    except Exception:  # noqa: BLE001 - 传输层差异（本地/代理传输）不中断请求
+        return None
+    if not addr:
+        return None
+    return str(addr[0]) if isinstance(addr, tuple | list) else str(addr)
+
+
+class _PinnedDNSBackend:
+    """把已校验的解析结果钉进 TCP 连接（list.md 中-8）。
+
+    connect 不再二次解析——check_host 校验与连接之间的 DNS rebinding TOCTOU
+    窗口就此关闭；TLS 的 SNI/证书校验仍用域名（backend 只替换 TCP 目标 IP）。
+    httpx2/httpcore2 的传输层取不到实际对端（server_addr 在常用组合下返回
+    None），连接后复检在多数环境拿不到数据，钉住解析才是可靠防线。"""
+
+    def __init__(self, ip: str) -> None:
+        from httpcore2._backends.anyio import AnyIOBackend
+
+        self._ip = ip
+        self._backend = AnyIOBackend()
+
+    async def connect_tcp(
+        self, host: str, port: int, timeout: float | None = None, local_address: str | None = None, socket_options: Any = None
+    ) -> Any:
+        # 只替换 TCP 目标为已校验 IP——host 参数（SNI/证书校验语义）由上层保留
+        return await self._backend.connect_tcp(
+            self._ip, port, timeout=timeout, local_address=local_address, socket_options=socket_options
+        )
+
+    def __getattr__(self, name: str):  # noqa: ANN204 - 其余接口透传默认 backend
+        return getattr(self._backend, name)
+
+
+class _PinnedTransport(httpx2.AsyncHTTPTransport):
+    """内部 pool 换成钉住解析 IP 的 backend（list.md 中-8）；请求转换逻辑不动。"""
+
+    def __init__(self, ip: str) -> None:
+        super().__init__()
+        self._pool = httpcore2.AsyncConnectionPool(network_backend=_PinnedDNSBackend(ip))
+
+
 def _resolve(host: str) -> list[str]:
     try:
         infos = socket.getaddrinfo(host, None)
@@ -173,29 +229,46 @@ async def http_request(
         request_headers.update(headers)
     if payload is not None:
         request_headers.setdefault("Content-Type", "application/json")
-    async with httpx2.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-        target = _split_url(url)
-        for _hop in range(4):  # manual redirects so every hop is re-checked
-            await asyncio.to_thread(check_host, target.host, allowed)
+    target = _split_url(url)
+    # 每跳独立 client：钉住解析的 backend 只对该跳的目标有效
+    for _hop in range(4):  # manual redirects so every hop is re-checked
+        await asyncio.to_thread(check_host, target.host, allowed)
+        pinned_ip: str | None = None
+        if target.host not in allowed:
+            # 校验过的解析结果直接钉进 connect（list.md 中-8）：连接不再二次
+            # 解析，DNS rebinding 的 TOCTOU 窗口关闭。允许清单内的内部 API 走
+            # 系统解析（管理员显式信任，可能有私有 DNS 语义）。
+            try:
+                resolved = await asyncio.to_thread(_resolve, target.host)
+                pinned_ip = resolved[0] if resolved else None
+            except ValueError:
+                pinned_ip = None  # 不可解析：交给 httpx2 自然失败
+        async with httpx2.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            **({"transport": _PinnedTransport(pinned_ip)} if pinned_ip else {}),
+        ) as client:
             response = await client.request(method, str(target), content=payload, headers=request_headers)
-            # DNS rebinding 缓解（list.md 低-8）：check_host 与连接之间窗口很小但仍
-            # 存在——校验实际对端 IP 归属，命中私网即中止
-            peer = getattr(response, "peer_addr", None) or getattr(getattr(response, "extensions", None) or {}, "peer_addr", None)
-            if peer is not None:
-                import ipaddress as _ip
+        # DNS rebinding 纵深防御：传输层能取到实际对端时仍复核（部分平台/代理
+        # 传输返回 None 则跳过——钉住解析已覆盖主路径）。
+        peer = _peer_addr_of(response)
+        if peer is not None and target.host not in allowed:
+            try:
+                peer_ip = ipaddress.ip_address(str(peer))
+            except ValueError:
+                peer_ip = None
+            if peer_ip is not None and _is_private(peer_ip):
+                raise PermissionError(f"connected peer {peer_ip} is a non-public address; blocked (DNS rebinding guard)")
+        if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
+            target = _split_url(str(target.join(response.headers["location"])))
+            if response.status_code == 303 or (response.status_code in (301, 302) and method == "POST"):
+                method, payload = "GET", None
+            continue
+        break
+    else:
+        raise ValueError("too many redirects")
+    text = response.text
 
-                peer_ip = _ip.ip_address(peer[0])
-                if _is_private(peer_ip):
-                    raise PermissionError(f"connected peer {peer_ip} is a non-public address; blocked (DNS rebinding guard)")
-            if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
-                target = _split_url(str(target.join(response.headers["location"])))
-                if response.status_code == 303 or (response.status_code in (301, 302) and method == "POST"):
-                    method, payload = "GET", None
-                continue
-            break
-        else:
-            raise ValueError("too many redirects")
-        text = response.text
     return ToolResult.ok(
         f"HTTP {response.status_code} {response.reason_phrase}\n{truncate_text(text, max_chars)}",
         data={"status": response.status_code, "content_type": response.headers.get("content-type")},

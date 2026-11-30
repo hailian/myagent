@@ -342,3 +342,62 @@ async def test_usage_counted_once_per_model_call(settings):
     assert budget.usage.input_tokens == 100, f"usage 被逐帧重复计入：{budget.usage.input_tokens}"
     assert budget.usage.output_tokens == 10
     assert abs(budget.usage.cost - 0.01) < 1e-9
+
+
+async def test_http_tool_pins_validated_resolution(monkeypatch):
+    """list.md 中-8：SSRF rebinding 防护改为"校验过的解析钉进 connect"——
+    连接阶段不再二次解析，check_host 与连接之间的 TOCTOU 窗口关闭。
+
+    实证方式：monkeypatch check_host 跳过前置校验后请求 localhost，统计
+    socket.getaddrinfo 对该主机的解析次数——钉住生效时恰为 1 次（只有工具
+    自己的解析；旧实现连接时 httpcore2 会第二次解析）。传输层对端复检
+    （_peer_addr_of）保留为纵深防御：httpx2/httpcore2 的 server_addr 在常用
+    组合下返回 None，取不到时跳过。"""
+    import asyncio
+    import socket as _socket
+
+    import myagent.tools.builtin as builtin
+
+    async def fake_server(reader, writer):
+        try:
+            await reader.read(4096)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await writer.drain()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            writer.close()
+
+    class _Tools:
+        http_allowed_hosts: list[str] = []
+        http_timeout = 5.0
+
+    class _Services:
+        settings = None
+        tools = _Tools()
+
+    class _Ctx:
+        services = _Services()
+
+    server = await asyncio.start_server(fake_server, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    calls: list[str] = []
+    real_gai = _socket.getaddrinfo
+
+    def counting_gai(host, *args, **kwargs):  # noqa: ANN001, ANN202
+        calls.append(host)
+        return real_gai(host, *args, **kwargs)
+
+    monkeypatch.setattr(_socket, "getaddrinfo", counting_gai)
+    monkeypatch.setattr(builtin, "check_host", lambda host, allowed: None)
+    try:
+        result = await builtin.http_request.fn(f"http://localhost:{port}/", ctx=_Ctx())
+        assert "HTTP 200" in result.output
+        host_resolves = [h for h in calls if h == "localhost"]
+        assert len(host_resolves) == 1, (
+            f"钉住后连接不应二次解析（旧实现 httpcore2 会再解析一次）：{calls}"
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+

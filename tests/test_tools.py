@@ -211,7 +211,13 @@ async def test_http_tool_round_trip(settings):
     transport = httpx.MockTransport(handler)
     original = httpx.AsyncClient
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=transport, **kw))
+    monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            # 注入的 fake transport 始终覆盖——http 工具在可解析场景会传钉住解析的
+            # transport（list.md 中-8），round-trip 测试只关心请求/响应转换
+            lambda **kw: original(transport=transport, **{k: v for k, v in kw.items() if k != "transport"}),
+        )
     monkeypatch.setattr(builtin, "check_host", lambda host, allowed=(): None)
     try:
         ctx = _ctx(settings)
