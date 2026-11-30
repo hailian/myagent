@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -146,3 +147,69 @@ def test_fastembed_hf_endpoint_user_value_preserved_on_load_failure(monkeypatch)
     with pytest.raises(EmbeddingError):
         embedder._ensure_loaded()
     assert os.environ["HF_ENDPOINT"] == "https://my-mirror.example.com"
+
+
+# ───────────────────────── 低-32k：评测工具计数只认实际执行 ─────────────────────────
+def _eval_run_stub(events: list[Any]) -> tuple[Any, Any]:
+    """最小 case/run 桩，供 score_case 离线打分。"""
+    case = SimpleNamespace(
+        id="c1",
+        expected_contains=[],
+        forbidden_contains=[],
+        expected_tools=["get_order"],
+        forbidden_tools=[],
+        must_cite=False,
+        must_not_call_tools=False,
+        max_latency_ms=None,
+        max_cost_usd=None,
+    )
+    run = SimpleNamespace(
+        output="ok",
+        status=SimpleNamespace(value="completed"),
+        error=None,
+        citations=[],
+        usage={"cost": 0.0},
+        events=events,
+        created_at=0.0,
+        finished_at=1.0,
+    )
+    return case, run
+
+
+def test_eval_tool_counting_ignores_unexecuted_tool_calls():
+    """TOOL_CALL 在执行前全量发出：审批停车/被拒的调用无 TOOL_RESULT，
+    不得计入已执行工具（list.md 低-32k，与审计链口径一致）。"""
+    from myagent.core.events import EventType
+    from myagent.evals.metrics import score_case
+
+    # 只有 TOOL_CALL（随后审批停车，从未执行）→ 不计入
+    events = [
+        SimpleNamespace(type=EventType.TOOL_CALL, data={"tool": "get_order", "tool_call_id": "c1"}),
+        SimpleNamespace(type=EventType.APPROVAL_REQUIRED, data={"tool": "get_order", "tool_call_id": "c1"}),
+    ]
+    case, run = _eval_run_stub(events)
+    result = score_case(case, run)
+    assert result.tool_calls == []
+    assert result.scores["tool_recall"]["pass"] is False
+    assert result.scores["tool_recall"]["missing"] == ["get_order"]
+
+    # 正例：TOOL_RESULT（执行后发出）才计入
+    executed = [SimpleNamespace(type=EventType.TOOL_RESULT, data={"tool": "get_order", "tool_call_id": "c1"})]
+    case2, run2 = _eval_run_stub(executed)
+    result2 = score_case(case2, run2)
+    assert result2.tool_calls == ["get_order"]
+    assert result2.scores["tool_recall"]["pass"] is True
+
+
+def test_eval_no_tools_metric_ignores_unexecuted_tool_calls():
+    """must_not_call_tools 口径同样只看实际执行：请求了工具但被审批拦下不算违例。"""
+    from myagent.core.events import EventType
+    from myagent.evals.metrics import score_case
+
+    events = [SimpleNamespace(type=EventType.TOOL_CALL, data={"tool": "web_search", "tool_call_id": "c9"})]
+    case, run = _eval_run_stub(events)
+    case.must_not_call_tools = True
+    case.expected_tools = []
+    result = score_case(case, run)
+    assert result.scores["no_tools"]["pass"] is True
+    assert result.scores["no_tools"]["called"] == []

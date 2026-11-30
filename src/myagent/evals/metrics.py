@@ -47,8 +47,10 @@ def score_case(case: Any, run: Any) -> CaseResult:
     """Run the deterministic metrics for one case against a finished run."""
     scores: dict[str, Any] = {}
     output = run.output or ""
-    # 引用枚举而非字面量：与 loops/runner 的发射点同源（外审小瑕疵）
-    tool_names = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_CALL]
+    # 只统计实际执行的工具（TOOL_RESULT）：TOOL_CALL 在执行前全量发出，审批停车/
+    # 被拒的调用从未执行，计入会让评测工具数虚高（list.md 低-32k；与审计链口径一致
+    # ——runner 审计订阅 TOOL_RESULT，理由相同）。引用枚举而非字面量：与发射点同源。
+    tool_names = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_RESULT]
     usage = run.usage or {}
 
     if case.expected_contains:

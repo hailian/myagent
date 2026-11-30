@@ -33,7 +33,7 @@ def _run_stub(**kwargs: Any) -> Any:
         "error": None,
         "citations": [{"index": 1, "title": "政策"}],
         "usage": {"steps": 2, "tool_calls": 1, "cost": 0.01},
-        "events": [SimpleNamespace(type="tool.call", data={"tool": "get_order"})],
+        "events": [SimpleNamespace(type="tool.result", data={"tool": "get_order"})],  # 评测只计实际执行的工具（TOOL_RESULT）
         "created_at": 0.0,
         "finished_at": 1.5,
     }
@@ -62,7 +62,7 @@ def test_score_case_all_metrics():
 
     failing = score_case(
         _Case(),
-        _run_stub(output="查无此单", events=[SimpleNamespace(type="tool.call", data={"tool": "web_search"})]),
+        _run_stub(output="查无此单", events=[SimpleNamespace(type="tool.result", data={"tool": "web_search"})]),
     )
     assert failing.passed is False
     failed_names = {name for name, verdict in failing.scores.items() if not verdict["pass"]}
