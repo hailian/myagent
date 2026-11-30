@@ -63,3 +63,7 @@
 3. ~~审批门 zip 修复 + sanitize 按 id 全历史匹配（高-3/中-6）~~ → ddbf0c4 / 1adb757（"dangerous 调用必须停车"断言已补）
 4. ~~输出护栏与流式的次序（中-7）~~ → c0daab5（message.* / run.completed 落库脱敏 + README 流式边界如实声明；todo 第一批中-13 的表述以本条 CHANGELOG 为准）
 5. ~~其余中低项~~ → 中-8 0e9c58c、中-9 27d8cfc、中-10 9f2f24c、中-11 1166347、中-12 3055c15、低-13 8275459、低-14 1a88ffc、低-15 ba8f365、低-16 fad5c1c、低-17 f5cc9ed、低-18 a50b65e、低-19 312917c、低-20 391489a、低-21 8de1b0c
+
+## 补遗（2026-11-30 真实 API 回归发现，当日修复）
+
+22. **取消停车 run 后历史留下未闭合的待审批 tool_call，后续 run 的真实模型会把被取消的危险操作重新发起**【实测】。高-1 修复清掉了 scratchpad 恢复快照（真实回归确认生效：新 run 重新走主管决策，`handoffs=[]`），但停车时随会话持久化的 `assistant(tool_calls)` 请求在取消后没有任何结果闭合——后续 run 的模型看到 sanitize 合成的 "(tool result unavailable)" 占位，把被用户取消的退款重新发起并二次停车（实测：supervisor 退款停车→取消→问"259/7 等于几"，真实 GLM 重新发起同参数退款）。deny 路径有闭合消息，cancel 路径没有。修复：`_cancel_parked` 与 deny 同款补 `tool_message("该操作已被用户取消…")`（经每会话锁，失败不影响终态化）。—— 已修复（见 CHANGELOG 补遗-22）

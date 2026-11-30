@@ -734,3 +734,37 @@ async def test_run_owner_check_fails_closed_when_session_missing(tmp_path):
             r_viewer = await http.get(path, headers={"X-API-Key": "test-viewer-key"})
             assert r_viewer.status_code == 404, f"{path} 会话缺失必须 fail-closed：{r_viewer.status_code} {r_viewer.text[:120]}"
             assert "现在几点了" not in r_viewer.text, "不得泄漏 run 内容"
+
+
+async def test_cancelled_park_closes_pending_tool_call(settings):
+    """补遗-22（真实模型回归发现）：取消停车 run 必须像 deny 一样给待审批的
+    tool_call 补结果闭合消息——否则历史里留下未答复的请求，后续 run 的模型会
+    把被用户取消的危险操作重新发起（实测 GLM 重新发起被取消的退款并二次停车）。"""
+    runner, _llm = make_kernel(
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 99})]),  # 停车
+            turn(content="算术问题的回答。"),
+        ],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    session = await runner.create_session("alice", "cs")
+    run1 = await runner.start_run(session.id, "退款", run_id="run-r3-cx1")
+    run1 = await _wait_park(runner, run1.id)
+    pending_id = run1.pending_call.id
+    assert await runner.request_cancel(run1.id) is True
+
+    stored = await runner.get_session(session.id)
+    closing = [m for m in stored.messages if m.role.value == "tool" and m.tool_call_id == pending_id]
+    assert closing, "取消后必须为待审批调用补工具结果闭合消息"
+    assert "取消" in closing[0].content
+
+    # 模型可见协议不再有悬空请求：sanitize 不需要合成占位结果
+    from myagent.core.llm.base import sanitize_for_provider
+
+    cleaned = sanitize_for_provider(stored.messages)
+    assert not any("tool result unavailable" in (m.content or "") for m in cleaned), "悬空请求应被真实闭合消息配对"
+    run2 = await runner.start_run(session.id, "顺便问下天气", run_id="run-r3-cx2")
+    run2 = await _wait_terminal(runner, run2.id)
+    assert run2.status is RunStatus.COMPLETED, run2.error
+    assert not run2.pending_call, "新 run 不得再次请求同一审批"

@@ -1033,8 +1033,29 @@ class AgentRunner:
             return False
         run.status = RunStatus.CANCELLED
         run.output = "(run cancelled)"
+        pending = run.pending_call
         run.pending_call = None
         run.finished_at = time.time()
+        # 停车时待审批的 tool_call 请求已随会话持久化——取消必须像 deny 一样补
+        # 工具结果闭合消息（全库核对三 补遗-22，真实模型回归发现）：否则历史里
+        # 留下未答复的 assistant(tool_calls)，后续 run 的模型看到 sanitize 合成的
+        # "(tool result unavailable)" 占位会把被用户取消的危险操作重新发起
+        # （实测：取消退款停车后问"259/7 等于几"，真实 GLM 重新发起同一退款并
+        # 二次停车）。经每会话锁追加，失败不影响终态化。
+        if pending is not None:
+            lock = self._session_locks.setdefault(run.session_id, asyncio.Lock())
+            async with lock:
+                with contextlib.suppress(Exception):
+                    session = await self.store.get_session(run.session_id)
+                    if session is not None:
+                        session.messages.append(
+                            tool_message(
+                                pending.id,
+                                "该操作已被用户取消（cancelled by user）。不要重新执行该操作。",
+                                name=pending.name,
+                            )
+                        )
+                        await self.store.save_session(session)
         emitter = EventEmitter(run.id)
         # 终态事件要推给在等 SSE 流的订阅者（全库核对一 中-12：原 emitter 无任何
         # sink，停车取消后 SSE 只能等 600s 空闲超时才断）
