@@ -242,30 +242,34 @@ def sanitize_for_provider(messages: list[Message]) -> list[Message]:
     assistant message with tool calls that has no matching ``tool`` reply, or a
     ``tool`` reply whose request was dropped; strict OpenAI-compatible endpoints
     reject both with a 400.
+
+    结果按 tool_call_id **全历史配对**（全库核对三 中-6）：原实现只认紧邻——
+    同会话并发 run 交错后，审批恢复追加的真实结果落在历史尾部，会被当"孤儿"
+    整条丢弃并在请求旁合成 "(tool result unavailable)" 假结果，模型被告知调用
+    未完成（已批准的退款可能被再次发起）。现在先把全部结果按 id 索引，重排到
+    各自请求的紧随位置；全程找不到请求的结果才按孤儿丢弃，找不到结果的请求
+    才补合成占位结果。
     """
+    results: dict[str, Message] = {}
+    for message in messages:
+        if message.role is Role.TOOL and message.tool_call_id:
+            results.setdefault(message.tool_call_id, message)  # 同 id 多条取第一条
+
     cleaned: list[Message] = []
-    pending: set[str] = set()
-
-    def close_pending() -> None:
-        for call_id in sorted(pending):
-            cleaned.append(
-                tool_message(
-                    call_id,
-                    "(tool result unavailable: the run was interrupted before this call completed)",
-                )
-            )
-        pending.clear()
-
     for message in messages:
         if message.role is Role.TOOL:
-            if message.tool_call_id in pending:
-                cleaned.append(message)
-                pending.discard(message.tool_call_id)
-            continue  # orphan result: its request was trimmed away
-        close_pending()
+            continue  # 结果在下方按请求就近重排
         cleaned.append(message)
-        pending = {call.id for call in message.tool_calls} if message.is_tool_call_request else set()
-    close_pending()
+        if message.is_tool_call_request:
+            for call in message.tool_calls:
+                matched = results.get(call.id)
+                cleaned.append(
+                    matched
+                    or tool_message(
+                        call.id,
+                        "(tool result unavailable: the run was interrupted before this call completed)",
+                    )
+                )
     return cleaned
 
 

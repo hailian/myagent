@@ -267,3 +267,32 @@ async def test_chat_with_unknown_agent_returns_422(tmp_path):
         # 不得留下 run 记录 / 不开 SSE 流（快速失败）
         runs = (await http.get("/api/v1/runs", headers=headers, params={"session_id": session})).json()["runs"]
         assert runs == []
+
+
+async def test_sanitize_keeps_interleaved_tool_result_after_resume(settings):
+    """中-6：同会话并发 run 交错后批准恢复——真实工具结果原先因"只认紧邻"被当
+    孤儿整条丢弃、请求旁合成 "(tool result unavailable)" 假结果（模型会以为调用
+    未完成而再次发起同一危险调用）。现在按 tool_call_id 全历史配对，真实结果
+    重排到请求紧随位置。"""
+    from myagent.core.llm.base import sanitize_for_provider
+    from myagent.core.types import Message, Role, ToolCall, tool_message, user_message
+
+    request = Message(role=Role.ASSISTANT, content="", tool_calls=[ToolCall(name="process_refund", arguments={})])
+    real_result = tool_message(request.tool_calls[0].id, "订单 ORD-1 已退款 99 元", name="process_refund")
+    history = [
+        user_message("退款"),
+        request,
+        user_message("顺便问下今天天气"),  # 并发的另一条 run 插入的消息
+        Message(role=Role.ASSISTANT, content="另一个问题的回答。"),
+        real_result,  # 审批恢复时追加在历史尾部（原实现在这里被丢弃）
+    ]
+    cleaned = sanitize_for_provider(history)
+    contents = [m.content for m in cleaned]
+    assert "订单 ORD-1 已退款 99 元" in contents, "真实结果不得被丢弃"
+    assert not any("tool result unavailable" in c for c in contents), "不得合成假结果"
+    # 结果必须紧跟其请求
+    assert cleaned.index(real_result) == cleaned.index(request) + 1
+    # 孤儿结果（全程无请求）仍按丢弃处理
+    orphan = tool_message("call_orphan", "孤儿结果")
+    cleaned2 = sanitize_for_provider([user_message("q"), orphan])
+    assert all(m.role.value != "tool" for m in cleaned2), "无请求的结果应被丢弃"

@@ -18,6 +18,7 @@
 
 #### 2026-11-30 全库核对批次·第三轮（对应仓库根 list.md，条目编号即其 高/中/低-N）
 
+- **`sanitize_for_provider` 改按 tool_call_id 全历史配对结果**（中-6）：原实现只认"请求后紧邻"的那条结果——同会话并发 run 交错后，审批恢复追加的真实工具结果落在历史尾部，被当"孤儿"整条丢弃并在请求旁合成 "(tool result unavailable)" 假结果，模型被告知调用未完成（已批准的退款极可能被再次发起，实测复现了该消息序列）。现在先把全部结果按 id 索引、重排到各自请求的紧随位置；全程找不到请求的结果仍按孤儿丢弃，找不到结果的请求才补合成占位（原有 sanitize 测试语义不变）。回归测试：交错历史中真实结果保留且紧跟请求、无假结果合成、无请求孤儿仍丢弃。
 - **chat 端点对非法 agent 名快速失败**（高-5）：agent 合法性原先只在 `create_session`/`build_loop` 里校验——新会话路径 KeyError 落成 500 internal_error（用户输入错误当内部错误）、已有会话路径 SSE 流 200 开启后无任何事件无 run 记录，客户端挂到 600s 空闲超时（实测复现，服务端仅 "Task exception was never retrieved" 留痕）。现在入口先查注册表，未知 agent 统一 422 `invalid_input` 信封（含可用清单），不开流、不留 run。回归测试：新会话/已有会话两条路径均 422 且无 run 残留。
 - **`POST /api/v1/evals/run` 默认配置必 500 的回归修复**（高-4）：75bba97 把 `Path(...)` 包裹弄丢——`examples_dir` 默认 None 时 `"datasets" / f"{x}.json"` 对 str 做除法直接 TypeError，任何未设 `MYAGENT_EXAMPLES_DIR` 的部署（含控制台评测页）评测端点全挂。恢复 Path 包裹。原有测试夹具全部显式传 `examples_dir` 故零覆盖——回归测试改用默认配置（不设 examples_dir）直接打端点断言 200。
 - **顺序工具路径审批门失效修复**（高-3）：`run_tools` 顺序路径（`parallel_tool_calls=false`）遇 dangerous 调用停车时，`zip(calls, results, strict=True)` 先于 `raise approval` 触发 `ValueError: zip() argument 2 is shorter`，被 runner 按普通异常收成 failed——审批门完全失效，危险调用永远等不到人工审批（实测：一批「退款+查订单」顺序执行 run 直接 failed）。改 `strict=False`：未执行的尾部调用本就没有结果，配对到哪算哪，已执行的 safe 结果照常落历史再停车。回归测试：顺序批含 dangerous 调用必须 `waiting_approval`（error 为空）→ 批准 → 恰好执行被批准的调用。
