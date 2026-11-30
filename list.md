@@ -66,4 +66,5 @@
 
 ## 补遗（2026-11-30 真实 API 回归发现，当日修复）
 
-22. **取消停车 run 后历史留下未闭合的待审批 tool_call，后续 run 的真实模型会把被取消的危险操作重新发起**【实测】。高-1 修复清掉了 scratchpad 恢复快照（真实回归确认生效：新 run 重新走主管决策，`handoffs=[]`），但停车时随会话持久化的 `assistant(tool_calls)` 请求在取消后没有任何结果闭合——后续 run 的模型看到 sanitize 合成的 "(tool result unavailable)" 占位，把被用户取消的退款重新发起并二次停车（实测：supervisor 退款停车→取消→问"259/7 等于几"，真实 GLM 重新发起同参数退款）。deny 路径有闭合消息，cancel 路径没有。修复：`_cancel_parked` 与 deny 同款补 `tool_message("该操作已被用户取消…")`（经每会话锁，失败不影响终态化）。—— 已修复（见 CHANGELOG 补遗-22）
+22. **取消停车 run 后历史留下未闭合的待审批 tool_call，后续 run 的真实模型会把被取消的危险操作重新发起**【实测】。高-1 修复清掉了 scratchpad 恢复快照（真实回归确认生效：新 run 重新走主管决策，`handoffs=[]`），但停车时随会话持久化的 `assistant(tool_calls)` 请求在取消后没有任何结果闭合——后续 run 的模型看到 sanitize 合成的 "(tool result unavailable)" 占位，把被用户取消的退款重新发起并二次停车（实测：supervisor 退款停车→取消→问"259/7 等于几"，真实 GLM 重新发起同参数退款）。deny 路径有闭合消息，cancel 路径没有。修复：`_cancel_parked` 与 deny 同款补 `tool_message("该操作已被用户取消…")`（经每会话锁，失败不影响终态化）。—— 已修复（ff61d8f）
+23. **非法评测数据集返回 500 而非 4xx**【实测】。`EvalDataset.load` 的 pydantic ValidationError 未映射——格式错误的评测集请求（真实回归实测）500 internal_error，用户输入错误被当成服务器内部错误。修复：映射为 422 `invalid_input` 信封（含校验明细）。 —— 已修复（3b8249d）
