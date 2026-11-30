@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
+
+import pytest
 
 
 # ───────────────────────── 中-20：Redis 应答缓存后端 ─────────────────────────
@@ -109,3 +112,37 @@ def test_redis_backend_recovers_after_backoff(monkeypatch):
     fake.fail = True
     backend.put("k2", _make_entry("q", "a"))
     assert backend._available is False
+
+
+# ───────────────────────── 低-21：HF_ENDPOINT 恢复覆盖失败路径 ─────────────────────────
+def _boom_shared_fastembed(model: str, cache_dir: str | None) -> Any:
+    raise RuntimeError("model files missing")
+
+
+def test_fastembed_hf_endpoint_restored_on_load_failure(monkeypatch):
+    """加载抛错也必须恢复 HF_ENDPOINT：否则进程内后续 HuggingFace 下载被永久导向镜像（list.md 低-21）。"""
+    from myagent.core.llm import embeddings as emb_mod
+    from myagent.errors import EmbeddingError
+
+    monkeypatch.delenv("HF_ENDPOINT", raising=False)
+    monkeypatch.setattr(emb_mod, "_shared_fastembed", _boom_shared_fastembed)
+
+    embedder = emb_mod.FastEmbedEmbedder("BAAI/bge-small-zh-v1.5")
+    assert os.environ["HF_ENDPOINT"] == "https://hf-mirror.com"  # 构造期已设默认值
+    with pytest.raises(EmbeddingError):
+        embedder._ensure_loaded()
+    assert "HF_ENDPOINT" not in os.environ, "加载失败后环境变量必须恢复原状"
+
+
+def test_fastembed_hf_endpoint_user_value_preserved_on_load_failure(monkeypatch):
+    """用户自设的 HF_ENDPOINT 不被改动，失败后仍保留用户值。"""
+    from myagent.core.llm import embeddings as emb_mod
+    from myagent.errors import EmbeddingError
+
+    monkeypatch.setenv("HF_ENDPOINT", "https://my-mirror.example.com")
+    monkeypatch.setattr(emb_mod, "_shared_fastembed", _boom_shared_fastembed)
+
+    embedder = emb_mod.FastEmbedEmbedder("BAAI/bge-small-zh-v1.5")
+    with pytest.raises(EmbeddingError):
+        embedder._ensure_loaded()
+    assert os.environ["HF_ENDPOINT"] == "https://my-mirror.example.com"

@@ -80,6 +80,8 @@ class FastEmbedEmbedder(Embedder):
         if self._model is None:
             try:
                 self._model = _shared_fastembed(self.model_name, self._cache_dir)
+                probe = next(iter(self._model.embed(["dim"])))
+                self._dim = int(np.asarray(probe).shape[0])
             except Exception as exc:
                 # 裸 traceback 不可操作（审计 P2：离线新环境 KB 入库/重嵌入直接崩）
                 raise EmbeddingError(
@@ -88,10 +90,11 @@ class FastEmbedEmbedder(Embedder):
                     "或配置 MYAGENT_EMBEDDINGS__PROVIDER=openai + BASE_URL/API_KEY 指向可用嵌入端点；"
                     "详见 README「已知边界」。"
                 ) from exc
-            probe = next(iter(self._model.embed(["dim"])))
-            self._dim = int(np.asarray(probe).shape[0])
-            if self._hf_endpoint_set:
-                os.environ.pop("HF_ENDPOINT", None)  # 我们设的默认值：加载完即恢复
+            finally:
+                # 恢复必须覆盖失败路径：加载抛错后进程环境若仍指向 hf-mirror，
+                # 后续所有 HuggingFace 下载都被永久导向第三方镜像（list.md 低-21）
+                if self._hf_endpoint_set:
+                    os.environ.pop("HF_ENDPOINT", None)  # 我们设的默认值：加载完（无论成败）即恢复
         return self._model
 
     def embed_sync(self, texts: list[str]) -> np.ndarray:
