@@ -11,11 +11,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+
+# Redis 异常后的重试退避秒数：到期自动放行重试（成功即恢复，失败再退避），
+# 避免"一次抖动 → 永久降级 → 须重启进程"（list.md 中-20）
+REDIS_RETRY_BACKOFF_SECONDS = 30.0
 
 
 @dataclass
@@ -43,18 +48,23 @@ class RedisCacheBackend:
         self.ttl = ttl_seconds
         self._client = redis_lib.Redis.from_url(url, decode_responses=False, socket_connect_timeout=2, socket_timeout=2)
         self._available = True
+        self._retry_at = 0.0  # 退避到期时刻（monotonic 时间戳），仅 _available=False 时有意义
 
     @staticmethod
     def _serialize(entry: CacheEntry) -> bytes:
-        import pickle
-
-        return pickle.dumps({"query": entry.query, "answer": entry.answer, "metadata": entry.metadata}, protocol=5)
+        # pickle → JSON：Redis 是多副本共享存储，pickle.loads 反序列化他人写入的
+        # 字节即成反序列化攻击面（list.md 中-20）。条目落盘字段全部是基本类型
+        # （query/answer 字符串 + metadata 基本类型字典，见 runner 调用点）；
+        # metadata 若混入非 JSON 值按字符串显式降级而不是让写入失败。
+        # embedding（ndarray）本就不跨副本传输，不序列化。
+        payload = {"query": entry.query, "answer": entry.answer, "metadata": entry.metadata}
+        return json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
 
     @staticmethod
-    def _deserialize(raw: bytes) -> CacheEntry:
-        import pickle
-
-        payload = pickle.loads(raw)
+    def _deserialize(raw: bytes | str) -> CacheEntry:
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        payload = json.loads(raw.decode("utf-8"))
         return CacheEntry(
             query_hash="",
             query=payload["query"],
@@ -63,8 +73,20 @@ class RedisCacheBackend:
             metadata=payload.get("metadata") or {},
         )
 
+    def _gate(self) -> bool:
+        """可用性闸门：退避期内直接跳过 Redis；退避到期放行本次重试。
+
+        重试成功后保持 _available=True（恢复正常）；再次失败会重新进入退避。
+        """
+        if self._available:
+            return True
+        if time.monotonic() >= self._retry_at:
+            self._available = True
+            return True
+        return False
+
     def get(self, key: str) -> CacheEntry | None:
-        if not self._available:
+        if not self._gate():
             return None
         try:
             raw = self._client.get(self.prefix + key)
@@ -72,21 +94,23 @@ class RedisCacheBackend:
                 return None
             self._client.expire(self.prefix + key, self.ttl)  # 命中续期
             return self._deserialize(raw)
-        except Exception:  # noqa: BLE001 - Redis 不可达 → 降级
+        except Exception:  # noqa: BLE001 - Redis 不可达 → 退避降级（到期自动重试）
             self._available = False
+            self._retry_at = time.monotonic() + REDIS_RETRY_BACKOFF_SECONDS
             return None
 
     def put(self, key: str, entry: CacheEntry) -> None:
-        if not self._available:
+        if not self._gate():
             return
         try:
             self._client.setex(self.prefix + key, self.ttl, self._serialize(entry))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - Redis 不可达 → 退避降级（到期自动重试）
             self._available = False
+            self._retry_at = time.monotonic() + REDIS_RETRY_BACKOFF_SECONDS
 
     def invalidate(self, agent: str | None = None) -> int:
         """清理本前缀下的缓存键；agent 给定时按条目 metadata 过滤（逐键读取）。"""
-        if not self._available:
+        if not self._gate():
             return 0
         removed = 0
         try:
@@ -106,8 +130,9 @@ class RedisCacheBackend:
                 except Exception:  # noqa: BLE001 - 单键损坏跳过
                     continue
             return removed
-        except Exception:  # noqa: BLE001 - Redis 不可达 → 静默降级
+        except Exception:  # noqa: BLE001 - Redis 不可达 → 退避降级（到期自动重试）
             self._available = False
+            self._retry_at = time.monotonic() + REDIS_RETRY_BACKOFF_SECONDS
             return removed
 
 
