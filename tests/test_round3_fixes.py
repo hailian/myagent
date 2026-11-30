@@ -701,3 +701,36 @@ async def test_python_execute_cleans_stale_workspaces(settings, tmp_path):
     assert len(remaining) <= 51, f"超出 keep_last 的最旧工作区应被清理：{len(remaining)}"
     assert "sess-000" not in remaining and "sess-001" not in remaining, "最旧两个应被删除"
     assert "sess-active" in remaining, "活动会话工作区保留"
+
+
+async def test_run_owner_check_fails_closed_when_session_missing(tmp_path):
+    """低-21：run 归属校验 fail-closed——会话查不到时原先跳过属主检查
+    （`if session and not ...` fail-open）。DB 后端删会话级联删 run 使窗口
+    不可达，但内存版存储删会话不删 run：这里绕过级联直接删会话行复现窗口，
+    断言 404 而非泄漏 run 全文。"""
+    import sqlite3
+
+    from tests.test_api import _live_server, make_settings
+
+    settings = make_settings(tmp_path)
+    async with _live_server(settings) as (http, _state):
+        headers = {"X-API-Key": "test-editor-key"}
+        session = (await http.post("/api/v1/sessions", headers=headers, json={"agent": "general"})).json()["session"]["id"]
+        stream = await http.post("/api/v1/chat", headers=headers, json={"session_id": session, "content": "现在几点了"}, timeout=30)
+        assert stream.status_code == 200
+        runs = (await http.get("/api/v1/runs", headers=headers, params={"session_id": session})).json()["runs"]
+        assert runs
+        run_id = runs[0]["id"]
+
+        # 绕过仓储级联：裸 SQL 只删会话行（内存版存储的等价场景）
+        db_file = settings.database_url.split("///", 1)[-1]
+        conn = sqlite3.connect(db_file)
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("DELETE FROM sessions WHERE id = ?", (session,))
+        conn.commit()
+        conn.close()
+
+        for path in (f"/runs/{run_id}", f"/runs/{run_id}/events"):
+            r_viewer = await http.get(path, headers={"X-API-Key": "test-viewer-key"})
+            assert r_viewer.status_code == 404, f"{path} 会话缺失必须 fail-closed：{r_viewer.status_code} {r_viewer.text[:120]}"
+            assert "现在几点了" not in r_viewer.text, "不得泄漏 run 内容"

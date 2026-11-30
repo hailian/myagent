@@ -256,9 +256,12 @@ async def get_run(run_id: str, state: StateDep, principal: PrincipalDep, include
     run = await state.runner.get_run(run_id)
     if run is None:
         raise HTTPException(404, detail="run not found")
+    # fail-closed（全库核对三 低-21）：原实现 `if session and not ...` 在会话查不到
+    # 时直接跳过属主检查（fail-open）——内存版 SessionStore 删会话不删 run，任何
+    # 登录用户即可读他人 run 全文。会话缺失一律 404。
     session = await state.runner.get_session(run.session_id)
-    if session and not can_access_session(principal, session.subject):
-        raise PermissionDeniedError("you do not have access to this run")
+    if session is None or not can_access_session(principal, session.subject):
+        raise HTTPException(404, detail="run not found")
     return {"run": _run_public(run, include_events=include_events)}
 
 
@@ -269,8 +272,8 @@ async def run_events(run_id: str, state: StateDep, principal: PrincipalDep, afte
     if run is None:
         raise HTTPException(404, detail="run not found")
     session = await state.runner.get_session(run.session_id)
-    if session and not can_access_session(principal, session.subject):
-        raise PermissionDeniedError("you do not have access to this run")
+    if session is None or not can_access_session(principal, session.subject):
+        raise HTTPException(404, detail="run not found")  # fail-closed（全库核对三 低-21）
     events = [e for e in run.events if e.seq > after_seq]
     return {
         "events": [
@@ -287,8 +290,8 @@ async def cancel_run(run_id: str, state: StateDep, principal: PrincipalDep):
     if run is None:
         raise HTTPException(404, detail="run not found")
     session = await state.runner.get_session(run.session_id)
-    if session and not can_access_session(principal, session.subject):
-        raise PermissionDeniedError("you do not have access to this run")
+    if session is None or not can_access_session(principal, session.subject):
+        raise HTTPException(404, detail="run not found")  # fail-closed（全库核对三 低-21）
     cancelled = await state.runner.request_cancel(run_id)
     await state.store.audit(actor=principal.subject, action="run.cancel", resource=run_id)
     return {"requested": cancelled}
@@ -300,8 +303,8 @@ async def decide_approval(run_id: str, body: ApprovalRequest, state: StateDep, p
     if run is None:
         raise HTTPException(404, detail="run not found")
     session = await state.runner.get_session(run.session_id)
-    if session and not can_access_session(principal, session.subject):
-        raise PermissionDeniedError("you do not have access to this run")
+    if session is None or not can_access_session(principal, session.subject):
+        raise HTTPException(404, detail="run not found")  # fail-closed（全库核对三 低-21）
     require(principal, "approval:decide")
     if run.status.value != "waiting_approval":
         # 对非停车 run 提交审批是调用方错误：409 而非 500（审计 P2，原实现
