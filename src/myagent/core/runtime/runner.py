@@ -246,6 +246,42 @@ class AgentRunner:
 
         emitter.subscribe(sink)
 
+    def _attach_event_buffer(self, loop: Any, run: RunRecord) -> None:
+        """事件缓冲（全库核对四 中-8）：环形缓冲（keep=1000）在**首次持久化之前**
+        就会截断——超长流式回答的 delta 挤掉开头的 agent.started/step.started/tool.call，
+        这些事件在任何存储里都不存在（重放缺口、评测 tool 计数与 OTel span 漏统计）。
+        订阅 emitter 把每个事件同步记入缓冲，攒满阈值批量落库一次（写放大可控）；
+        各持久化点经 `_collect_events` 合并环内 + 缓冲事件，终态/停车时尾部一并落库。
+        sink 在 run 任务内联执行（emit 即 await），与该任务自身的 update_run 天然串行，
+        无状态覆盖竞态。"""
+        buffer: list[AgentEvent] = []
+        loop.events_buffer = buffer  # type: ignore[attr-defined]
+
+        async def sink(event: AgentEvent) -> None:
+            buffer.append(event)
+            if len(buffer) < 500:
+                return
+            self._merge_buffered_events(run, loop)
+            with contextlib.suppress(Exception):
+                await self.store.update_run(run)
+
+        loop.events.subscribe(sink)  # type: ignore[attr-defined]
+
+    def _merge_buffered_events(self, run: RunRecord, loop: Any) -> None:
+        """环内 + 缓冲事件按 seq 合并进 run.events（缓冲去重清空）。"""
+        buffer: list[AgentEvent] = getattr(loop, "events_buffer", [])
+        by_seq: dict[int, AgentEvent] = {e.seq: e for e in run.events}
+        for event in (*loop.events.events, *buffer):
+            by_seq[event.seq] = event
+        run.events = [by_seq[seq] for seq in sorted(by_seq)]
+        persisted = {e.seq for e in run.events}
+        buffer[:] = [e for e in buffer if e.seq not in persisted]
+
+    def _collect_events(self, run: RunRecord, loop: Any) -> list[AgentEvent]:
+        """各持久化点的统一事件收集：环内 + 未落库缓冲（中-8），替代裸 `list(loop.events.events)`。"""
+        self._merge_buffered_events(run, loop)
+        return list(run.events)
+
     def _attach_audit(self, emitter: Any, run_id: str, session: SessionRecord, principal: Principal | None) -> None:
         """工具调用审计：只在真实执行（TOOL_RESULT）后落审计表，参数按 tool_call_id 从 TOOL_CALL 关联。
 
@@ -371,6 +407,7 @@ class AgentRunner:
         if spec.mode == "supervisor" and not subagents:
             subagents = {}
         loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
+        self._attach_event_buffer(loop, run)
         self._attach_fanout(loop.events, run.id)
         self._attach_audit(loop.events, run.id, session, effective)
         task = asyncio.create_task(
@@ -514,7 +551,7 @@ class AgentRunner:
                         EventType.MESSAGE_COMPLETED, {"content": refusal.content, "citations": [], "blocked": True}
                     )
                     staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
-                    run.events = list(loop.events.events)
+                    run.events = self._collect_events(run, loop)
                     await self.store.update_run(run)
                     await loop.events.flush(staged)
                     self._drop_principal(run.id)
@@ -544,7 +581,7 @@ class AgentRunner:
                 await loop.events.emit(EventType.CACHE_HIT, {"layer": cached.metadata.get("layer", "exact")})
                 await loop.events.emit(EventType.MESSAGE_COMPLETED, {"content": answer.content, "citations": [], "cached": True})
                 staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage, "cached": True})
-                run.events = list(loop.events.events)
+                run.events = self._collect_events(run, loop)
                 await self.store.update_run(run)
                 await loop.events.flush(staged)
                 self._drop_principal(run.id)
@@ -579,7 +616,7 @@ class AgentRunner:
                         "reason": exc.reason,
                     },
                 )
-                run.events = list(loop.events.events)
+                run.events = self._collect_events(run, loop)
                 await self.store.update_run(run)
             except asyncio.CancelledError:
                 # 停车写入窗口被 request_cancel 的 task.cancel() 打断（全库核对四
@@ -592,7 +629,7 @@ class AgentRunner:
                 run.output = "(run cancelled)"
                 run.finished_at = time.time()
                 staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while parking"})
-                run.events = list(loop.events.events)
+                run.events = self._collect_events(run, loop)
                 await self.store.update_run(run)
                 await loop.events.flush(staged)
                 await self._clear_recovery_snapshots(run.session_id)
@@ -604,7 +641,7 @@ class AgentRunner:
             run.output = "(run cancelled)"
             run.finished_at = time.time()
             staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
-            run.events = list(loop.events.events)
+            run.events = self._collect_events(run, loop)
             await self.store.update_run(run)
             await loop.events.flush(staged)
             await self._clear_recovery_snapshots(run.session_id)
@@ -615,7 +652,7 @@ class AgentRunner:
             run.output = "(run cancelled)"
             run.finished_at = time.time()
             staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
-            run.events = list(loop.events.events)
+            run.events = self._collect_events(run, loop)
             await self.store.update_run(run)
             await loop.events.flush(staged)
             await self._clear_recovery_snapshots(run.session_id)
@@ -659,7 +696,7 @@ class AgentRunner:
         run.finished_at = time.time()
         event_type = EventType.RUN_CANCELLED if cancelled else EventType.RUN_FAILED
         staged = loop.events.stage(event_type, {"error": run.error, "reason": "cancelled by user" if cancelled else run.error})
-        run.events = list(loop.events.events)
+        run.events = self._collect_events(run, loop)
         with contextlib.suppress(Exception):
             self._export_otel_spans(run, run.events)
         try:
@@ -721,7 +758,7 @@ class AgentRunner:
         # update_run → flush 让"轮询看到终态即事件完整"与"收到终态帧即状态可见"
         # 两个契约同时成立。
         staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
-        run.events = list(loop.events.events)
+        run.events = self._collect_events(run, loop)
         await self.store.update_run(run)
         try:
             await loop.events.flush(staged)
@@ -755,7 +792,7 @@ class AgentRunner:
                     )
             with contextlib.suppress(Exception):
                 self._export_otel_spans(run, loop.events.events)
-            run.events = list(loop.events.events)
+            run.events = self._collect_events(run, loop)
             await self.store.update_run(run)
         except asyncio.CancelledError:
             logger.info("run %s delivered; best-effort finalization cancelled (terminal state kept)", run.id)
@@ -842,6 +879,7 @@ class AgentRunner:
         try:
             subagents = {name: self.agents.get(name) for name in spec.subagents}
             loop = build_loop(self.services, spec, EventEmitter(run.id, keep=len(run.events) + 200), subagents)
+            self._attach_event_buffer(loop, run)
             self._attach_fanout(loop.events, run.id)
             # Replay past events so SSE subscribers reconnecting via the run endpoint see them.
             for event in run.events:
@@ -912,7 +950,7 @@ class AgentRunner:
                 run.error = f"{exc.__class__.__name__}: {exc}"
                 run.finished_at = time.time()
                 staged = loop.events.stage(EventType.RUN_FAILED, {"error": run.error})
-                run.events = list(loop.events.events)
+                run.events = self._collect_events(run, loop)
                 with contextlib.suppress(Exception):
                     self._export_otel_spans(run, run.events)
                 await self.store.update_run(run)
@@ -945,7 +983,7 @@ class AgentRunner:
             # 时，拒绝语义不能只留在内存。
             with contextlib.suppress(Exception):
                 await self._persist_session(session, state)
-        run.events = list(loop.events.events)
+        run.events = self._collect_events(run, loop)
         await self.store.update_run(run)
         task = asyncio.create_task(
             self._execute_resumed(run, session, loop, spec, principal, state, budget),
@@ -997,7 +1035,7 @@ class AgentRunner:
                         "reason": exc.reason,
                     },
                 )
-                run.events = list(loop.events.events)
+                run.events = self._collect_events(run, loop)
                 await self.store.update_run(run)
             except asyncio.CancelledError:
                 # 二次停车写入窗口被取消（全库核对四 中-6）：审批认领时 DB 已置
@@ -1010,7 +1048,7 @@ class AgentRunner:
                 run.output = "(run cancelled)"
                 run.finished_at = time.time()
                 staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while parking"})
-                run.events = list(loop.events.events)
+                run.events = self._collect_events(run, loop)
                 await self.store.update_run(run)
                 await loop.events.flush(staged)
                 await self._clear_recovery_snapshots(run.session_id)
@@ -1021,7 +1059,7 @@ class AgentRunner:
             run.status = RunStatus.CANCELLED
             run.finished_at = time.time()
             staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
-            run.events = list(loop.events.events)
+            run.events = self._collect_events(run, loop)
             await self.store.update_run(run)
             await loop.events.flush(staged)
             await self._clear_recovery_snapshots(run.session_id)
@@ -1031,7 +1069,7 @@ class AgentRunner:
             run.status = RunStatus.CANCELLED
             run.finished_at = time.time()
             staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
-            run.events = list(loop.events.events)
+            run.events = self._collect_events(run, loop)
             await self.store.update_run(run)
             await loop.events.flush(staged)
             await self._clear_recovery_snapshots(run.session_id)
@@ -1042,7 +1080,7 @@ class AgentRunner:
             run.error = f"{exc.__class__.__name__}: {exc}"
             run.finished_at = time.time()
             staged = loop.events.stage(EventType.RUN_FAILED, {"error": run.error})
-            run.events = list(loop.events.events)
+            run.events = self._collect_events(run, loop)
             with contextlib.suppress(Exception):
                 self._export_otel_spans(run, run.events)
             await self.store.update_run(run)

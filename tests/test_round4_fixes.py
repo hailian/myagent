@@ -459,3 +459,35 @@ async def test_fanout_park_snapshot_keeps_prior_round_reports(settings):
     )
     assert any(h.get("to") == "kb_qa" for h in snapshot.get("handoffs", [])), "停车快照丢失前几轮 handoff 记录"
     assert snapshot.get("inflight", {}).get("fanout") is True
+
+
+# ───────────────────────── 中-8：环形缓冲截断不得发生在首次持久化之前 ─────────────────────────
+
+
+async def test_event_ring_overflow_does_not_lose_early_events(settings):
+    """超长流式回答（chunk_size=1 → 1200 条 delta）+ 第二步：修复前环形缓冲
+    keep=1000 在终态首次 update_run 之前就截断——开头 205 条（agent.started/
+    step.started/首批 delta）在任何存储里都不存在，重放有永久缺口。修复后
+    缓冲 sink 攒批落库 + 各持久化点合并环内+缓冲，事件序列 1..N 完整连续。"""
+    from .test_agent_kernel import turn as kturn
+
+    spec = AgentSpec(name="cs", mode="react", max_steps=4)
+    runner, _llm = make_kernel(
+        [
+            # 长回答轮同时发起工具调用（流式 delta + 工具事件同一 run），随后收尾
+            kturn(content="长" * 1200, chunk_size=1, tool_calls=[("get_order", {"order_id": "ORD20240001"})]),
+            kturn(content="订单已发货，最终答复。"),
+        ],
+        settings,
+        specs=[spec],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "长回答然后查订单", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    seqs = [e.seq for e in run.events]
+    assert seqs == list(range(1, len(seqs) + 1)), f"事件序列有缺口：{len(seqs)} 条，首条 seq={seqs[0] if seqs else None}"
+    types = [e.type for e in run.events]
+    assert "agent.started" in types and "step.started" in types, "早期事件被环形截断丢失"
+    assert types.count("message.delta") >= 1200, "长回答的流式 delta 不得被环形截断挤掉"
+    tool_results = [e.type for e in run.events if e.type == "tool.result"]
+    assert tool_results == ["tool.result"], "tool 事件不得被挤掉（评测 tool 计数口径）"
