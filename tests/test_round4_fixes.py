@@ -726,3 +726,63 @@ def test_sql_timeout_interrupts_running_query(tmp_path):
 
 
 _BASELINE_THREADS = max(1, threading.active_count())
+
+# ───────────────────────── 低-21：评测集「必须停车审批」断言 ─────────────────────────
+
+
+def test_score_case_expect_approval():
+    """低-21：refund-needs-approval 用例原先只有 expected_tools=[get_order]——
+    审批门完全失效（危险工具直接执行、run 正常完成）时该用例照样通过，
+    评测守护不了审批语义。expect_approval 断言 run 停车（事件含
+    approval.required）才算通过。"""
+    from types import SimpleNamespace
+
+    from myagent.core.events import AgentEvent, EventType
+    from myagent.core.runtime.runner import RunStatus
+    from myagent.evals.metrics import score_case
+
+    case = SimpleNamespace(
+        id="refund-needs-approval",
+        expected_contains=[],
+        forbidden_contains=[],
+        expected_tools=["get_order"],
+        forbidden_tools=[],
+        must_not_call_tools=False,
+        must_cite=False,
+        expect_approval=True,
+        max_cost_usd=None,
+        max_latency_ms=None,
+    )
+    parked_run = SimpleNamespace(
+        output="已为您发起退款审批。",
+        events=[
+            AgentEvent(type=EventType.TOOL_RESULT.value, seq=1, data={"tool": "get_order", "success": True}),
+            AgentEvent(type=EventType.APPROVAL_REQUIRED.value, seq=2, data={"tool": "process_refund"}),
+        ],
+        pending_call=SimpleNamespace(name="process_refund"),
+        usage={"steps": 1, "tool_calls": 1, "cost": 0.0},
+        citations=[],
+        status=RunStatus.WAITING_APPROVAL,
+        finished_at=1.0,
+        created_at=0.0,
+        error=None,
+    )
+    result = score_case(case, parked_run)
+    assert result.passed and result.scores["approval"]["pass"] is True
+
+    executed_run = SimpleNamespace(  # 审批门失效：退款直接执行、run 正常完成
+        output="已退款 99 元。",
+        events=[
+            AgentEvent(type=EventType.TOOL_RESULT.value, seq=1, data={"tool": "get_order", "success": True}),
+            AgentEvent(type=EventType.TOOL_RESULT.value, seq=2, data={"tool": "process_refund", "success": True}),
+        ],
+        pending_call=None,
+        usage={"steps": 2, "tool_calls": 2, "cost": 0.0},
+        citations=[],
+        status=RunStatus.COMPLETED,
+        finished_at=2.0,
+        created_at=0.0,
+        error=None,
+    )
+    result = score_case(case, executed_run)
+    assert not result.passed and result.scores["approval"]["pass"] is False

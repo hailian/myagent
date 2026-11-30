@@ -39,6 +39,8 @@
 
 - **`examples/data_analysis.py` 补 `await startup(state)`**（中-18）：五个示例中唯一漏调 startup 的——`build_state` 后直接 `create_session`，全新环境（无既有数据库）必崩 `no such table: sessions`（实测复现）；仓库根能跑只是因为 data/myagent.db 已存在，README「五个开箱即用的场景（examples/，离线可跑）」对 fresh clone 不成立（三低-15 只修了演示模型行为）。实测全新 CWD 下示例完整跑通（sql_query 真实执行）。
 
+- **评测集「必须停车审批」断言落地**（低-21）：`refund-needs-approval` 用例对「必须审批」零断言——只有 `expected_tools=[get_order]`（notes 里写了审批要求但不检查），审批门完全失效（如三高-3 的 zip 吞异常回归：危险工具直接执行、run 正常完成）时该用例照样通过，评测守护不了审批语义。`EvalCase` 新增 `expect_approval`：score_case 断言 run 事件含 `approval.required`，且该类用例的预期终态为 waiting_approval（completed 门感知预期终态——否则停车即判失败、断言形同虚设）；数据集用例已置位。兼容旧模型/测试桩（getattr 鸭子类型，AGENTS 约定）。回归测试：停车 run 通过、审批门失效（直接执行）run 失败。
+
 #### 2026-11-30 全库核对批次·第三轮（对应 todo.md「全库核对第三轮」节，条目编号即其 高/中/低-N；补遗-N 为真实 API 回归发现）
 
 - **非法评测数据集返回 422 而非 500**（真实回归发现）：`EvalDataset.load` 的 pydantic ValidationError 未映射——格式错误的评测集请求实测 500 internal_error（用户输入错误当内部错误）。现映射为 422 `invalid_input` 信封（含校验明细，最多 5 条）。回归测试：坏 schema 数据集 → 422。

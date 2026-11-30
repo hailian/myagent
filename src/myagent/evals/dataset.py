@@ -28,6 +28,9 @@ class EvalCase(BaseModel):
     forbidden_tools: list[str] = Field(default_factory=list)
     must_cite: bool = False
     must_not_call_tools: bool = False
+    # 危险工具必须经人工审批（全库核对四 低-21）：审批门失效（如三高-3 的 zip
+    # 吞异常回归）时 expected_tools 照样通过——用例对"必须停车"零断言。
+    expect_approval: bool = False
     # Budgets (None = no limit).
     max_latency_ms: float | None = None
     max_cost_usd: float | None = None

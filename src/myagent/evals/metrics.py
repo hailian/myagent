@@ -67,6 +67,12 @@ def score_case(case: Any, run: Any) -> CaseResult:
         scores["tool_exclusion"] = {"pass": not violated, "violated": violated}
     if case.must_not_call_tools:
         scores["no_tools"] = {"pass": not tool_names, "called": tool_names}
+    if getattr(case, "expect_approval", False):  # 鸭子类型：旧用例模型/测试桩无该字段（AGENTS 约定）
+        # 必须停车等审批：run 事件里有 approval.required 才算通过（低-21）。
+        # 修复前 refund-needs-approval 用例只有 expected_tools=[get_order]——
+        # 审批门完全失效（危险工具直接执行）时该用例照样通过。
+        parked = any(e.type == EventType.APPROVAL_REQUIRED.value for e in run.events)
+        scores["approval"] = {"pass": parked, "pending": run.pending_call is not None}
     if case.must_cite:
         import re
 
@@ -80,7 +86,10 @@ def score_case(case: Any, run: Any) -> CaseResult:
     if case.max_cost_usd is not None:
         cost = usage.get("cost", 0.0)
         scores["cost"] = {"pass": cost <= case.max_cost_usd, "cost_usd": cost, "budget_usd": case.max_cost_usd}
-    scores["completed"] = {"pass": run.status.value == "completed", "status": run.status.value, "error": run.error}
+    # expect_approval 用例的预期终态是停车（waiting_approval）——completed 门必须
+    # 感知预期终态，否则「必须审批」用例停车即判失败、断言形同虚设（低-21）。
+    expected_status = "waiting_approval" if getattr(case, "expect_approval", False) else "completed"
+    scores["completed"] = {"pass": run.status.value == expected_status, "status": run.status.value, "error": run.error}
 
     return CaseResult(
         case_id=case.id,
