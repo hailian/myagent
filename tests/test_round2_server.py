@@ -88,3 +88,22 @@ def test_zero_permission_principal_lacks_agent_run():
     assert not has_permission(principal, "agent:run")
     for role in ("admin", "editor", "viewer"):
         assert has_permission(Principal.from_roles("u", [role]), "agent:run"), role
+
+
+# ───────────────────────── 低-18：端点权限缺口 ─────────────────────────
+async def test_kb_documents_and_evals_require_permissions(tmp_path: Path):
+    """GET /kb/documents 需 kb:read、GET /evals 需 eval:run（list.md 低-18）。"""
+    from tests.test_api import _live_server
+
+    settings = _settings_with_zero_key(tmp_path)
+    async with _live_server(settings) as (http, _state):
+        zero_docs = await http.get("/api/v1/kb/documents", headers={"X-API-Key": ZERO_KEY})
+        assert zero_docs.status_code == 403
+        zero_evals = await http.get("/api/v1/evals", headers={"X-API-Key": ZERO_KEY})
+        assert zero_evals.status_code == 403
+        # viewer 持有 kb:read：文档列表照常可读
+        viewer_docs = await http.get("/api/v1/kb/documents", headers={"X-API-Key": VIEWER_KEY})
+        assert viewer_docs.status_code == 200
+        # /evals 与兄弟端点 /evals/{id} 同用 eval:run（viewer 不持有，editor/admin 持有）
+        assert (await http.get("/api/v1/evals", headers={"X-API-Key": EDITOR_KEY})).status_code == 200
+        assert (await http.get("/api/v1/evals", headers={"X-API-Key": ADMIN_KEY})).status_code == 200

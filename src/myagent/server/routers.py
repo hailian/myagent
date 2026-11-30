@@ -444,6 +444,8 @@ async def ingest_file(
 
 @kb_router.get("/documents")
 async def kb_documents(state: StateDep, principal: PrincipalDep, kb: str | None = None):
+    # 与 /kb/search 同口径把门（list.md 低-18）：文档元数据不能对零权限 key 枚举
+    require(principal, "kb:read")
     docs = await state.services.knowledge.list_documents(kb)
     return {"documents": [d.public() for d in docs]}
 
@@ -502,6 +504,8 @@ async def evals_run(body: EvalRunRequest, state: StateDep, principal: PrincipalD
 
 @admin_router.get("/evals")
 async def evals_list(state: StateDep, principal: PrincipalDep):
+    # 与兄弟端点 /evals/{eval_id}、/evals/compare 同口径把门（list.md 低-18）
+    require(principal, "eval:run")
     if state.store is None:
         return {"runs": []}
     return {"runs": await state.store.list_eval_runs()}
