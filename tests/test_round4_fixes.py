@@ -786,3 +786,28 @@ def test_score_case_expect_approval():
     )
     result = score_case(case, executed_run)
     assert not result.passed and result.scores["approval"]["pass"] is False
+
+# ───────────────────────── 低-23：损坏 DOCX 落领域异常而非裸 500 ─────────────────────────
+
+
+def test_corrupt_docx_raises_retrieval_error(tmp_path):
+    """低-23：损坏 DOCX 上传原实现裸 `PackageNotFoundError`（非 AppError）→
+    500 internal_error；PDF 路径早有同款包裹。现统一为 RetrievalError（4xx 口径
+    由上层信封处理）。"""
+    from myagent.errors import RetrievalError
+    from myagent.rag.parsers import parse_bytes
+
+    with pytest.raises(RetrievalError, match="cannot read DOCX"):
+        parse_bytes(b"this is not a zip archive", "report.docx")
+
+
+def test_ctc_decode_skips_out_of_range_indices():
+    """低-26：rec.onnx 与字典不配套时 argmax 可命中 len(table)——裸 IndexError
+    会让整页/整个 PDF 入库崩溃。现跳过越界时间步。"""
+    from myagent.rag.ocr_ppocrv6 import PPocrv6OCR
+    import numpy as np
+
+    # argmax 序列 [1, 0, 2]：'A' → blank（跳过）→ 2 越界（字典长度 2，跳过）
+    logits = np.array([[0.1, 0.9, 0.0], [0.9, 0.1, 0.0], [0.0, 0.1, 0.9]], dtype=np.float32)
+    decoded = PPocrv6OCR._ctc_decode(logits[np.newaxis, :, :], ["<blank>", "A"])
+    assert decoded == "A", f"越界防护失效：{decoded!r}"

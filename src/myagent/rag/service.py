@@ -372,7 +372,9 @@ class KnowledgeService:
             for name in await self._all_kbs():
                 all_chunks.extend(await _to_thread(self.store.all_chunks, name))
             to_embed = [c for c in all_chunks if c.embedding is None or int(c.embedding.shape[0]) != current_dim]
-            self.store.recreate_collection_for_dim(current_dim)
+            # recreate 删/建集合在远程模式是阻塞 HTTP（QdrantClient timeout=10s）——
+            # 原实现直跑在事件循环上，重嵌入期间阻塞整个服务（全库核对四 低-25）
+            await _to_thread(self.store.recreate_collection_for_dim, current_dim)
             for start in range(0, len(to_embed), batch_size):
                 batch = to_embed[start : start + batch_size]
                 vectors = await self.embedder.embed([chunk.text for chunk in batch])

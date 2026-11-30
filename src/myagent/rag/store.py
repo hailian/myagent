@@ -238,15 +238,3 @@ class VectorStore:
         return {"documents": docs, "chunks": chunks}
 
 
-def cosine_matrix(query: np.ndarray, matrix: np.ndarray) -> np.ndarray:
-    """Cosine similarity of ``query`` against every row of ``matrix``."""
-    if matrix.size == 0:
-        return np.zeros(0)
-    q_norm = np.linalg.norm(query)
-    m_norms = np.linalg.norm(matrix, axis=1)
-    denom = q_norm * m_norms
-    denom[denom == 0] = 1e-9
-    return (matrix @ query) / denom
-
-
-__all__ = ["Document", "StoredChunk", "VectorStore", "cosine_matrix"]

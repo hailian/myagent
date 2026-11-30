@@ -103,17 +103,31 @@ class PPocrv6OCR:
         self._table: list[str] | None = None
 
     # ───────────────────────── model loading ─────────────────────────
+    @staticmethod
+    def _record_fingerprint(sidecar: Path, path: Path) -> None:
+        """TOFU 固定指纹（全库核对一 中-17 + 四 低-27）：首次落地即记录哈希。"""
+        try:
+            sidecar.write_text(_sha256_of(path), encoding="utf-8")
+        except OSError:
+            logger.warning("无法写入模型哈希旁车文件 %s（完整性校验将跳过）", sidecar)
+
     def _ensure_file(self, name: str, url: str | None = None) -> Path:
         path = self.model_dir / name
         sidecar = self.model_dir / (name + ".sha256")
         if not path.exists() or path.stat().st_size == 0:
             source = url or (_HF_BASE.format(kind="det" if "det" in name else "rec"))
-            _download(source, path)
-            # TOFU 固定指纹（全库核对一 中-17）：首次成功下载即记录哈希，后续加载校验
-            try:
-                sidecar.write_text(_sha256_of(path), encoding="utf-8")
-            except OSError:
-                logger.warning("无法写入模型哈希旁车文件 %s（完整性校验将跳过）", sidecar)
+            # 并发首下载互斥（全库核对四 低-27）：两进程同时走 _download 会在同一
+            # .part 路径交错写——首份文件可能损坏且首次加载即用。进程内锁挡住本
+            # 进程；跨进程余下的交错窗口由下载后哈希旁车 + 下次加载大声失败兜底。
+            with self._lock:
+                if not path.exists() or path.stat().st_size == 0:
+                    _download(source, path)
+                    self._record_fingerprint(sidecar, path)
+        elif not sidecar.exists():
+            # 本地预置权重（AGENTS「已知坑」的主形态）同样 TOFU 固定：首次加载即
+            # 记录指纹，此后文件被替换/损坏会在下次加载大声失败（原先旁车只在
+            # 下载路径写入——主部署路径的完整性从不校验）。
+            self._record_fingerprint(sidecar, path)
         if sidecar.exists():
             expected = sidecar.read_text(encoding="utf-8").strip()
             actual = _sha256_of(path)
@@ -315,10 +329,14 @@ class PPocrv6OCR:
         ids = logits.reshape(-1, logits.shape[-1]).argmax(axis=-1)  # per timestep
         decoded: list[str] = []
         prev = -1
+        limit = len(table)
         for idx in ids:
-            if idx != prev and idx != 0:
-                decoded.append(table[idx])
-            prev = idx
+            if idx != prev and 0 < int(idx) < limit:
+                # 越界防护（全库核对四 低-26）：rec.onnx 与字典不配套（两条字典
+                # 来源：preprocessor_config.json / inference.yml）时 argmax 可命中
+                # len(table)——裸 IndexError 会让整个 PDF 入库崩溃，跳过该时间步。
+                decoded.append(table[int(idx)])
+            prev = int(idx)
         return "".join(decoded)
 
     # ───────────────────────── public API ─────────────────────────
@@ -420,11 +438,4 @@ def get_ocr(model_dir: Path | str, **kwargs: Any) -> PPocrv6OCR:
     return _OCR_SINGLETON[key]
 
 
-async def ocr_pdf(pdf_path: Path | str, *, model_dir: Path | str, **kwargs: Any) -> tuple[str, list[tuple[int, int, int]]]:
-    """Async wrapper: runs the (lazy) singleton pipeline off the event loop."""
-    from ..utils import run_sync
-
-    return await run_sync(get_ocr(model_dir, **kwargs).recognize_pdf, pdf_path)
-
-
-__all__ = ["PPocrv6OCR", "ocr_pdf"]
+__all__ = ["PPocrv6OCR"]

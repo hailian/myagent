@@ -57,7 +57,7 @@ def parse_bytes(data: bytes, filename: str, ocr: Any | None = None) -> tuple[str
         handle.write(data)
         temp_path = Path(handle.name)
     try:
-        return parse_file(temp_path)
+        return parse_file(temp_path, ocr=ocr)  # ocr 透传（此前被丢弃——txt/md 类暂不涉 OCR，但接口应一致）
     finally:
         temp_path.unlink(missing_ok=True)
 
@@ -154,7 +154,10 @@ def _parse_docx(path: Path) -> tuple[str, list[tuple[int, int, int]] | None]:
         import docx  # python-docx
     except ImportError as exc:  # pragma: no cover
         raise RetrievalError("DOCX support requires the 'rag' extra: pip install 'myagent[rag]'") from exc
-    document = docx.Document(str(path))
+    try:
+        document = docx.Document(str(path))
+    except Exception as exc:  # noqa: BLE001 - 损坏/非 zip 文件：用户输入错误 → 领域异常而非裸 500（全库核对四 低-23，与 PDF 路径同口径）
+        raise RetrievalError(f"cannot read DOCX '{path.name}': {exc}") from exc
     paragraphs = [p.text.strip() for p in document.paragraphs if p.text.strip()]
     for table in document.tables:  # tables carry real content in business docs
         for row in table.rows:

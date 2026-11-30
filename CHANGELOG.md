@@ -43,6 +43,8 @@
 
 - **CI web 作业补 vitest 与 eslint**（低-20）：web 作业原先只跑 `npm run build`——43 个 vitest 用例与 eslint 只在本地生效，CI 对前端逻辑回归零保障（历史上「评测对比把数据集名当 ID」「运算符优先级」类 bug 恰是 tsc 抓不住的类型）。现在 web 作业依次跑 `npm test`、`npm run lint`、`npm run build`。
 
+- **RAG 收尾簇：损坏 DOCX 领域异常 / Qdrant recreate 离载 / OCR 完整性收口 / 死代码清理**（低-23/低-25/低-27 + 杂项）。低-23——损坏 DOCX 上传裸 `PackageNotFoundError`（非 AppError）落 500（PDF 路径早有同款包裹），现统一为 `RetrievalError`。低-25——Qdrant reembed 的 `recreate_collection_for_dim` 直跑事件循环（远程模式是 timeout=10s 的阻塞 HTTP），现 `_to_thread` 离载。低-27——TOFU 哈希旁车只覆盖下载路径：本地预置权重（AGENTS「已知坑」的主部署形态）既不校验也永不写旁车，首次加载即补记指纹；并发首下载的 `.part` 交错写窗口加进程内锁（跨进程残余由哈希大声失败兜底）。杂项——删除全仓零调用的 `store.cosine_matrix` 与 `ocr_ppocrv6.ocr_pdf` 包装、`parse_bytes` 非 pdf/docx 分支透传被丢弃的 `ocr` 参数。回归测试：损坏 DOCX → RetrievalError；CTC 越界时间步跳过不再 IndexError。
+
 #### 2026-11-30 全库核对批次·第三轮（对应 todo.md「全库核对第三轮」节，条目编号即其 高/中/低-N；补遗-N 为真实 API 回归发现）
 
 - **非法评测数据集返回 422 而非 500**（真实回归发现）：`EvalDataset.load` 的 pydantic ValidationError 未映射——格式错误的评测集请求实测 500 internal_error（用户输入错误当内部错误）。现映射为 422 `invalid_input` 信封（含校验明细，最多 5 条）。回归测试：坏 schema 数据集 → 422。
