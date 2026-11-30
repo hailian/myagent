@@ -299,23 +299,32 @@ class AgentRunner:
         return await self.store.get_session(session_id)
 
     async def rename_session(self, session_id: str, title: str) -> SessionRecord | None:
-        session = await self.store.get_session(session_id)
-        if session is None:
-            return None
-        session.title = title
-        await self.store.save_session(session)
-        return session
+        # 与 run 的会话写同锁（全库核对三 中-10）：锁内重读最新消息再落库——
+        # 无锁时持有陈旧全量消息的 save_session 会按前缀不符触发整表重写，
+        # 抹掉并发 run 刚持久化的协议消息。
+        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            session = await self.store.get_session(session_id)
+            if session is None:
+                return None
+            session.title = title
+            await self.store.save_session(session)
+            return session
 
     async def archive_session(self, session_id: str, archived: bool = True) -> SessionRecord | None:
-        session = await self.store.get_session(session_id)
-        if session is None:
-            return None
-        session.archived = archived
-        await self.store.save_session(session)
-        return session
+        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            session = await self.store.get_session(session_id)
+            if session is None:
+                return None
+            session.archived = archived
+            await self.store.save_session(session)
+            return session
 
     async def delete_session(self, session_id: str) -> bool:
-        return await self.store.delete_session(session_id)
+        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            return await self.store.delete_session(session_id)
 
     async def session_messages(self, session_id: str, limit: int | None = None) -> list[Message]:
         session = await self.store.get_session(session_id)
@@ -340,19 +349,24 @@ class AgentRunner:
         ``run_id`` lets SSE endpoints subscribe *before* the run starts so no
         event is missed.
         """
-        session = await self.store.get_session(session_id)
-        if session is None:
-            raise KeyError(f"unknown session '{session_id}'")
-        agent_name = agent or session.agent
-        spec = self.agents.get(agent_name)
-        run = RunRecord(id=run_id or new_id("run"), session_id=session_id, agent=agent_name, input=content)
-        effective = principal or Principal.from_roles(session.subject, ["editor"])
-        # 发起者角色随 run 持久化（全库核对二 低-24）：进程内 _principals 重启即失，
-        # 审批恢复只能回落 editor——viewer 发起的危险工具 run 会以 editor 权限执行。
-        run.principal_roles = list(effective.roles)
-        await self.store.create_run(run)
-        session.messages.append(user_message(content))
-        await self.store.save_session(session)
+        # 会话追加写与 _persist_session/rename/archive 同锁（全库核对三 中-10）：
+        # 锁内重读最新消息再追加——无锁时两个并发 start_run 各持陈旧副本互相
+        # 整表覆盖，用户消息瞬间丢失；且陈旧 save_session 会抹掉停车 run 的协议。
+        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            session = await self.store.get_session(session_id)
+            if session is None:
+                raise KeyError(f"unknown session '{session_id}'")
+            agent_name = agent or session.agent
+            spec = self.agents.get(agent_name)
+            run = RunRecord(id=run_id or new_id("run"), session_id=session_id, agent=agent_name, input=content)
+            effective = principal or Principal.from_roles(session.subject, ["editor"])
+            # 发起者角色随 run 持久化（全库核对二 低-24）：进程内 _principals 重启即失，
+            # 审批恢复只能回落 editor——viewer 发起的危险工具 run 会以 editor 权限执行。
+            run.principal_roles = list(effective.roles)
+            await self.store.create_run(run)
+            session.messages.append(user_message(content))
+            await self.store.save_session(session)
         subagents = {name: self.agents.get(name) for name in spec.subagents}
         if spec.mode == "supervisor" and not subagents:
             subagents = {}

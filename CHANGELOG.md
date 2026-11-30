@@ -18,6 +18,7 @@
 
 #### 2026-11-30 全库核对批次·第三轮（对应仓库根 list.md，条目编号即其 高/中/低-N）
 
+- **会话写路径统一纳入每会话锁**（中-10）：`_persist_session` 有锁而其余三个写方无锁——`start_run` 的用户消息追加写并发时各持陈旧副本互相整表覆盖（用户消息丢失）；`rename_session`/`archive_session` 持调用时读出的陈旧全量消息落库，触发 `save_session` 前缀不符的整表重写，可抹掉并发 run（含停车 run）刚持久化的协议消息。现在四个写方（start_run/rename/archive/delete）统一走每会话锁，且锁内**重读**最新消息再写。回归测试：并发 start_run 用户消息齐全、rename/archive 后消息不丢。
 - **审批审计移到原子认领成功之后**（中-9）：路由原先先落审计再调 `decide_approval`——stale `tool_call_id` 的审批返回 409，却已留下一行 `outcome=ok` 的"批准"记录；随后真正批准又落一行，同一 run 出现两次成功批准（实测复现）。现在 pending（工具名/参数，live-approval-259 的认领前快照语义保持）先捕获、审计在认领成功后落库；认领失败的 409 不留审计行。回归测试：409 后无审计行、成功审批恰好一条且带工具名与参数。
 - **工具调用过的回答不再落应答缓存**（中-8）：缓存原先对所有成功回答落条目——同一动作型请求（"帮我创建工单"）第二次发送时 exact 命中、跳过全部工具执行，却把上次的"工单 T2000 已创建"回放成事实（实测复现：第二次零工具调用、usage 全 0）。现在 `_finalize_success` 只缓存零工具调用的纯模型回答（`budget.tool_calls == 0` 门），README 缓存条目同步注明。回归测试：带工具的 run 不落缓存且二次发送真实执行工具；纯模型回答仍正常缓存。
 - **run_events 持久化对 `message.*`/`run.completed` 事件做 PII 脱敏 + 流式护栏边界如实声明**（中-7）：输出护栏的 block/脱敏改写只发生在收尾时的 `run.output`/会话历史，而 `message.completed`/`message.delta` 事件先于护栏实时产生并持久化——模型输出里的手机号原样落 run_events 并经 `GET /runs/{id}/events` 重放可见（实测复现；4c478ef 只覆盖了 tool.call）。现在持久化层对这几类事件的 text/content/reasoning/output 字段按审计同口径 `redact_text`。README「安全设计」补流式边界如实声明：block 无法撤回已流出的 delta，重放/历史以 run.output 为权威口径。已知边界（测试注明）：delta 逐帧脱敏对跨 chunk 切开的 PII 不可靠（流式通道本身同理）。回归测试：DB 级 run 落库后逐事件无原手机号、message.completed 脱敏、非敏感文本保留。

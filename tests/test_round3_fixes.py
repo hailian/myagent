@@ -415,3 +415,35 @@ async def test_failed_approval_claim_leaves_no_audit_row(tmp_path):
         mine = [r for r in rows if r["resource"] == run_id]
         assert len(mine) == 1, f"409 不得留审计行，成功审批恰好一条：{[(r['outcome'], r['detail']) for r in mine]}"
         assert mine[0]["outcome"] == "ok" and mine[0]["detail"]["tool"] == "process_refund"
+
+
+async def test_concurrent_start_runs_and_metadata_writes_are_locked(settings):
+    """中-10：start_run 的会话追加写与 rename/archive 的元数据写统一纳入每会话锁，
+    且锁内重读最新消息——并发发起不再互相整表覆盖（用户消息丢失），元数据写不再
+    抹掉并发 run 持久化的协议消息。"""
+    runner, _llm = make_kernel(
+        [turn(content="回答一。"), turn(content="回答二。"), turn(content="回答三。")],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    session = await runner.create_session("alice", "cs")
+    runs = await asyncio.gather(
+        runner.start_run(session.id, "问题一", run_id="run-r3-l1"),
+        runner.start_run(session.id, "问题二", run_id="run-r3-l2"),
+    )
+    for run in runs:
+        await _wait_terminal(runner, run.id)
+    stored = await runner.get_session(session.id)
+    user_contents = [m.content for m in stored.messages if m.role.value == "user"]
+    assert user_contents == ["问题一", "问题二"], f"并发发起的用户消息不得互相覆盖：{user_contents}"
+    assert sum(1 for m in stored.messages if m.role.value == "assistant") == 2
+
+    # 元数据写（rename/archive）不得抹掉会话消息
+    renamed = await runner.rename_session(session.id, "改名后的会话")
+    assert renamed is not None and renamed.title == "改名后的会话"
+    stored = await runner.get_session(session.id)
+    assert [m.content for m in stored.messages if m.role.value == "user"] == ["问题一", "问题二"]
+    archived = await runner.archive_session(session.id, archived=True)
+    assert archived is not None and archived.archived is True
+    stored = await runner.get_session(session.id)
+    assert len(stored.messages) == 4, "元数据写后消息不得丢失"
