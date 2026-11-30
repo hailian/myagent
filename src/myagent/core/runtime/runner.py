@@ -384,6 +384,30 @@ class AgentRunner:
         """非停车终态时回收 principal 登记（停车 run 的登记要留到审批恢复）。"""
         self._principals.pop(run_id, None)
 
+    async def _clear_recovery_snapshots(self, session_id: str) -> None:
+        """终态化时清掉本会话的循环恢复快照（全库核对三 高-1）。
+
+        plan_execute/supervisor 把续跑快照写进会话 scratchpad（loops.py
+        _save_plan_state/_save_supervisor_state），但取消/失败路径原先不清理——
+        同会话下一个 run 会误入恢复分支，用旧计划/旧子代理转写劫持全新任务
+        （实测：取消停车后发"你好"仍续跑旧退款计划）。恢复路径再次停车时
+        循环会先刷新快照，不受本清理影响。"""
+        lock = self._session_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            try:
+                session = await self.store.get_session(session_id)
+            except Exception:  # noqa: BLE001 - 存储不可用时跳过清理，不影响终态化
+                return
+            if session is None or not isinstance(session.scratchpad, dict):
+                return
+            removed = [key for key in ("plan_execute", "supervisor") if key in session.scratchpad]
+            if not removed:
+                return
+            for key in removed:
+                session.scratchpad.pop(key, None)
+            with contextlib.suppress(Exception):
+                await self.store.save_session(session)
+
     async def _persist_session(self, session: SessionRecord, state: Any) -> None:
         """会话持久化（全库核对一 高-7）：以库内现行为基线按消息 id 合并，本 run 只追加新消息。
 
@@ -538,6 +562,7 @@ class AgentRunner:
             run.events = list(loop.events.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            await self._clear_recovery_snapshots(run.session_id)
             self._drop_principal(run.id)
             return
         except asyncio.CancelledError:
@@ -548,6 +573,7 @@ class AgentRunner:
             run.events = list(loop.events.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            await self._clear_recovery_snapshots(run.session_id)
             self._drop_principal(run.id)
             return
         except Exception as exc:  # noqa: BLE001 - any loop failure fails the run visibly
@@ -592,6 +618,8 @@ class AgentRunner:
             await loop.events.flush(staged)
         except Exception:  # noqa: BLE001 - 终态化自身的存储故障只记日志（调用方已在异常处理中）
             logger.exception("failed to persist terminal state for run %s", run.id)
+        with contextlib.suppress(Exception):
+            await self._clear_recovery_snapshots(run.session_id)
         self._drop_principal(run.id)
 
     async def _finalize_success(
@@ -813,6 +841,7 @@ class AgentRunner:
                     self._export_otel_spans(run, run.events)
                 await self.store.update_run(run)
                 await loop.events.flush(staged)
+                await self._clear_recovery_snapshots(run.session_id)
                 self._drop_principal(run.id)
                 raise
         else:
@@ -891,6 +920,7 @@ class AgentRunner:
             run.events = list(loop.events.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            await self._clear_recovery_snapshots(run.session_id)
             self._drop_principal(run.id)
             return
         except asyncio.CancelledError:
@@ -900,6 +930,7 @@ class AgentRunner:
             run.events = list(loop.events.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            await self._clear_recovery_snapshots(run.session_id)
             self._drop_principal(run.id)
             return
         except Exception as exc:  # noqa: BLE001
@@ -912,6 +943,7 @@ class AgentRunner:
                 self._export_otel_spans(run, run.events)
             await self.store.update_run(run)
             await loop.events.flush(staged)
+            await self._clear_recovery_snapshots(run.session_id)
             self._drop_principal(run.id)
             return
         await self._finalize_success(
@@ -967,6 +999,7 @@ class AgentRunner:
         staged = emitter.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while waiting for approval"})
         await self.store.update_run(run)
         await emitter.flush(staged)
+        await self._clear_recovery_snapshots(run.session_id)
         self._drop_principal(run.id)
         return True
 
