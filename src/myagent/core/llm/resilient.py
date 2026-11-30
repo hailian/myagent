@@ -308,6 +308,13 @@ class ResilientLLM(BaseLLM):
                 except StopAsyncIteration:
                     source = agen  # empty stream: nothing to replay
                     break
+                except (asyncio.CancelledError, GeneratorExit):
+                    # 消费者在首包等待中放弃（停止/断连）：与首包后的 finally（aborted
+                    # 分支）和 chat 路径同口径——仅释放探针闸门、不计失败。漏掉这一步
+                    # _probing 永不复位，该模型被永久跳过（list.md 高-4）。
+                    breaker.record_aborted()
+                    await agen.aclose()
+                    raise
                 except Exception as exc:  # noqa: BLE001 - normalized below
                     last_error = exc
                     breaker.record_failure()

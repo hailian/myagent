@@ -646,3 +646,39 @@ async def test_remote_embedder_via_mock_endpoint():
     assert (vectors[0] == vectors[1]).all()
     await embedder.aclose()
     await http.aclose()
+
+
+class _HungFirstChunkStream(BaseLLM):
+    """首包永不到达的流——用于测试消费者在首包等待窗口取消。"""
+
+    kind = "hung"
+
+    def __init__(self) -> None:
+        super().__init__(model="hung")
+
+    async def stream(self, messages, params=None):  # type: ignore[override]
+        await asyncio.sleep(5)  # 首包挂起（idle 超时远大于测试窗口）
+        yield LLMChunk(delta_content="a")  # pragma: no cover - 不可达
+
+
+async def test_half_open_probe_cancelled_before_first_chunk_releases_gate():
+    """list.md 高-4：half-open 探针在"首包等待中"被取消同样必须释放闸门。
+
+    原修复只盖住了首包之后的窗口（finally 的 aborted 分支）——首包窗口里
+    CancelledError 不经 except Exception，_probing 永不复位，模型被永久跳过。
+    """
+    import time
+
+    inner = _HungFirstChunkStream()
+    breaker = CircuitBreaker("hung", failure_threshold=1, reset_timeout=0.05)
+    inner.circuit_breaker = breaker
+    llm = ResilientLLM(inner, retry=_fast_retry())
+    breaker.record_failure()
+    time.sleep(0.12)  # 进入 half_open
+    gen = llm.stream([user_message("q")])
+    task = asyncio.create_task(gen.__anext__())
+    await asyncio.sleep(0.05)  # 探针在途（首包窗口内）
+    task.cancel()  # 消费者放弃
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert breaker.allow() is True, "首包窗口取消后闸门必须释放（修复前永久卡死）"
