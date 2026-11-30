@@ -16,6 +16,22 @@
 
 ### Fixed
 
+#### 2026-11-30 第二轮全库核对批次（list.md 第二轮 32 项当日全部修复；基线 252→299 用例）
+
+- **沙箱文件监狱两处高危收口**（高-1/高-2）：`unshare -r` 命名空间内 CAP_SYS_CHROOT 始终可用，chroot 监狱被经典 double-chroot 逃逸（实测逃逸后列宿主根、读仓库 `.env`）——监狱改 pivot_root：tmpfs 提升为命名空间根挂载、旧根立即卸载，向上爬在根挂载处被内核钉住（729c6f4）；venv/系统目录 bind 挂载无 `-o ro`，沙箱可写真实 venv 的 site-packages（实测写入宿主可见，`.pth` 即宿主持久化代码执行）——全部改只读绑定、失败跳过不回退可写（3629cc3）。
+- **审批与 run 生命周期**（高-3/中-9/中-10/高-5）：审批校验前置到原子认领之前、认领后准备失败回滚到 waiting_approval、approve 执行阶段失败终态化 failed——一次 stale `tool_call_id` 不再永久楔死 run（1a6b5ae）；deny 路径补写 tool_call 请求前去重，不再产生同 id 双请求+合成假工具结果（f980504）；`_finalize_success` 纳入异常/取消兜底，收尾故障把 run 终态化而非永久 running（f653194）；plan_execute/supervisor 审批恢复从停车点续跑——计划/进度/子代理转写随会话 scratchpad 持久化，不重新规划、不重复派发、已批准的退款不再二次请求审批（cf2b0da、4eb163a，fanout 路径被 `except Exception` 吞掉的审批停车一并上抛）。
+- **熔断与流式**（高-4/低-32 usage）：half-open 探针在"首包等待窗口"被取消同样释放闸门（原修复只盖首包之后，`_probing` 永不复位致模型被永久跳过）（329873b）；逐 chunk 回报 usage 的兼容层不再把 token/成本按 chunk 数成倍计入预算，每次模型调用只计终帧一次（246ff18）。
+- **PostgreSQL 与列迁移**（高-6/低-32b）：列迁移的 `PRAGMA table_info` 加方言守卫——PG 部署启动不再崩溃，非 SQLite 方言告警跳过（f071092）；callable default 列迁移先取值再字面量化，不再生成非法 DDL（d69f26b）。
+- **Qdrant reembed 全库语义**（高-7/低-32④）：集合全库共享且维度固定，重建后回填必须全库全量、维度失配块一律重嵌（不受 kb 过滤限制）——按 KB 过滤的 reembed 不再静默清空其他 KB 向量；Qdrant 分支补 `kb_reembed_total` 指标（5362d09）；换嵌入维度后新入库抛可操作领域错误并指路 kb-reembed，不再透出裸 ValueError（6d64b10）。
+- **SSRF rebinding 防护根治**（中-8）：低-8 修复读的 `peer_addr` 在 httpx2/httpcore2 中不存在（复检是死代码），且常用组合下传输层 server_addr 返回 None——改为把校验过的解析结果钉进 TCP connect（连接不再二次解析，TOCTOU 窗口关闭；TLS SNI/证书仍按域名），传输层可取到对端时的复核保留为纵深防御（c682e98）；私网黑名单补 CGNAT 100.64.0.0/10（c78db96）。
+- **RAG 数据质量**（中-13/中-14/低-25）：引用页码按块主内容的原文起点判定（标题前缀与 overlap 尾巴不再参与偏移累计，尾块不再丢页码），PDF 页码映射改逐页清洗后建图（dbf7ea6）；SQLite 向量库五个写方法经线程锁串行化——并发入库不再随机 `cannot commit` 崩溃（b464719）；knowledge.db 配 WAL+busy_timeout 对齐主库（921f38d）。
+- **核心层正确性**（中-11/中-12/中-15/中-17）：会话持久化读-合并-写经每会话锁串行化，并发收尾不再互相抹除尾部消息（7647142）；银行卡 PII 脱敏改 Luhn 校验——16/19 位真实卡号漏脱敏与 13 位时间戳误改写同时纠正（d6b5c57）；滚动摘要改前缀匹配增量复用，`summarized_ids` 语义修正为"摘要实际覆盖的基线"——真实 ReAct 循环零重复调用、增量消息保留原文（d66e7fe）；路由决策如实报告实际服务的模型名，离线 `agent.started` 不再谎报 glm-4-flash（d12bcd9）。
+- **权限与数据边界**（中-16/低-18/低-19/低-24）：chat 端点补 `agent:run` 权限门——零权限自定义 key 不再能发起 LLM run（3191797）；`/kb/documents`、`/evals` 补权限门与兄弟端点同口径（362412a）；run_events 持久化对 TOOL_CALL 参数按审计同口径脱敏（4c478ef）；发起者角色随 run 持久化——重启后审批恢复不再统一回落 editor（df66968）。
+- **Redis 与杂项可靠性**（中-20/低-21/低-32）：Redis 应答缓存 pickle 改 JSON 序列化、故障退避 30s 后自动恢复不再永久降级（570cf5b）；fastembed 加载失败也恢复 `HF_ENDPOINT`（90139df）；rag 检索/分块/BM25 首建索引离载事件循环（c6ac91a）；LLM 重排候选经围栏包裹并声明不可信数据，缓解候选内嵌指令操纵排序（3f7926b）；OCR 检测框外扩随框高自适应（4px 下限、10px 封顶），大字号首字符不再截断（aabe35e）；沙箱监狱临时目录 mktemp 唯一化——pidns 下 `$$` 恒 1 的并发同名拆台消除（6bbb524）；plan_execute 步内迭代上限的 getattr 兜底与 config 默认对齐（a018e2b）；评测工具计数改用 TOOL_RESULT——审批停车/被拒的调用不再虚高（e5d5ff6）。
+- **配置与部署**（低-22/低-23/低-30/低-31）：列表端点 limit 下界钳 0，负数不再绕过上限/全表返回（52f60e2）；production 默认沙箱目录护栏改派生路径比较（d039e2a，既有用例适配 01a2788）；`--host` 覆盖回环时补 info 行纠正弱凭据告警与实际监听不符（89a4659）；`MYAGENT_DATA_DIR` 显式配置时默认 SQLite 库跟随、make_engine 预建库文件父目录（f0949ec）。
+- **server/db 杂项收口**（低-32a/低-32c）：shutdown 释放 DB engine、OTelBridge 复用实例不再双建、会话并发超限走限流语义（code=rate_limited）带 Retry-After、后台任务持强引用、删 `ChatRequest.create_session` 死字段（5516431）；`save_session` 前缀行比对扩展到 content/metadata——同 id 原地改写执行 UPDATE（ffd53fa）。
+- **控制台四项**（中-26/低-27/低-28/低-29）：流式切会话串屏——openSession 先 abort 旧流并按会话 id ref 校验事件归属，decide 定时器统一清理（ffff410）；补 `.session-list.collapsed` 收起态规则与 `--panel/--panel-2` 悬空设计令牌（539ff53）；会话项/评测历史/run 行键盘可达（role+tabIndex+Enter/Space、语义化 button、焦点环）（d8ff43c）；深色主题渲染前同步初始化并跟随 `prefers-color-scheme`，SSE 断线按 seq 水位调 after_seq 重放续播、未终态限 2 次重试（f4b808d）。vitest 用例 13→43。
+
 #### 2026-11-30 live-approval-259 复盘与审计收口批次
 
 - 客服退款链路加固（live-approval-259 事故复盘）：`process_refund` 新增必填 `confirmed_item` 参数（用户明确选定要退的商品名，不得代推断），与订单商品不符时确定性拒绝——「商品不一致」从提示词软约束升级为工具硬防线（通俗叫法按包含关系归一，兼容离线演示模型）；工具描述改为「调用即完成退款，不是提交申请」消除"调用后另有审批"的误读；客服 persona（agents.yaml 与内置默认）补商品不一致拒绝规则、确认语义与 confirmed_item 要求；评测集新增商品不一致拒绝用例；离线演示模型退款 intent 同步传商品词。真实模型回归实测：事故原话两轮均拒绝且不发起退款，商品一致后正常走审批。
