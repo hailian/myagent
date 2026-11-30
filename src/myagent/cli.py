@@ -12,7 +12,7 @@ import json
 import sys
 from pathlib import Path
 
-from .config import Settings
+from .config import _LOOPBACK_HOSTS, Settings
 from .errors import EmbeddingError
 from .logging import setup_logging
 
@@ -129,6 +129,15 @@ async def cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
             "任何能访问该地址的人都可获得这些角色；对外部署请显式配置强随机 MYAGENT_AUTH__API_KEYS",
             file=sys.stderr,
         )
+    # 配置期弱凭据告警按 Settings.host 判定，若 CLI 把生效地址覆盖回回环，告警
+    # 文案（"监听 0.0.0.0"）与事实相反——补一行说明实际监听地址（list.md 低-30）
+    if (
+        args.host
+        and args.host != settings.host
+        and settings.host not in _LOOPBACK_HOSTS
+        and effective_host in _LOOPBACK_HOSTS
+    ):
+        print(f"[info] 实际监听 {effective_host}（配置的 {settings.host} 被命令行覆盖）")
     config = uvicorn.Config(
         app, host=args.host or settings.host, port=args.port or settings.port, log_level=settings.log_level.lower()
     )
