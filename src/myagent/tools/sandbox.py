@@ -176,7 +176,7 @@ def _unshare_path() -> str | None:
 
 
 # 文件系统监狱（list.md 高-2）：挂载命名空间内以 tmpfs 为根，只读绑定系统目录
-# （/usr /lib /lib64 /bin /etc），venv 与工作区按**原绝对路径**镜像（chroot 后
+# （/usr /lib /lib64 /bin /etc），venv 与工作区按**原绝对路径**镜像（pivot_root 后
 # 绝对路径不变，脚本与 venv 无需改写）。宿主其余路径（仓库 .env、数据库、
 # 其他目录）不在挂载表里 → 对沙箱代码彻底不可见。占位符用 replace 而非
 # .format（sh 花括号与模板占位符互不干扰，对齐 _SURVIVOR_GUARD 的做法）。
@@ -209,7 +209,18 @@ touch "$J/dev/null" "$J/dev/urandom" "$J/dev/zero"
 mount --bind /dev/null "$J/dev/null"
 mount --bind /dev/urandom "$J/dev/urandom"
 mount --bind /dev/zero "$J/dev/zero"
-exec chroot "$J" /bin/sh -c 'cd "$1" && exec "$2" -I -B "$3"' sh "@WORKSPACE@" "@PYTHON@" "@SCRIPT@"
+# pivot_root 替代 chroot（list.md 高-1：经典 double-chroot 逃逸——CAP_SYS_CHROOT
+# 在 unshare -r 的命名空间里始终可用，chroot 子目录后 cwd 位于新根之外，向上爬
+# ".." 即回到宿主挂载树）。pivot_root 把 tmpfs 提升为本命名空间的**根挂载**并把
+# 旧根挪到 /.old_root 立即卸载：此后向上爬到 tmpfs 根的 ".." 在根挂载处被内核
+# 钉住，宿主挂载树不再可达，逃逸失效。
+cd "$J"
+mkdir -p "$J/.old_root"
+pivot_root "$J" "$J/.old_root"
+cd /
+umount -l /.old_root 2>/dev/null || true
+rmdir /.old_root 2>/dev/null || true
+exec /bin/sh -c 'cd "$1" && exec "$2" -I -B "$3"' sh "@WORKSPACE@" "@PYTHON@" "@SCRIPT@"
 """
 
 _JAIL_PROBE_SCRIPT = """\
@@ -220,13 +231,18 @@ cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J"; }
 trap cleanup EXIT
 mkdir -p "$J"
 mount -t tmpfs tmpfs "$J"
-mkdir -p "$J/usr" "$J/lib" "$J/lib64" "$J/bin" "$J/proc"
+mkdir -p "$J/usr" "$J/lib" "$J/lib64" "$J/bin" "$J/proc" "$J/.old_root"
 mount --bind /usr "$J/usr"
 mount --bind /lib "$J/lib" 2>/dev/null || true
 mount --bind /lib64 "$J/lib64" 2>/dev/null || true
 mount --bind /bin "$J/bin"
 mount --bind /proc "$J/proc"
-exec chroot "$J" /bin/sh -c 'echo jail-ok'
+cd "$J"
+pivot_root "$J" "$J/.old_root"
+cd /
+umount -l /.old_root 2>/dev/null || true
+rmdir /.old_root 2>/dev/null || true
+exec /bin/sh -c 'echo jail-ok'
 """
 
 
