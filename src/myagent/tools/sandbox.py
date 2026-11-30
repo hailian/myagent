@@ -189,12 +189,17 @@ J=$(mktemp -d /tmp/.myagent-jail-XXXXXX)
 cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J"; }
 trap cleanup EXIT
 mkdir -p "$J"
-mount -t tmpfs tmpfs "$J"
+# tmpfs 一律显式 size= 配额（全库核对三 中-11）：默认值为物理内存一半，而
+# RLIMIT_AS 只约束进程地址空间、tmpfs 页计入 shmem/页缓存——不设上限时沙箱
+# 代码可以写任意多个 50MB（RLIMIT_FSIZE 单文件上限）文件把宿主内存耗尽。
+# 根 tmpfs 只承载挂载点（16m）；/tmp 与 /dev/shm 是沙箱代码可写的临时区（32m），
+# 大产物走宿主盘上的工作区 bind（受 RLIMIT_FSIZE 约束）。
+mount -t tmpfs -o size=16m tmpfs "$J"
 mkdir -p "$J/usr" "$J/lib" "$J/lib64" "$J/bin" "$J/etc" "$J/dev/shm" "$J/tmp" "$J/run" "$J/proc"
 # 先做 tmpfs 覆盖、再做 bind——覆盖会遮住挂在其下的 bind 目标
-mount -t tmpfs tmpfs "$J/tmp"
-mount -t tmpfs tmpfs "$J/dev/shm"
-mount -t tmpfs tmpfs "$J/run"
+mount -t tmpfs -o size=32m tmpfs "$J/tmp"
+mount -t tmpfs -o size=32m tmpfs "$J/dev/shm"
+mount -t tmpfs -o size=16m tmpfs "$J/run"
 chmod 1777 "$J/tmp" "$J/dev/shm" || true
 # 系统目录与 venv 一律只读绑定（全库核对二 高-2：可写 bind = 沙箱代码可写真实
 # venv 的 site-packages——塞一个 .pth 即宿主持久化代码执行）。ro 绑定失败时

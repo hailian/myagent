@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 
 import httpx2
+import pytest
 
 from myagent.core.agents.spec import AgentSpec
 from myagent.core.events import EventType
@@ -447,3 +448,35 @@ async def test_concurrent_start_runs_and_metadata_writes_are_locked(settings):
     assert archived is not None and archived.archived is True
     stored = await runner.get_session(session.id)
     assert len(stored.messages) == 4, "元数据写后消息不得丢失"
+
+
+async def test_sandbox_tmpfs_quota_bounds_writes(settings, tmp_path):
+    """中-11：监狱 tmpfs 挂载带显式 size 配额——沙箱代码不能再用无限写 /tmp
+    绕过 RLIMIT_AS 耗尽宿主内存（tmpfs 页计入 shmem，不受地址空间限制）。"""
+
+    from myagent.tools import sandbox
+
+    if sandbox._unshare_path() is None:  # noqa: SLF001 - 与既有沙箱测试同款探测
+        pytest.skip("unshare/user namespaces 不可用")
+    if not sandbox._fs_jail_works(sandbox._unshare_path()):  # noqa: SLF001
+        pytest.skip("文件系统监狱自检失败（内核不支持挂载命名空间）")
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    # 33MB > /tmp 的 32m 配额，但 < RLIMIT_FSIZE 的 50MB——写满即 ENOSPC，
+    # 由 tmpfs 配额（而非文件大小限制）触发
+    result = sandbox.run_python(
+        "data = b'x' * (33 * 1024 * 1024)\n"
+        "written = 0\n"
+        "try:\n"
+        "    with open('/tmp/big.bin', 'wb') as f:\n"
+        "        f.write(data)\n"
+        "    written = 1\n"
+        "except OSError as exc:\n"
+        "    print('OSERR', exc.errno)\n"
+        "print('written', written)\n",
+        workspace,
+        timeout=30,
+    )
+    assert "OSERR 28" in result["stdout"], f"33MB 写入应被 tmpfs 配额拒绝（ENOSPC）：{result['stdout']!r} {result['stderr']!r}"
+    assert result["exit_code"] == 0
