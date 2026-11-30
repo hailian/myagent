@@ -301,3 +301,13 @@ def test_ssrf_blocklist_covers_cgnat():
     assert _is_private(ipaddress.ip_address("169.254.169.254")) is True
     assert _is_private(ipaddress.ip_address("::1")) is True
     assert _is_private(ipaddress.ip_address("8.8.8.8")) is False, "公网地址不得误拦"
+
+
+def test_jail_bootstrap_uses_unique_temp_dir():
+    """list.md 低-32：监狱临时目录 mktemp 唯一化——pidns 下 $$ 恒为 1，固定名
+    使并发 jail 共享目录、先结束方拆掉后并发方 chroot 失败。"""
+    from myagent.tools.sandbox import _JAIL_BOOTSTRAP, _JAIL_PROBE_SCRIPT
+
+    assert "mktemp -d /tmp/.myagent-jail-XXXXXX" in _JAIL_BOOTSTRAP
+    assert "mktemp -d /tmp/.myagent-jail-probe-XXXXXX" in _JAIL_PROBE_SCRIPT
+    assert ".myagent-jail-$$" not in _JAIL_BOOTSTRAP and ".myagent-jail-probe-$$" not in _JAIL_PROBE_SCRIPT

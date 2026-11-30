@@ -183,7 +183,9 @@ def _unshare_path() -> str | None:
 _JAIL_BOOTSTRAP = """\
 set -eu
 mount --make-rprivate /
-J=/tmp/.myagent-jail-$$
+# mktemp 保证唯一（list.md 低-32）：pidns 下 $$ 恒为 1，固定名让并发 jail 共享
+# 同一目录——先结束方 umount+rm 后并发方 chroot 失败（fail-closed 但白丢一次执行）
+J=$(mktemp -d /tmp/.myagent-jail-XXXXXX)
 cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J"; }
 trap cleanup EXIT
 mkdir -p "$J"
@@ -229,7 +231,7 @@ exec /bin/sh -c 'cd "$1" && exec "$2" -I -B "$3"' sh "@WORKSPACE@" "@PYTHON@" "@
 _JAIL_PROBE_SCRIPT = """\
 set -eu
 mount --make-rprivate /
-J=/tmp/.myagent-jail-probe-$$
+J=$(mktemp -d /tmp/.myagent-jail-probe-XXXXXX)
 cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J"; }
 trap cleanup EXIT
 mkdir -p "$J"
