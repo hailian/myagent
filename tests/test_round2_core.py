@@ -287,3 +287,17 @@ async def test_parked_run_resume_keeps_roles_across_restart(settings):
     await runner2.decide_approval(run.id, "approve")
     resumed = runner2._principals.get(run.id)
     assert resumed is not None and set(resumed.roles) == {"editor", "auditor"}, f"恢复应使用持久化角色：{resumed and resumed.roles}"
+
+
+def test_ssrf_blocklist_covers_cgnat():
+    """list.md 低-32i：SSRF 私网黑名单补 CGNAT 100.64.0.0/10（Tailscale/运营商
+    NAT 解析不被 is_private 覆盖）。"""
+    import ipaddress
+
+    from myagent.tools.builtin import _is_private
+
+    assert _is_private(ipaddress.ip_address("100.64.0.1")) is True
+    assert _is_private(ipaddress.ip_address("100.100.100.100")) is True
+    assert _is_private(ipaddress.ip_address("169.254.169.254")) is True
+    assert _is_private(ipaddress.ip_address("::1")) is True
+    assert _is_private(ipaddress.ip_address("8.8.8.8")) is False, "公网地址不得误拦"

@@ -110,6 +110,10 @@ def current_time(timezone: str = "Asia/Shanghai") -> str:
 
 # ───────────────────────── HTTP (SSRF-guarded) ─────────────────────────
 def _is_private(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    # CGNAT 100.64.0.0/10（list.md 低-32）：Tailscale/运营商 NAT 等 overlay 内网，
+    # is_private 不覆盖——解析到该段的 host 不应放行
+    if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.ip_network("100.64.0.0/10"):
+        return True
     return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified
 
 
