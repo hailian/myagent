@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
@@ -498,7 +499,10 @@ admin_router = APIRouter(tags=["admin"])
 @admin_router.post("/evals/run")
 async def evals_run(body: EvalRunRequest, state: StateDep, principal: PrincipalDep):
     require(principal, "eval:run")
-    dataset_path = resolve_asset((state.settings.examples_dir or "datasets") / f"{body.dataset}.json")
+    # Path 包裹必须保留（全库核对三 高-4）：examples_dir 默认 None 时字面量
+    # "datasets" 是 str——75bba97 把 Path(...) 弄丢后 str / str 直接 TypeError，
+    # 默认配置下评测端点必 500（测试夹具都显式传 examples_dir 故零覆盖）。
+    dataset_path = resolve_asset(Path(state.settings.examples_dir or "datasets") / f"{body.dataset}.json")
     if not dataset_path.exists():
         raise HTTPException(404, detail=f"dataset '{body.dataset}' not found under {dataset_path.parent}")
     from ..evals.dataset import EvalDataset

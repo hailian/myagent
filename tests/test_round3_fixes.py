@@ -4,6 +4,9 @@
 """
 
 import asyncio
+import contextlib
+
+import httpx2
 
 from myagent.core.agents.spec import AgentSpec
 from myagent.core.events import EventType
@@ -179,3 +182,67 @@ async def test_sequential_tool_batch_still_parks_for_approval(settings):
     assert run.status is RunStatus.COMPLETED, run.error
     tool_results = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_RESULT.value]
     assert tool_results == ["process_refund"], f"恢复后只应执行被批准的调用：{tool_results}"
+
+
+# ───────────────────────── HTTP 端点回归（高-4 / 高-5） ─────────────────────────
+def _server_settings(tmp_path, *, examples_dir_set: bool):
+
+    from myagent.config import ApiKeySpec, Settings
+
+    kwargs = {
+        "environment": "test",
+        "data_dir": tmp_path / "data",
+        "database_url": f"sqlite+aiosqlite:///{tmp_path / 'r3.db'}",
+        "_env_file": None,
+    }
+    if examples_dir_set:
+        kwargs["examples_dir"] = tmp_path / "datasets"
+    cfg = Settings(**kwargs)
+    cfg.auth.api_keys = {
+        "admin": ApiKeySpec(key="r3-admin-key", subject="alice", roles=["admin"]),
+        "editor": ApiKeySpec(key="r3-editor-key", subject="bob", roles=["editor"]),
+    }
+    cfg.cache.enabled = False
+    cfg.ensure_dirs()
+    return cfg
+
+
+@contextlib.asynccontextmanager
+async def _r3_live_server(tmp_path, *, examples_dir_set: bool = False):
+    from myagent.server.app import create_app
+    from myagent.server.state import shutdown, startup
+
+    app = create_app(_server_settings(tmp_path, examples_dir_set=examples_dir_set))
+    await startup(app.state.platform)
+    import uvicorn
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error", lifespan="off")
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    for _ in range(200):
+        if server.started:
+            break
+        await asyncio.sleep(0.05)
+    assert server.started, "uvicorn did not start"
+    port = server.servers[0].sockets[0].getsockname()[1]
+    try:
+        async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=60) as http:
+            yield http
+    finally:
+        server.should_exit = True
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(task, 15)
+        await shutdown(app.state.platform)
+
+
+async def test_evals_run_endpoint_works_with_default_examples_dir(tmp_path):
+    """高-4：/evals/run 在默认配置（examples_dir 未显式设置）下必须可用——
+    75bba97 弄丢 Path 包裹后 str/str TypeError 使默认部署必 500（回归钉）。"""
+    async with _r3_live_server(tmp_path, examples_dir_set=False) as http:
+        response = await http.post(
+            "/api/v1/evals/run", headers={"X-API-Key": "r3-editor-key"}, json={"dataset": "smoke"}
+        )
+        assert response.status_code == 200, response.text
+        report = response.json()["report"]
+        assert report["cases"] >= 1 and report["pass_rate"] >= 0
+
