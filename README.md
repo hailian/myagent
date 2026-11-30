@@ -33,6 +33,30 @@ make test                     # 全量测试（离线，无需网络）
 
 五个开箱即用的场景（`examples/`，离线可跑）：**智能客服**（订单/退款审批/工单）、**知识库问答**（严格引用溯源）、**数据分析**（只读 SQL + Python 沙箱，计划式执行）、**自动化办公**（邮件/日程，写操作先确认）、**业务助手**（Supervisor 多智能体协作）。
 
+### 控制台速览
+
+零配置离线起服务（`make run`）后浏览器打开 `http://127.0.0.1:8000`（dev key 见启动日志 stdout）。以下均为真实控制台截图（离线演示模型驱动）：
+
+**智能客服——工具调用与人工审批门**：`process_refund` 属危险级操作，run 自动停车等待人工批准（批准/拒绝/断开）；切换会话或刷新页面后，审批卡从 `run.pending_call` 持久化状态恢复，不丢失。
+
+![对话：退款审批停车](docs/images/console-chat-approval.png)
+
+**批准后恢复执行**：审批通过原流续跑，回答汇总工具结果与知识库政策依据。
+
+![对话：审批后完成](docs/images/console-chat-refund-done.png)
+
+**运行与 Trace**：每个 run 的分项耗时（检索/步骤/agent/reasoning/工具/记忆）与完整事件时间线；事件持久化到 run_events，可按 `after_seq` 断线重放。
+
+![运行与 Trace](docs/images/console-runs-trace.png)
+
+**知识库**：多格式入库（PDF 含扫描件 OCR / Markdown / Word / HTML / 粘贴文本）+ 混合检索（BM25+向量 RRF）即时验证。
+
+![知识库](docs/images/console-kb.png)
+
+**评测**：数据集评测报告——通过率/平均延迟/总成本与逐用例断言、工具调用、延迟明细；历史评测可回看对比。
+
+![评测报告](docs/images/console-evals.png)
+
 ### 外部系统集成
 
 - **API**：SSRF 防护的 HTTP 工具（私网/元数据地址拦截、逐跳重定向校验）
