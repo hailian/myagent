@@ -395,6 +395,8 @@ class Settings(BaseSettings):
                     "refusing to start in production with the default sandbox directory; "
                     "set MYAGENT_SANDBOX_DIR to a dedicated volume path"
                 )
+            if self.auth.jwt_secret is not None and len(self.auth.jwt_secret) < 16:
+                raise ValueError("production JWT secret too weak（需 ≥16 字符强随机值）")
         elif weak := self.weak_admin_key_names():
             # 非 production + 开发/默认凭据 + 非回环监听：明确告警（审计 P1-1；
             # --host 命令行覆盖改由 cli.cmd_serve 用生效地址再查一次——Settings.host

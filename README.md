@@ -140,13 +140,14 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 | `MYAGENT_MODELS` | 多模型表（tier/capabilities/fallbacks/价格），供路由 |
 | `MYAGENT_ROUTING__POLICY` | static / complexity / cost / quality |
 | `MYAGENT_AUTH__API_KEYS` | API Key → 角色/权限 |
-| `MYAGENT_AUTH__JWT_SECRET` | 启用 JWT 登录 |
+| `MYAGENT_AUTH__JWT_SECRET` | 启用 JWT **校验**（接受外部签发的 Bearer token；平台不提供签发端点——签发方是你们的身份服务） |
 | `MYAGENT_MCP_SERVERS` | MCP 服务器清单（stdio/http） |
 | `MYAGENT_TOOLS__TAVILY_API_KEY` | 启用联网搜索 |
 | `MYAGENT_DATABASE_URL` | SQLite（默认）/ PostgreSQL |
 | `MYAGENT_MEMORY__*` / `CONTEXT__*` / `CACHE__*` / `AGENT__*` | 记忆/上下文预算/缓存/预算与审批策略 |
 | `MYAGENT_RATE_LIMIT__*` / `MYAGENT_CACHE__REDIS_URL` | 限流（每分钟 general/chat 配额、每会话并发 run 上限）与应答缓存的 Redis 共享层（多副本；不可达自动回退进程内） |
 | `MYAGENT_OPS_PUBLIC` | `true` 时豁免 `/metrics` `/docs` `/redoc` `/openapi.json` 的认证（仅限网关/网络隔离的可信边界，如 Prometheus 无凭据抓取）；默认 false 一律需认证 |
+| `MYAGENT_ENVIRONMENT` | `development`（默认）/ `test` / `production`——production 启动时逐项拒绝不安全配置（弱 key、debug、CORS `*`、审计/限流关闭、默认沙箱目录、弱 JWT secret），**生产部署必须显式设置** |
 | `MYAGENT_RECONCILE_RUNS_ON_STARTUP` | 启动时把上一进程遗留的 running run 收口为 failed（默认 true）；多 worker/多副本滚动发布**必须置 false**，否则会把其他存活进程正在跑的 run 误标失败 |
 
 ## 已知边界

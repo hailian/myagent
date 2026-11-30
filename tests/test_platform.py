@@ -334,6 +334,9 @@ def test_production_config_guardrails(tmp_path: Path):
         build(auth={"enabled": False}, cors_origins=["*"])
     with pytest.raises(ValueError, match="rate limiting"):
         build(auth={"enabled": False}, rate_limit={"enabled": False}, **compliant_cors)
+    # 弱 JWT secret 拒绝（list.md 低-6）
+    with pytest.raises(ValueError, match="JWT secret"):
+        build(auth={**base["auth"], "jwt_secret": "short"}, **compliant_cors, sandbox_dir=tmp_path / "sb")
     build(auth={"enabled": False}, **compliant_cors)  # auth 关 + 其余合规 → 可启动
     # 审计关闭拒绝
     with pytest.raises(ValueError, match="audit disabled"):

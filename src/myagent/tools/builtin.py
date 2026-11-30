@@ -174,6 +174,15 @@ async def http_request(
         for _hop in range(4):  # manual redirects so every hop is re-checked
             await asyncio.to_thread(check_host, target.host, allowed)
             response = await client.request(method, str(target), content=payload, headers=request_headers)
+            # DNS rebinding 缓解（list.md 低-8）：check_host 与连接之间窗口很小但仍
+            # 存在——校验实际对端 IP 归属，命中私网即中止
+            peer = getattr(response, "peer_addr", None) or getattr(getattr(response, "extensions", None) or {}, "peer_addr", None)
+            if peer is not None:
+                import ipaddress as _ip
+
+                peer_ip = _ip.ip_address(peer[0])
+                if _is_private(peer_ip):
+                    raise PermissionError(f"connected peer {peer_ip} is a non-public address; blocked (DNS rebinding guard)")
             if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
                 target = _split_url(str(target.join(response.headers["location"])))
                 if response.status_code == 303 or (response.status_code in (301, 302) and method == "POST"):

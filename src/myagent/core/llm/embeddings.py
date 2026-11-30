@@ -59,6 +59,9 @@ class FastEmbedEmbedder(Embedder):
     """Local embeddings via fastembed (ONNX, no torch) — see module docstring."""
 
     def __init__(self, model: str = "BAAI/bge-small-zh-v1.5", *, cache_dir: str | None = None, max_length: int = 512) -> None:
+        # HF_ENDPOINT 只为 fastembed 首次下载服务；加载完成后恢复原值——否则
+        # 进程内所有后续 HuggingFace 下载都被永久导向第三方镜像（list.md 低-7）
+        self._hf_endpoint_set = "HF_ENDPOINT" not in os.environ
         os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
         self.model_name = model
         self.name = f"fastembed:{model.split('/')[-1]}"
@@ -87,6 +90,8 @@ class FastEmbedEmbedder(Embedder):
                 ) from exc
             probe = next(iter(self._model.embed(["dim"])))
             self._dim = int(np.asarray(probe).shape[0])
+            if self._hf_endpoint_set:
+                os.environ.pop("HF_ENDPOINT", None)  # 我们设的默认值：加载完即恢复
         return self._model
 
     def embed_sync(self, texts: list[str]) -> np.ndarray:
