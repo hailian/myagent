@@ -354,8 +354,13 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
   return (
     <div className="chat-layout">
       <aside className={`session-list ${sidebarOpen ? "" : "collapsed"}`}>
-        <button className="ghost" style={{ width: "100%", marginBottom: 8 }} onClick={newSession}>
-          + 新会话
+        <button
+          className="ghost"
+          style={{ width: "100%", marginBottom: 8 }}
+          title={sidebarOpen ? "新建会话" : "新建会话（列表已收起）"}
+          onClick={newSession}
+        >
+          {sidebarOpen ? "+ 新会话" : "+"}
         </button>
         {sessions.map((session) => (
           <div

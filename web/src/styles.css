@@ -9,6 +9,8 @@
   --border: oklch(0.922 0 0);
   --input-bg: oklch(0.97 0 0);
   --accent-bg: oklch(0.97 0 0);
+  --panel: oklch(0.97 0 0); /* 中性输出面板（工具调试结果等），与 accent-bg 同档 */
+  --panel-2: oklch(0.945 0 0); /* 面板上的输入件背景，比 card 深一档 */
   --primary: oklch(0.205 0 0);
   --primary-fg: oklch(0.985 0 0);
   --ring: oklch(0.708 0 0);
@@ -29,6 +31,8 @@
   --border: oklch(1 0 0 / 12%);
   --input-bg: oklch(1 0 0 / 8%);
   --accent-bg: oklch(0.269 0 0);
+  --panel: oklch(0.205 0 0); /* 暗色下与 card 同档 */
+  --panel-2: oklch(0.269 0 0); /* 暗色下与 accent-bg 同档 */
   --primary: oklch(0.922 0 0);
   --primary-fg: oklch(0.205 0 0);
   --ring: oklch(0.556 0 0);
@@ -169,11 +173,25 @@ body {
   width: 280px;
   flex: none;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 10px;
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow-xs);
+  /* 收起/展开的宽度过渡，与 .sidebar.collapsed 的折叠动画风格一致 */
+  transition: width 0.2s ease;
+}
+/* 会话列表收起态：折叠为 52px 窄条（与侧栏收起宽度一致），列表项隐藏，
+   仅保留"+ 新会话"快捷按钮（ChatView 收起时以"+"图标呈现）。 */
+.session-list.collapsed { width: 52px; padding-left: 6px; padding-right: 6px; }
+.session-list.collapsed .session-item { display: none; }
+.session-list.collapsed button.ghost {
+  padding-left: 0;
+  padding-right: 0;
+  font-size: 14px;
+  text-align: center;
+  white-space: nowrap;
 }
 .session-item {
   padding: 8px 10px;
