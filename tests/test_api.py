@@ -536,8 +536,8 @@ async def _start_refund_and_wait_approval(http) -> tuple[str, str]:
 
 
 async def test_approval_audit_records_tool_and_arguments(client):
-    """审批审计先于执行落库，且带工具名与参数（live-approval-259 复盘：原实现
-    读 decide_approval 返回后已置空的 pending_call，tool 恒为 null）。"""
+    """审批审计带工具名与参数，且只在认领成功后落一条（live-approval-259：pending
+    取自认领前快照；全库核对三 中-9：认领失败的 409 不再留 outcome=ok 记录）。"""
     http, _state = client
     run_id, _sid = await _start_refund_and_wait_approval(http)
     assert run_id, "应先收到 approval.required"

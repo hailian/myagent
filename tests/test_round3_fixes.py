@@ -379,3 +379,39 @@ async def test_tool_driven_answers_are_not_cached(settings):
     s2 = await runner2.create_session("alice", "cs")
     await runner2.start_run(s2.id, "1+1 等于几？", run_id="run-r3-c3", wait=True)
     assert len(cache2.puts) == 1, "纯模型回答应正常落缓存"
+
+
+async def test_failed_approval_claim_leaves_no_audit_row(tmp_path):
+    """中-9：stale tool_call_id 的审批 → 409 且不留审计行——原实现先落审计后
+    认领，失败请求也留下 outcome=ok 的"批准"记录，同一 run 出现两次成功批准。"""
+    from tests.test_api import (
+        _live_server,
+        _start_refund_and_wait_approval,
+    )
+    from tests.test_api import (
+        make_settings as api_settings,
+    )
+
+    settings = api_settings(tmp_path)
+    async with _live_server(settings) as (http, _state):
+        run_id, _sid = await _start_refund_and_wait_approval(http)
+        assert run_id, "应先收到 approval.required"
+
+        r1 = await http.post(
+            f"/api/v1/runs/{run_id}/approval",
+            headers={"X-API-Key": "test-editor-key"},
+            json={"decision": "approve", "tool_call_id": "call_bogus"},
+        )
+        assert r1.status_code == 409
+
+        r2 = await http.post(
+            f"/api/v1/runs/{run_id}/approval", headers={"X-API-Key": "test-editor-key"}, json={"decision": "approve"}
+        )
+        assert r2.status_code == 200
+
+        rows = (
+            await http.get("/api/v1/audit", headers={"X-API-Key": "test-admin-key"}, params={"action": "run.approval"})
+        ).json()["records"]
+        mine = [r for r in rows if r["resource"] == run_id]
+        assert len(mine) == 1, f"409 不得留审计行，成功审批恰好一条：{[(r['outcome'], r['detail']) for r in mine]}"
+        assert mine[0]["outcome"] == "ok" and mine[0]["detail"]["tool"] == "process_refund"

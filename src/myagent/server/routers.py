@@ -307,10 +307,18 @@ async def decide_approval(run_id: str, body: ApprovalRequest, state: StateDep, p
         # 对非停车 run 提交审批是调用方错误：409 而非 500（审计 P2，原实现
         # 落到 runner 的 ValueError 被兜底成 internal_error）
         raise ConflictError(f"run '{run_id}' is not waiting for approval (status: {run.status.value})")
-    # 审批审计先于执行落库，并带上工具名与参数（live-approval-259 复盘：
-    # 原实现读 decide_approval 返回后的 run.pending_call——已被置空，tool 恒
-    # 为 null；且审计晚于退款执行，审计链顺序失真）。参数由仓储侧脱敏。
+    # 认领前先快照 pending（live-approval-259：decide_approval 返回后
+    # pending_call 已置空，tool 会恒 null）；审计在**原子认领成功后**落库
+    # （全库核对三 中-9：原先先落审计后认领——stale tool_call_id 的 409 也
+    # 留下一条 outcome=ok 的"批准"记录，同一 run 出现两次成功批准）。参数
+    # 由仓储侧脱敏。
     pending = run.pending_call
+    try:
+        run = await state.runner.decide_approval(run_id, body.decision, tool_call_id=body.tool_call_id)
+    except ValueError as exc:
+        # 并发审批/取消竞争下原子认领失败（全库核对一 高-3）：409 而非 500，
+        # 且不落审计（决策并未发生）
+        raise ConflictError(str(exc)) from exc
     await state.store.audit(
         actor=principal.subject,
         action="run.approval",
@@ -323,11 +331,6 @@ async def decide_approval(run_id: str, body: ApprovalRequest, state: StateDep, p
             "arguments": pending.arguments if pending else None,
         },
     )
-    try:
-        run = await state.runner.decide_approval(run_id, body.decision, tool_call_id=body.tool_call_id)
-    except ValueError as exc:
-        # 并发审批/取消竞争下原子认领失败（全库核对一 高-3）：409 而非 500
-        raise ConflictError(str(exc)) from exc
     return {"run": _run_public(run)}
 
 
