@@ -1,5 +1,6 @@
 # Agent persona 资产文件（可选）：YAML 热加载，缺省时用内置默认。
-# 修改后无需重启——新会话的 run 会读到最新内容（缓存按文件 mtime 失效）。
+# 修改后无需重启——新会话的 run 会读到最新内容（缓存按文件内容 blake2b 指纹失效，
+# 同一时钟粒度内的同长度重写也能感知）。
 # 支持的字段：system_prompt / description / output_style / max_steps /
 # use_knowledge / use_memory / subagents / tools（工具白名单）
 agents:

@@ -569,3 +569,15 @@ async def test_feedback_endpoint_requires_permission(tmp_path):
             f"/api/v1/runs/{run_id}/feedback", headers={"X-API-Key": "r3-viewer-key"}, json={"rating": 1}
         )
         assert r_viewer.status_code == 200, r_viewer.text
+
+
+def test_agents_yaml_header_documentation_matches_implementation():
+    """低-14：agents.yaml 头注如实描述失效机制——第二轮低-32⑪ 声称已更正但文件
+    仍写"缓存按文件 mtime 失效"（实现为内容 blake2b 指纹）。"""
+    from pathlib import Path
+
+    from myagent.utils import resolve_asset
+
+    text = Path(resolve_asset("prompts/agents.yaml")).read_text(encoding="utf-8")
+    assert "mtime" not in text, "头注不得再宣称 mtime 失效（实现为内容指纹）"
+    assert "blake2b" in text

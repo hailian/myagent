@@ -18,6 +18,7 @@
 
 #### 2026-11-30 全库核对批次·第三轮（对应仓库根 list.md，条目编号即其 高/中/低-N）
 
+- **`prompts/agents.yaml` 头注如实描述失效机制**（低-14，"修复无效"清单 +1）：文件头注仍写"缓存按文件 mtime 失效"（实现为内容 blake2b 指纹）——第二轮低-32⑪ 声称已随文档提交更正，实际未改。现更正并加测试钉住（头注禁再出现 mtime 字样）。
 - **死配置与死权限清理（收尾第一批「死代码与死配置清点」的未清完项）**（低-13）：删除四个定义后从未被读取的配置项——`observability.traces_enabled`、`audit.log_prompts`、`context.summary_trigger_ratio`（ContextBuilder 收下后从未读，压缩实际只由 keep_last/预算驱动）、`agent.parallel_tool_calls`（循环只读 AgentSpec 同名属性）及其装配透传。权限面：`agent:read`/`trace:read`/`memory:own` 三个从未被 require 的定义从角色集移除；`feedback:write` 保留并**接线**到 `POST /runs/{id}/feedback`——零权限自定义 key 不再能对可读 run 打分。回归测试：Settings 无四个死字段、角色集无三个死权限、反馈端点零权限 403/viewer 200。
 - **http_request 改流式读取响应体并设字节上限**（中-12）：`response.text` 无上限地读完整个 body 之后才 `truncate_text`——模型诱导访问大文件（合法公网 URL）即服务端 OOM 面。改为 `client.stream` 按块读取，有效上限取 `max_chars×4` 与 5MB 硬上限的较小值，达到上限给截断标记；每跳重定向的逐跳复检语义不变。顺带修正：流式上下文里传输层对端复核（DNS rebinding 纵深防御）第一次真实可取到 server_addr——回环对端会被拦（原 `client.request()` 组合下恒 None，复核形同虚设；"钉住解析"测试相应隔离该独立防线并注明）。回归测试：2MB 响应体在 max_chars=4000 下输出远小于响应体且带截断标记。
 - **沙箱监狱 tmpfs 挂载加显式 size 配额**（中-11）：三个 tmpfs（根/`/tmp`/`/dev/shm`）原先用默认大小（物理内存一半），而 RLIMIT_AS 只约束子进程地址空间、tmpfs 页计入 shmem/页缓存、RLIMIT_FSIZE 只限单文件 50MB——沙箱代码可以写任意多个 50MB 文件把宿主内存耗尽，四重命名空间与 rlimits 都拦不住。现在根 16m、`/tmp` 与 `/dev/shm` 各 32m（大产物走宿主盘工作区 bind，受 FSIZE 约束）。回归测试（监狱自检通过的环境）：33MB 写入 `/tmp` 被 ENOSPC 拒绝且沙箱正常返回。
