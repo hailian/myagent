@@ -9,6 +9,7 @@ principal: ``kb:read`` to search, ``kb:write`` to ingest/delete.
 
 from __future__ import annotations
 
+import functools
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -60,8 +61,12 @@ class KnowledgeService:
         index = self._kb_index(kb)
         if kb not in self._indexed:
             chunks = await _to_thread(self.store.all_chunks, kb)
-            for chunk in chunks:
-                index.add(chunk.id, chunk.text)
+
+            def _build(idx: BM25Index = index, rows: list[StoredChunk] = chunks) -> None:
+                for chunk in rows:
+                    idx.add(chunk.id, chunk.text)  # jieba 分词是 CPU 密集（list.md 低-32）
+
+            await _to_thread(_build)
             self._indexed.add(kb)
         return index
 
@@ -70,9 +75,15 @@ class KnowledgeService:
         if self._all_index is None:
             self._all_index = BM25Index()
         if not self._all_indexed:
+            rows: list[StoredChunk] = []
             for name in await self._all_kbs():
-                for chunk in await _to_thread(self.store.all_chunks, name):
-                    self._all_index.add(chunk.id, chunk.text)
+                rows.extend(await _to_thread(self.store.all_chunks, name))
+
+            def _build_all(idx: BM25Index = self._all_index, items: list[StoredChunk] = rows) -> None:
+                for chunk in items:
+                    idx.add(chunk.id, chunk.text)
+
+            await _to_thread(_build_all)
             self._all_indexed = True
         return self._all_index
 
@@ -166,7 +177,11 @@ class KnowledgeService:
         resolved_title = title or guess_title(path, text)
         if replace_existing:
             await self._delete_same_title(kb, resolved_title, principal=principal)
-        chunks = chunk_with_metadata(text, size=chunk_size, overlap=chunk_overlap, title=resolved_title, page_map=page_map)
+        chunks = await _to_thread(
+            functools.partial(
+                chunk_with_metadata, text, size=chunk_size, overlap=chunk_overlap, title=resolved_title, page_map=page_map
+            )
+        )
         document_id = new_id("doc")
         vectors = await self.embedder.embed([c["text"] for c in chunks])
         stored = [
@@ -274,7 +289,10 @@ class KnowledgeService:
         if not chunks:
             return []
         query_vec = await self.embedder.embed_one(query)
-        hits = self.retriever.search(query, chunks, query_vec, top_k=max(top_k, 8), bm25=bm25_index)
+        # BM25 全库打分 + 余弦矩阵是 CPU 密集（AGENTS 约定走离载，list.md 低-32）
+        hits = await _to_thread(
+            functools.partial(self.retriever.search, query, chunks, query_vec, top_k=max(top_k, 8), bm25=bm25_index)
+        )
         # resolve document titles/sources
         documents: dict[str, Document] = {}
         for hit in hits:
