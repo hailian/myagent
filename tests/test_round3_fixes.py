@@ -246,3 +246,24 @@ async def test_evals_run_endpoint_works_with_default_examples_dir(tmp_path):
         report = response.json()["report"]
         assert report["cases"] >= 1 and report["pass_rate"] >= 0
 
+
+
+async def test_chat_with_unknown_agent_returns_422(tmp_path):
+    """高-5：非法 agent 名必须 4xx 快速失败——原实现新会话 500、已有会话
+    SSE 流开着挂 10 分钟（后台任务里才 KeyError）。"""
+    async with _r3_live_server(tmp_path) as http:
+        headers = {"X-API-Key": "r3-editor-key"}
+        r1 = await http.post("/api/v1/chat", headers=headers, json={"agent": "no_such_agent", "content": "hi"})
+        assert r1.status_code == 422, r1.text
+        assert r1.json()["error"]["code"] == "invalid_input"
+
+        session = (
+            await http.post("/api/v1/sessions", headers=headers, json={"agent": "general"})
+        ).json()["session"]["id"]
+        r2 = await http.post(
+            "/api/v1/chat", headers=headers, json={"session_id": session, "agent": "no_such_agent", "content": "hi"}
+        )
+        assert r2.status_code == 422, r2.text
+        # 不得留下 run 记录 / 不开 SSE 流（快速失败）
+        runs = (await http.get("/api/v1/runs", headers=headers, params={"session_id": session})).json()["runs"]
+        assert runs == []

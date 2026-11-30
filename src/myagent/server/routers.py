@@ -10,7 +10,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from ..errors import AppError, ConflictError, PermissionDeniedError, RateLimitedError
+from ..errors import AppError, ConflictError, InvalidInputError, PermissionDeniedError, RateLimitedError
 from ..security.permissions import can_access_session, require
 from ..utils import new_id, resolve_asset
 from .deps import PrincipalDep, StateDep
@@ -160,6 +160,10 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     # agent:run 把门（全库核对二 中-16）：零权限自定义 key 只认证不授权也能发起
     # LLM run 消耗预算——三个默认角色均持有该权限，UX 不变。
     require(principal, "agent:run")
+    # agent 合法性预检（全库核对三 高-5）：原实现只在 create_session/build_loop
+    # 里校验——新会话路径 KeyError 落成 500、已有会话路径 SSE 流开着挂到 600s
+    # 空闲超时且不留任何 run 记录。入口先查注册表，422 快速失败。
+    agent = body.agent or (state.settings.default_agent if not body.session_id else "")
     if body.session_id:
         session = await state.runner.get_session(body.session_id)
         if session is None:
@@ -167,9 +171,13 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
         if not can_access_session(principal, session.subject):
             raise PermissionDeniedError("you do not have access to this session")
         agent = body.agent or session.agent
-    else:
-        session = await state.runner.create_session(principal.subject, body.agent or state.settings.default_agent)
-        agent = body.agent or session.agent
+    if agent not in state.services.agents.names():
+        raise InvalidInputError(
+            f"unknown agent '{agent}'; available: {', '.join(state.services.agents.names())}",
+            details={"agent": agent, "available": state.services.agents.names()},
+        )
+    if not body.session_id:
+        session = await state.runner.create_session(principal.subject, agent)
     # The endpoint owns id generation so it can subscribe *before* the run starts.
     run_id = new_id("run")
     # 并发上限：按非终态 run 数动态判定（不绑 SSE 连接——审批暂停/断线后
