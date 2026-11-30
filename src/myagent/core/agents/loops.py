@@ -88,6 +88,9 @@ class ConversationState:
 
     messages: list[Message] = field(default_factory=list)
     rolling_summary: str | None = None
+    # 恢复快照（list.md 高-5）：plan_execute/supervisor 的续跑状态；与会话
+    # scratchpad 同一对象，随会话持久化，审批恢复（含跨重启）可见。
+    scratchpad: dict[str, Any] = field(default_factory=dict)
 
     def add(self, message: Message) -> None:
         self.messages.append(message)
@@ -374,14 +377,26 @@ class PlanExecuteLoop(BaseLoop):
         self.step_max_iterations = max(1, int(getattr(agent, "step_max_iterations", 3) or 3))
 
     async def run(self, state: ConversationState, ctx: Any, budget: LoopBudget, *, subject: str = "anonymous") -> LoopResult:
-        goal = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
+        # 审批恢复（list.md 高-5）：计划/进度/步骤协议起点随会话 scratchpad 持久化，
+        # 恢复时从停车点续跑——原实现恢复即整体重跑：重新规划、已完成步骤重复执行、
+        # 已批准的退款以新 call id 再次要求审批（二次停车）。
+        saved = state.scratchpad.get("plan_execute") if isinstance(state.scratchpad, dict) else None
+        resumed = isinstance(saved, dict) and bool(saved.get("plan"))
         citations: list[dict[str, Any]] = []
-        progress: list[dict[str, Any]] = []
         handoffs: list[dict[str, Any]] = []
-        plan = await self._make_plan(goal, budget)
-        await self.events.emit(EventType.PLAN_CREATED, {"goal": truncate_text(goal, 200), "steps": plan})
-        replanned = False
-        index = 0
+        progress: list[dict[str, Any]] = []
+        if resumed:
+            plan = list(saved["plan"])
+            goal = str(saved.get("goal", ""))
+            replanned = bool(saved.get("replanned", False))
+            index = int(saved.get("cursor", 0))
+            step_start = int(saved.get("step_start", len(state.messages)))
+        else:
+            goal = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
+            plan = await self._make_plan(goal, budget)
+            await self.events.emit(EventType.PLAN_CREATED, {"goal": truncate_text(goal, 200), "steps": plan})
+            replanned = False
+            index = 0
         while index < len(plan):
             budget.check()
             # 计划循环的每个步骤消耗步数预算（list.md 中-21：原实现从不调用
@@ -389,16 +404,32 @@ class PlanExecuteLoop(BaseLoop):
             budget.next_step()
             step = plan[index]
             await self.events.emit(EventType.STEP_STARTED, {"step": step["id"], "title": step["title"], "mode": "plan_execute"})
-            step_messages = [
-                *state.messages[-4:],
-                user_message(
-                    f"当前步骤 [{step['id']}] {step['title']}\n{step.get('detail', '')}\n\n已完成步骤的结果：\n"
-                    # 括号限定 or 的作用域：原写法 f-string 前缀恒非空，"（无）" 兜底永不触发
-                    + ("\n".join(p["result"] for p in progress) or "（无）")
-                ),
-            ]
+            resumed_protocol: list[Message] | None = None
+            if resumed and index == int(saved.get("cursor", 0)):
+                # 停车步骤续跑：会话历史里本步骤已发生的协议（含审批后刚执行完的
+                # pending 结果）作为上下文带入，模型基于它们继续而不是重做。
+                resumed_protocol = list(state.messages[step_start:])
+                step_messages = [
+                    user_message(
+                        f"继续步骤 [{step['id']}] {step['title']}——之前的工具调用已获批准并执行完毕，"
+                        "结果已在上文，请基于它们继续完成本步骤。"
+                    )
+                ]
+            else:
+                step_start = len(state.messages)
+                self._save_plan_state(
+                    state, goal=goal, plan=plan, cursor=index, progress=progress, replanned=replanned, step_start=step_start
+                )
+                step_messages = [
+                    *state.messages[-4:],
+                    user_message(
+                        f"当前步骤 [{step['id']}] {step['title']}\n{step.get('detail', '')}\n\n已完成步骤的结果：\n"
+                        # 括号限定 or 的作用域：原写法 f-string 前缀恒非空，"（无）" 兜底永不触发
+                        + ("\n".join(p["result"] for p in progress) or "（无）")
+                    ),
+                ]
             try:
-                step_result = await self._execute_step(step_messages, ctx, budget, state)
+                step_result = await self._execute_step(step_messages, ctx, budget, state, resumed_protocol=resumed_protocol)
                 status = "done"
             except ApprovalRequired:
                 raise
@@ -408,6 +439,15 @@ class PlanExecuteLoop(BaseLoop):
                 step_result = f"步骤失败：{exc.__class__.__name__}: {exc}"
                 status = "failed"
             progress.append({"id": step["id"], "title": step["title"], "result": step_result, "status": status})
+            self._save_plan_state(
+                state,
+                goal=goal,
+                plan=plan,
+                cursor=index + 1,
+                progress=progress,
+                replanned=replanned,
+                step_start=len(state.messages),
+            )
             await self.events.emit(
                 EventType.PLAN_UPDATED,
                 {
@@ -420,10 +460,45 @@ class PlanExecuteLoop(BaseLoop):
                 replanned = True
                 remaining = plan[index + 1 :]
                 plan = plan[: index + 1] + await self._replan(goal, progress, remaining, budget)
+                self._save_plan_state(
+                    state,
+                    goal=goal,
+                    plan=plan,
+                    cursor=index + 1,
+                    progress=progress,
+                    replanned=replanned,
+                    step_start=len(state.messages),
+                )
             index += 1
 
+        # 计划完成：清掉 scratchpad 快照——残留会让同会话下一次 plan_execute run
+        # 误入"恢复"分支直接跳过计划。
+        if isinstance(state.scratchpad, dict):
+            state.scratchpad.pop("plan_execute", None)
         final = await self._synthesize(state, ctx, budget, progress, citations, subject)
         return LoopResult(final=final, usage=budget.usage, budget=budget, citations=citations, plan=progress, handoffs=handoffs)
+
+    @staticmethod
+    def _save_plan_state(
+        state: ConversationState,
+        *,
+        goal: str,
+        plan: list[dict[str, Any]],
+        cursor: int,
+        progress: list[dict[str, Any]],
+        replanned: bool,
+        step_start: int,
+    ) -> None:
+        """计划进度入 scratchpad（随会话持久化）——审批恢复续跑的依据（list.md 高-5）。"""
+        if isinstance(state.scratchpad, dict):
+            state.scratchpad["plan_execute"] = {
+                "goal": goal,
+                "plan": plan,
+                "cursor": cursor,
+                "progress": progress,
+                "replanned": replanned,
+                "step_start": step_start,
+            }
 
     async def _make_plan(self, goal: str, budget: LoopBudget) -> list[dict[str, Any]]:
         prompt = [
@@ -474,23 +549,44 @@ class PlanExecuteLoop(BaseLoop):
             )
         return parsed
 
-    async def _execute_step(self, step_messages: list[Message], ctx: Any, budget: LoopBudget, state: ConversationState) -> str:
-        """A bounded ReAct mini-loop for one plan step."""
+    async def _execute_step(
+        self,
+        step_messages: list[Message],
+        ctx: Any,
+        budget: LoopBudget,
+        state: ConversationState,
+        *,
+        resumed_protocol: list[Message] | None = None,
+    ) -> str:
+        """A bounded ReAct mini-loop for one plan step.
+
+        resumed_protocol（list.md 高-5）：审批停车恢复时传入会话历史里本步骤已
+        发生的协议消息，循环从中续跑。步骤内的 assistant(tool_calls)/tool 结果
+        同步镜像进 state.messages——停车时随会话持久化，恢复时可见；原实现只留在
+        局部列表里，恢复后整个步骤（含已执行的副作用）从头重做。
+        """
         tool_schemas = self.services.registry.to_openai(ctx.principal, self.spec.tools)
-        messages = [Message(role=Role.SYSTEM, content=self.spec.system_prompt or PERSONA_FALLBACK), *step_messages]
+        messages = [
+            Message(role=Role.SYSTEM, content=self.spec.system_prompt or PERSONA_FALLBACK),
+            *(resumed_protocol or []),
+            *step_messages,
+        ]
         for _iteration in range(self.step_max_iterations):
             budget.check()
             message = await self.call_model(messages=messages, tool_schemas=tool_schemas, budget=budget)
             if not message.tool_calls:
                 return message.content or "(步骤无输出)"
             messages.append(message)
+            state.messages.append(message)  # 协议镜像：停车时随会话持久化（高-5）
             for call in message.tool_calls:
                 await self.events.emit(
                     EventType.TOOL_CALL, {"tool": call.name, "arguments": call.arguments, "tool_call_id": call.id}
                 )
                 result = await self.services.registry.invoke(call, ctx=ctx)
                 budget.tool_calls += 1
-                messages.append(tool_message(call.id, result.output, name=call.name, success=result.success))
+                tool_msg = tool_message(call.id, result.output, name=call.name, success=result.success)
+                messages.append(tool_msg)
+                state.messages.append(tool_msg)
                 await self.events.emit(
                     EventType.TOOL_RESULT,
                     {

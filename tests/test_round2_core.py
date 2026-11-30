@@ -8,6 +8,7 @@ import asyncio
 
 import pytest
 
+from myagent.core.agents.spec import AgentSpec
 from myagent.core.events import EventType
 from myagent.core.runtime.runner import RunStatus
 from tests.test_agent_kernel import REACT_SPEC, make_kernel, turn
@@ -59,3 +60,40 @@ async def test_stale_tool_call_id_does_not_wedge_run(settings):
     run = await _wait_terminal(runner, run.id)
     assert run.status is RunStatus.COMPLETED, run.error
     assert EventType.RUN_COMPLETED.value in [e.type for e in run.events]
+
+
+_PLAN_JSON = '{"steps":[{"id":1,"title":"退款","detail":"调用退款工具"},{"id":2,"title":"汇总","detail":"总结结果"}]}'
+
+
+async def test_plan_execute_resume_continues_from_park(settings):
+    """list.md 高-5：plan_execute 审批恢复从停车点续跑——不重新规划、已完成
+    步骤不重跑、已批准的退款不再以新 call id 二次请求审批（原实现整个编排
+    从头重跑）。"""
+    runner, _llm = make_kernel(
+        [
+            turn(content=_PLAN_JSON),  # 规划
+            turn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 99})]),  # 步骤1 → 停车
+            turn(content="退款步骤完成"),  # 恢复后：步骤1 续跑
+            turn(content="步骤2完成"),  # 步骤2
+            turn(content="最终汇总答复"),  # 综合
+        ],
+        settings,
+        specs=[AgentSpec(name="analyst", mode="plan_execute", max_steps=8)],
+    )
+    session = await runner.create_session("alice", "analyst")
+    run = await runner.start_run(session.id, "退款并汇总", wait=False)
+    run = await _wait_park(runner, run.id)
+    run = await runner.decide_approval(run.id, "approve")
+    run = await _wait_terminal(runner, run.id)
+    assert run.status is RunStatus.COMPLETED, run.error
+    types = [e.type for e in run.events]
+    assert types.count(EventType.APPROVAL_REQUIRED.value) == 1, "恢复后不得二次请求审批"
+    assert types.count(EventType.PLAN_CREATED.value) == 1, "恢复后不得重新规划"
+    tool_results = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_RESULT.value]
+    assert tool_results.count("process_refund") == 1, f"退款被重复执行：{tool_results}"
+    assert run.output == "最终汇总答复"
+    # 步骤协议镜像进会话历史（停车时持久化、恢复可见）
+    session_after = await runner.get_session(session.id)
+    assert "plan_execute" not in (session_after.scratchpad or {}), "完成后应清除恢复快照"
+    assert any(m.is_tool_call_request for m in session_after.messages)
+    assert any(m.role.value == "tool" for m in session_after.messages)

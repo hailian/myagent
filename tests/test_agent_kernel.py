@@ -10,6 +10,7 @@ from typing import Any
 
 from myagent.config import Settings
 from myagent.core.agents.loops import (
+    ConversationState,
     LoopServices,
 )
 from myagent.core.agents.spec import AgentRegistry, AgentSpec, build_registry
@@ -523,11 +524,13 @@ async def test_overlapping_runs_do_not_erase_each_other(settings):
     await runner.store.save_session(fresh)
 
     # run A 收尾：state 只含自己的快照与问答（不含 B 的追加）
-    state_messages = [
-        Message(role=Role.USER, content="A 的问题", id="msg_a_user"),
-        Message(role=Role.ASSISTANT, content="A 的回答", id="msg_a_answer"),
-    ]
-    await runner._persist_session(session, state_messages)
+    state = ConversationState(
+        messages=[
+            Message(role=Role.USER, content="A 的问题", id="msg_a_user"),
+            Message(role=Role.ASSISTANT, content="A 的回答", id="msg_a_answer"),
+        ]
+    )
+    await runner._persist_session(session, state)
 
     stored = await runner.store.get_session(session.id)
     assert stored is not None
@@ -535,7 +538,7 @@ async def test_overlapping_runs_do_not_erase_each_other(settings):
     assert "B 的问题" in contents, "B 的消息被 A 的收尾抹掉"
     assert "A 的回答" in contents, "A 的回答未落库"
     # 无并发时行为不变：重复 persist 相同 state 不产生重复消息
-    await runner._persist_session(session, state_messages)
+    await runner._persist_session(session, state)
     stored2 = await runner.store.get_session(session.id)
     assert stored2 is not None and len(stored2.messages) == len(stored.messages)
 

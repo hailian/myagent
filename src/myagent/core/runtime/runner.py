@@ -374,13 +374,15 @@ class AgentRunner:
         """非停车终态时回收 principal 登记（停车 run 的登记要留到审批恢复）。"""
         self._principals.pop(run_id, None)
 
-    async def _persist_session(self, session: SessionRecord, state_messages: list[Any]) -> None:
+    async def _persist_session(self, session: SessionRecord, state: Any) -> None:
         """会话持久化（list.md 高-7）：以库内现行为基线按消息 id 合并，本 run 只追加新消息。
 
         同会话并发 run（上限 3）原先在收尾时用各自的 state 快照整体替换会话历史
         ——A 收尾抹掉 B 的消息、B 收尾再抹掉 A 的，静默丢历史。改为先读库内
         最新消息，把 state 中库内没有的消息（本 run 的问答）追加到尾部：无并发
         时与原行为完全一致，有并发时互不覆盖（顺序可能交错但不丢数据）。
+        scratchpad 一并落库——plan_execute/supervisor 的恢复快照随会话持久化
+        （list.md 高-5），审批恢复跨进程也有效。
         """
         try:
             fresh = await self.store.get_session(session.id)
@@ -389,18 +391,21 @@ class AgentRunner:
         if fresh is not None:
             known = {m.id for m in fresh.messages}
             merged = list(fresh.messages)
-            for message in state_messages:
+            for message in state.messages:
                 if message.id not in known:
                     merged.append(message)
             session.messages = merged
         else:
-            session.messages = list(state_messages)
+            session.messages = list(state.messages)
+        session.scratchpad = state.scratchpad
         await self.store.save_session(session)
 
     async def _execute(
         self, run: RunRecord, session: SessionRecord, loop: Any, spec: AgentSpec, principal: Principal, content: str
     ) -> None:
-        state = ConversationState(messages=list(session.messages), rolling_summary=session.rolling_summary)
+        state = ConversationState(
+            messages=list(session.messages), rolling_summary=session.rolling_summary, scratchpad=session.scratchpad
+        )
         budget = LoopBudget(
             max_steps=spec.max_steps,
             max_cost=self.services.settings.agent.max_cost_per_run if self.services.settings else 2.0,
@@ -419,7 +424,7 @@ class AgentRunner:
                         role=Role.ASSISTANT, content=REFUSAL_MESSAGE, agent=spec.name, metadata={"guardrail": verdict.rule}
                     )
                     state.add(refusal)
-                    await self._persist_session(session, state.messages)
+                    await self._persist_session(session, state)
                     run.status = RunStatus.COMPLETED
                     run.output = refusal.content
                     run.usage = {**budget.usage.model_dump(), "steps": budget.steps, "tool_calls": 0, "tool_errors": 0}
@@ -445,7 +450,7 @@ class AgentRunner:
                     metadata={"cache": cached.metadata.get("layer", "exact"), **cached.metadata},
                 )
                 state.add(answer)
-                await self._persist_session(session, state.messages)
+                await self._persist_session(session, state)
                 run.status = RunStatus.COMPLETED
                 run.output = answer.content
                 run.usage = {
@@ -472,7 +477,7 @@ class AgentRunner:
             run.pending_call = exc.tool_call
             # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
             # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
-            await self._persist_session(session, state.messages)
+            await self._persist_session(session, state)
             # 停车也持久化预算快照（list.md 中-22）：恢复时按已消耗步数/成本续算，
             # 否则恢复即归零、多次审批的 run 实际预算 N 倍、run.usage 低报。
             run.usage = {
@@ -597,7 +602,7 @@ class AgentRunner:
         run.finished_at = time.time()
         # Persist the conversation (request already in history; add the answer).
         session.rolling_summary = state.rolling_summary
-        await self._persist_session(session, state.messages)
+        await self._persist_session(session, state)
         # 终态原子落库（list.md 高-5）：终态事件先与状态同一事务写入、持久化完成后
         # 才推给订阅者。原实现先落状态、事件等记忆抽取/缓存写完再落——轮询客户端
         # （examples/CLI）看到 completed 即退出并 aclose()，收尾任务被取消，事件永久
@@ -719,7 +724,9 @@ class AgentRunner:
             raise
         run.status = RunStatus.RUNNING
         run.pending_call = None
-        state = ConversationState(messages=list(session.messages), rolling_summary=session.rolling_summary)
+        state = ConversationState(
+            messages=list(session.messages), rolling_summary=session.rolling_summary, scratchpad=session.scratchpad
+        )
         budget = LoopBudget(
             max_steps=spec.max_steps,
             max_cost=self.services.settings.agent.max_cost_per_run if self.services.settings else 2.0,
@@ -811,7 +818,7 @@ class AgentRunner:
             run.pending_call = exc.tool_call
             # 同批（并行）工具中已执行的 safe 结果随 state 留存——停车也要持久化
             # 会话，否则恢复时从 session 重建会把这些结果丢掉（todo 循环层）。
-            await self._persist_session(session, state.messages)
+            await self._persist_session(session, state)
             run.usage = {
                 **budget.usage.model_dump(),
                 "steps": budget.steps,
