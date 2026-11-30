@@ -13,6 +13,9 @@ from typing import Any
 _SECRET_KEY_RE = re.compile(r"(pass(word|wd)?|secret|token|api[_-]?key|authorization|cookie|credential|private[_-]?key)", re.I)
 _FULL_MASK = "***"
 
+_BANK_CARD_RE = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
+_BANK_CARD_MASK = "***-****-****-****"
+
 _PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # mainland China ID card (18 digits, last may be X) — before the shorter numeric rules
     (re.compile(r"(?<![\dX])(\d{6})(\d{8})(\d{3}[\dX])(?![\dX])"), r"\1********\3"),
@@ -20,9 +23,37 @@ _PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"(?<!\d)(1[3-9]\d)(\d{4})(\d{4})(?!\d)"), r"\1****\3"),
     # email local part
     (re.compile(r"([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"), r"\1***\2"),
-    # bank-card numbers: 16-19 digits in groups (plain timestamps/ids are left alone)
-    (re.compile(r"(?<!\d)(?:\d{4}[ -]?){3}\d{1,3}(?!\d)"), "***-****-****-****"),
 ]
+
+
+def _luhn_ok(digits: str) -> bool:
+    """Luhn 校验（ISO/IEC 7812-1）：真实卡号必过，时间戳/订单号几乎必败。"""
+    total = 0
+    parity = len(digits) % 2
+    for index, char in enumerate(digits):
+        digit = ord(char) - 48
+        if index % 2 == parity:
+            digit *= 2
+            if digit > 9:
+                digit -= 9
+        total += digit
+    return total % 10 == 0
+
+
+def _redact_bank_cards(text: str) -> str:
+    """银行卡号脱敏：13-19 位数字（允许空格/连字符分组）且通过 Luhn 校验才遮蔽。
+
+    list.md 中-12：原固定正则只匹配 13-15 位——16/19 位真实卡号漏脱敏、13 位
+    毫秒时间戳/单号反被误改写。Luhn 把两者同时纠准（纯数字串恰好通过 Luhn 的
+    概率 ~1/10，且时间戳分布上几乎不出现）。
+    """
+
+    def _replace(match: re.Match[str]) -> str:
+        candidate = match.group()
+        digits = re.sub(r"[ -]", "", candidate)
+        return _BANK_CARD_MASK if 13 <= len(digits) <= 19 and _luhn_ok(digits) else candidate
+
+    return _BANK_CARD_RE.sub(_replace, text)
 
 
 def redact_text(text: str, *, mask_pii: bool = True) -> str:
@@ -31,6 +62,7 @@ def redact_text(text: str, *, mask_pii: bool = True) -> str:
     if mask_pii:
         for pattern, replacement in _PII_PATTERNS:
             text = pattern.sub(replacement, text)
+        text = _redact_bank_cards(text)
     return text
 
 

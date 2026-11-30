@@ -221,3 +221,18 @@ async def test_concurrent_persist_merges_without_loss(settings):
     stored = await runner.store.get_session(session.id)
     contents = [m.content for m in stored.messages]
     assert "A 的回答" in contents and "B 的回答" in contents, f"并发收尾丢消息：{contents}"
+
+
+async def test_bank_card_pii_redaction_uses_luhn(settings):
+    """list.md 中-12：银行卡脱敏改 Luhn 校验——16/19 位真实卡号（含空格分组）
+    被遮蔽，13 位毫秒时间戳/工单号不再被误改写（原正则只匹配 13-15 位，双向
+    失准且与注释声称相反）。"""
+    from myagent.security.redact import redact_text
+
+    masked = redact_text("卡号4111111111111111")  # Visa 测试号，Luhn 通过
+    assert masked == "卡号***-****-****-****"
+    masked = redact_text("4111 1111 1111 1111")  # 空格分组同样遮蔽
+    assert masked == "***-****-****-****"
+    assert redact_text("ts=1751270400000") == "ts=1751270400000", "13 位时间戳不应被误改写"
+    assert redact_text("TK-1751270400011") == "TK-1751270400011", "工单号不应被误改写"
+    assert redact_text("order 1234567890123") == "order 1234567890123", "非 Luhn 长数字不遮蔽"
