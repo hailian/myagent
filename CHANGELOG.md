@@ -18,6 +18,7 @@
 
 #### 2026-11-30 全库核对批次·第三轮（对应仓库根 list.md，条目编号即其 高/中/低-N）
 
+- **离线 DemoLLM 支撑 plan_execute，data_analysis 示例离线跑通**（低-15）：原先规划环节 echo 兜底——`_parse_plan` 从修正提示词里捞出 `{"title": "…"}` 占位模板当计划（实测离线运行计划标题全是"…"）、步骤零工具调用、综合报"专家结果为空，无法汇总"——README「五个场景离线可跑」对 data_analysis 不成立。现在：DemoLLM 识别 PLAN_PROMPT 规划调用并输出可执行的单步计划（目标即步骤），步骤执行按既有意图规则真实调工具（data_analysis 实测发起 sql_query），综合环节从历史工具结果生成摘要（原先无论是否执行过工具都报空）；`examples/data_analysis.py` 的演示库键名改为 `default`（与工具默认参数一致）。回归测试：离线 plan_execute 全链路（真实计划标题 → sql_query 真实执行 → 综合含查询结果行）。
 - **`prompts/agents.yaml` 头注如实描述失效机制**（低-14，"修复无效"清单 +1）：文件头注仍写"缓存按文件 mtime 失效"（实现为内容 blake2b 指纹）——第二轮低-32⑪ 声称已随文档提交更正，实际未改。现更正并加测试钉住（头注禁再出现 mtime 字样）。
 - **死配置与死权限清理（收尾第一批「死代码与死配置清点」的未清完项）**（低-13）：删除四个定义后从未被读取的配置项——`observability.traces_enabled`、`audit.log_prompts`、`context.summary_trigger_ratio`（ContextBuilder 收下后从未读，压缩实际只由 keep_last/预算驱动）、`agent.parallel_tool_calls`（循环只读 AgentSpec 同名属性）及其装配透传。权限面：`agent:read`/`trace:read`/`memory:own` 三个从未被 require 的定义从角色集移除；`feedback:write` 保留并**接线**到 `POST /runs/{id}/feedback`——零权限自定义 key 不再能对可读 run 打分。回归测试：Settings 无四个死字段、角色集无三个死权限、反馈端点零权限 403/viewer 200。
 - **http_request 改流式读取响应体并设字节上限**（中-12）：`response.text` 无上限地读完整个 body 之后才 `truncate_text`——模型诱导访问大文件（合法公网 URL）即服务端 OOM 面。改为 `client.stream` 按块读取，有效上限取 `max_chars×4` 与 5MB 硬上限的较小值，达到上限给截断标记；每跳重定向的逐跳复检语义不变。顺带修正：流式上下文里传输层对端复核（DNS rebinding 纵深防御）第一次真实可取到 server_addr——回环对端会被拦（原 `client.request()` 组合下恒 None，复核形同虚设；"钉住解析"测试相应隔离该独立防线并注明）。回归测试：2MB 响应体在 max_chars=4000 下输出远小于响应体且带截断标记。

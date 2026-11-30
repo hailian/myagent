@@ -23,9 +23,9 @@ async def main() -> None:
     settings = Settings(_env_file=None)
     db_path = Path(settings.data_dir) / "sales_demo.db"
     seed_demo_sqlite(db_path)
-    settings.tools.sql_databases = {"sales": str(db_path)}
+    settings.tools.sql_databases = {"default": str(db_path)}
     state = build_state(settings)  # rebuilt so tool settings pick up the database
-    state.settings.tools.sql_databases = {"sales": str(db_path)}
+    state.settings.tools.sql_databases = {"default": str(db_path)}
 
     session = await state.runner.create_session("analyst", "data_analyst", title="销售分析")
     question = "统计每个商品类别的销量和销售额，找出卖得最好的类别"

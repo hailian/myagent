@@ -9,7 +9,7 @@ import contextlib
 import httpx2
 import pytest
 
-from myagent.core.agents.spec import AgentSpec
+from myagent.core.agents.spec import AgentRegistry, AgentSpec
 from myagent.core.events import EventType
 from myagent.core.runtime.runner import RunStatus
 from tests.test_agent_kernel import REACT_SPEC, make_kernel, turn
@@ -581,3 +581,52 @@ def test_agents_yaml_header_documentation_matches_implementation():
     text = Path(resolve_asset("prompts/agents.yaml")).read_text(encoding="utf-8")
     assert "mtime" not in text, "头注不得再宣称 mtime 失效（实现为内容指纹）"
     assert "blake2b" in text
+
+
+async def test_offline_demo_model_drives_plan_execute(settings, tmp_path):
+    """低-15：离线 DemoLLM 支撑 plan_execute——原先规划环节 echo 兜底（计划标题
+    全是"…"占位）、步骤零工具调用、综合报"专家结果为空"，README 的离线
+    data_analysis 场景不可用。现在：单步计划可解析、步骤按意图真实调 SQL、
+    综合汇总工具结果。"""
+    from myagent.core.agents.loops import LoopServices
+    from myagent.core.context_engineering import ContextBuilder
+    from myagent.core.llm.fake import DemoLLM
+    from myagent.core.runtime.runner import AgentRunner
+    from myagent.core.tools.base import ToolRegistry
+    from myagent.tools.business import seed_demo_sqlite
+    from myagent.tools.sql import sql_query
+    from tests.test_agent_kernel import _ContainerStub, _RouterStub, boom_tool, get_order, process_refund
+
+    db_path = seed_demo_sqlite(tmp_path / "sales_demo.db")
+    settings.tools.sql_databases = {"default": str(db_path)}
+
+    spec = AgentSpec(name="analyst", mode="plan_execute", system_prompt="数据分析师", use_memory=False, use_knowledge=False, max_steps=8)
+    llm = DemoLLM(model="demo-rules")
+    registry = ToolRegistry(approval_policy="dangerous")
+    registry.register_all([get_order, process_refund, boom_tool, sql_query])
+    services = LoopServices(
+        router=_RouterStub(llm),
+        registry=registry,
+        context_builder=ContextBuilder(max_input_tokens=8_000, keep_last=12),
+        settings=settings,
+        container=_ContainerStub(settings),
+    )
+    agents = AgentRegistry()
+    agents.register(spec)
+    runner = AgentRunner(services, agents, approval_policy="dangerous", max_seconds_per_run=30)
+
+    session = await runner.create_session("analyst", "analyst")
+    from myagent.security.permissions import Principal
+
+    admin = Principal.from_roles("analyst", ["admin"])  # admin 持 sql:readonly（editor 缺口归 低-16）
+    run = await runner.start_run(
+        session.id, "统计每个商品类别的销量和销售额，找出卖得最好的类别", run_id="run-r3-plan", wait=True, principal=admin
+    )
+    assert run.status is RunStatus.COMPLETED, run.error
+    types = [e.type for e in run.events]
+    assert EventType.PLAN_CREATED.value in types
+    plan_event = next(e for e in run.events if e.type == EventType.PLAN_CREATED.value)
+    assert plan_event.data["steps"][0]["title"] != "…", "计划标题不得是占位符"
+    tool_results = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_RESULT.value]
+    assert "sql_query" in tool_results, f"步骤必须真实调用 SQL 工具：{tool_results}"
+    assert "无线降噪耳机" in run.output, f"综合应包含真实查询结果：{run.output!r}"

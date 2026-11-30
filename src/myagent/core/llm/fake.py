@@ -312,10 +312,26 @@ class DemoLLM(BaseLLM):
         if last_user < 0:
             return None
         text = messages[last_user].content
+        system_text = "\n".join(m.content for m in messages if m.role is Role.SYSTEM)
         if not list(tool_names):
-            # Supervisor contexts (no tools offered): routing, finalize, or integrate.
+            # Supervisor / planner contexts (no tools offered): routing, planning,
+            # finalize, or integrate.
             import json as _json
 
+            if '"steps"' in system_text:
+                # plan_execute 规划调用（system 带 PLAN_PROMPT 的 steps JSON 模板）。
+                # 原先落到 echo 兜底，_parse_plan 从修正提示词里捞出 {"title": "…"}
+                # 占位模板——离线计划全是"…"、零工具调用、综合报"专家结果为空"
+                # （全库核对三 低-15）。演示模型给出可执行的单步计划：目标即步骤，
+                # 步骤执行阶段按下方意图规则真实调工具。
+                goal = next((m.content for m in messages if m.role is Role.USER), text).strip()
+                return turn(
+                    content=_json.dumps(
+                        {"steps": [{"id": 1, "title": truncate_text(goal, 60), "detail": goal}]},
+                        ensure_ascii=False,
+                    ),
+                    reasoning="（离线演示模型）输出单步计划，步骤执行按意图规则调用工具",
+                )
             if "已收到的报告" in text:
                 # Decision round: 先按关键词并行派发全部相关专家；有报告即收尾。
                 if re.search(r"\[\w+ 的报告\]", text):
@@ -342,6 +358,15 @@ class DemoLLM(BaseLLM):
                     lines = [(agent, max(block.strip().splitlines(), key=len)) for agent, block in blocks if block.strip()]
                     body = "\n".join(f"[{agent}] {line}" for agent, line in lines)
                     return turn(content="综合专家结果：\n" + body[:800])
+                tool_msgs = [m for m in messages if m.role is Role.TOOL]
+                if tool_msgs:
+                    # plan_execute 综合：摘要来自历史里的真实工具结果（原先无论
+                    # 是否执行过工具都报"专家结果为空"）。
+                    lines = ["已完成你的请求，结果如下：", ""]
+                    for message in tool_msgs:
+                        status = "失败" if "error" in message.content[:40].lower() else "成功"
+                        lines.append(f"• {message.name or 'tool'}（{status}）：{truncate_text(message.content.strip(), 300)}")
+                    return turn(content="\n".join(lines), reasoning="（离线演示模型）汇总步骤结果并作答")
                 return turn(content="专家结果为空，无法汇总，请换个问法或转人工。")
         done = {call.name for message in messages[last_user + 1 :] for call in message.tool_calls}
         results = [m for m in messages[last_user + 1 :] if m.role is Role.TOOL]
