@@ -107,13 +107,27 @@ class DatabaseStore(SessionStore):
             # 前缀一致性检查兜底裁剪/重排等非追加改动（罕见时回退全量重写）。
             existing = (
                 await session.execute(
-                    select(MessageRow.id, MessageRow.idx).where(MessageRow.session_id == record.id).order_by(MessageRow.idx)
+                    select(MessageRow.id, MessageRow.content, MessageRow.metadata_json, MessageRow.idx)
+                    .where(MessageRow.session_id == record.id)
+                    .order_by(MessageRow.idx)
                 )
             ).all()
             existing_ids = [row.id for row in existing]
             new_ids = [m.id for m in record.messages]
             if existing_ids == new_ids[: len(existing_ids)]:
                 overlaps = len(existing_ids)
+                # 前缀行也可能被原地修改（同 id 重写 content/metadata）：逐行
+                # 比对内容，变了执行 UPDATE——原实现只看 id，改写静默不落库
+                # （list.md 低-32c）。
+                for row, message in zip(existing, record.messages[:overlaps], strict=False):
+                    metadata_json = json.dumps(message.metadata, ensure_ascii=False, default=str)
+                    if row.content == message.content and (row.metadata_json or "{}") == metadata_json:
+                        continue
+                    await session.execute(
+                        update(MessageRow)
+                        .where(MessageRow.id == message.id)
+                        .values(content=message.content, metadata_json=metadata_json)
+                    )
                 # 删除被裁剪的尾部行（如摘要压缩后历史变短）
                 await session.execute(delete(MessageRow).where(MessageRow.session_id == record.id, MessageRow.idx >= overlaps))
                 for index in range(overlaps, len(record.messages)):

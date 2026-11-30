@@ -370,3 +370,32 @@ async def test_column_migration_literalizes_callable_default(tmp_path: Path):
     names = [row[1] for row in conn.execute("pragma table_info(round2_callable_probe)")]
     conn.close()
     assert {"created_on", "score", "label"} <= set(names)
+
+
+# ───────────────────────── 低-32c：save_session 前缀原地修改落库 ─────────────────────────
+async def test_save_session_persists_mutated_prefix_row(settings, tmp_path):
+    """前缀 id 相同但 content/metadata 被改写时执行 UPDATE（list.md 低-32c）。"""
+    from myagent.core.types import Message, Role
+    from myagent.db import DatabaseStore, make_session_factory
+
+    settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'mutate.db'}"
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    session = await store.create_session("alice", "general")
+    record = await store.get_session(session.id)
+    record.messages = [
+        Message(role=Role.USER, content="第一条"),
+        Message(role=Role.USER, content="第二条"),
+    ]
+    await store.save_session(record)
+    # 同 id 原地改写第一条 content/metadata 后再 save（前缀 id 序列完全一致）
+    fetched = await store.get_session(session.id)
+    fetched.messages[0].content = "第一条（改写）"
+    fetched.messages[0].metadata["source"] = "revised"
+    await store.save_session(fetched)
+    again = await store.get_session(session.id)
+    assert again.messages[0].content == "第一条（改写）"
+    assert again.messages[0].metadata == {"source": "revised"}
+    assert again.messages[1].content == "第二条"
+    await engine.dispose()
