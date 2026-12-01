@@ -50,6 +50,27 @@ class QdrantVectorStore:
         self._chunk_dim = dim
         self._chunks_ready = False  # chunks 集合延迟到首个真实向量再建（全库核对一 中-19：
         # 原硬编码 512 维，任何非 512 维嵌入入库即失败；维度以首块实际向量为准）
+        # 重启接续（全库核对六 中-15）：chunks 集合已存在时读出真实维度——否则换
+        # 嵌入模型后首个 upsert 打到老集合是裸 ValueError（"Vector dimension error"）。
+        try:
+            if self._client.collection_exists(_COLLECTION_CHUNKS):
+                size = self._client.get_collection(_COLLECTION_CHUNKS).config.params.vectors.size
+                if size:
+                    self._chunk_dim = int(size)
+                    self._chunks_ready = True
+        except Exception:  # noqa: BLE001 - 远端暂时不可达时保持延迟创建语义
+            pass
+
+    def _chunks_collection_ready(self) -> bool:
+        """chunks 集合是否已就绪（实例标记或库里真实存在）。全新部署（集合尚未创建）
+        的读路径按空库处理——原先直接 scroll 抛裸 ValueError → 500（实测 /kb/search、
+        stats、reembed 全部 500）。"""
+        if self._chunks_ready:
+            return True
+        try:
+            return bool(self._client.collection_exists(_COLLECTION_CHUNKS))
+        except Exception:  # noqa: BLE001
+            return False
 
     def _ensure_collection(self, name: str, dim: int) -> None:
         from qdrant_client.models import Distance, VectorParams
@@ -123,10 +144,11 @@ class QdrantVectorStore:
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         existed = self.get_document(document_id) is not None
-        self._client.delete(
-            _COLLECTION_CHUNKS,
-            points_selector=Filter(must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))]),
-        )
+        if self._chunks_collection_ready():
+            self._client.delete(
+                _COLLECTION_CHUNKS,
+                points_selector=Filter(must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))]),
+            )
         self._client.delete(
             _COLLECTION_DOCS, points_selector=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=document_id))])
         )
@@ -181,12 +203,21 @@ class QdrantVectorStore:
                 )
             )
         if points:
-            self._client.upsert(_COLLECTION_CHUNKS, points)
+            try:
+                self._client.upsert(_COLLECTION_CHUNKS, points)
+            except ValueError as exc:
+                # 集合维度不匹配（重启后换嵌入模型等）：裸 ValueError → 可操作领域错误
+                # （全库核对六 中-15，与上方 _chunks_ready 分支同口径）
+                raise RetrievalError(
+                    f"向量写入失败：{exc}。请运行 myagent kb-reembed 迁移历史向量，或改回原嵌入模型后再入库。"
+                ) from exc
         return len(chunks)
 
     def all_chunks(self, kb: str | None = None) -> list[StoredChunk]:
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
+        if not self._chunks_collection_ready():
+            return []  # 全新部署：集合尚未创建，按空库处理（中-15）
         flt = Filter(must=[FieldCondition(key="kb", match=MatchValue(value=kb))]) if kb else None
         chunks = self._scroll_all(_COLLECTION_CHUNKS, flt, with_vectors=True)
         out = []
@@ -214,6 +245,8 @@ class QdrantVectorStore:
     def get_chunk(self, chunk_id: str) -> StoredChunk | None:
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
+        if not self._chunks_collection_ready():
+            return None  # 全新部署：集合尚未创建（中-15）
         points = self._client.scroll(
             _COLLECTION_CHUNKS,
             scroll_filter=Filter(must=[FieldCondition(key="chunk_id", match=MatchValue(value=chunk_id))]),

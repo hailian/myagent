@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from myagent.core.agents.spec import AgentSpec
 from myagent.core.llm.fake import turn
 from myagent.core.runtime.runner import RunStatus
@@ -216,8 +218,6 @@ def test_ocr_ensure_loaded_download_path_does_not_deadlock(tmp_path, monkeypatch
 
 async def test_replace_existing_keeps_old_document_when_embed_fails(tmp_path):
     """中-3：同标题更新（replace_existing 默认 True）在嵌入失败时旧文档必须原样保留。"""
-    import pytest
-
     from myagent.errors import LLMError
     from myagent.rag.service import KnowledgeService
     from myagent.rag.store import VectorStore
@@ -245,3 +245,53 @@ async def test_replace_existing_keeps_old_document_when_embed_fails(tmp_path):
     new = await svc.ingest_text("保修政策：整机保修 36 个月。", title="保修政策", kb="default")
     docs = await svc.list_documents("default")
     assert len(docs) == 1 and docs[0].id == new.id and docs[0].id != old.id
+
+
+# ───────────────────────── 中-15：Qdrant 全新部署/维度不匹配的可操作错误 ─────────────────────────
+
+
+def _qdrant_available() -> bool:
+    try:
+        import qdrant_client  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+async def test_qdrant_fresh_deployment_reads_empty_not_500(tmp_path):
+    """中-15：chunks 集合尚未创建的全新部署，读路径按空库处理而不是裸 ValueError。"""
+    from myagent.rag.qdrant_store import QdrantVectorStore
+    from myagent.rag.service import KnowledgeService
+    from tests.fake_embedder import FakeEmbedder
+
+    store = QdrantVectorStore(str(tmp_path / "qd"))
+    assert store.all_chunks() == []
+    assert store.get_chunk("nope") is None
+    assert store.delete_document("nope") is False
+    assert store.stats() == {"documents": 0, "chunks": 0}
+    assert store.dim_histogram() == {}
+
+    svc = KnowledgeService(store, FakeEmbedder())
+    assert await svc.search("报销流程", kb="default") == []
+    await svc.aclose()
+
+
+@pytest.mark.skipif(not _qdrant_available(), reason="未安装 qdrant extra")
+async def test_qdrant_dim_mismatch_after_restart_is_actionable(tmp_path):
+    """中-15：重启后换嵌入模型入库 → RetrievalError（指路 kb-reembed）而非裸 ValueError。"""
+    from myagent.rag.qdrant_store import QdrantVectorStore
+    from myagent.rag.service import KnowledgeService
+    from tests.fake_embedder import FakeEmbedder
+
+    path = str(tmp_path / "qd")
+    svc1 = KnowledgeService(QdrantVectorStore(path), FakeEmbedder(dim=4))
+    await svc1.ingest_text("第一版政策内容，用于占位。", title="政策", kb="default")
+    await svc1.aclose()
+
+    svc2 = KnowledgeService(QdrantVectorStore(path), FakeEmbedder(dim=8))
+    from myagent.errors import RetrievalError
+
+    with pytest.raises(RetrievalError) as exc_info:
+        await svc2.ingest_text("换嵌入模型后的新内容，维度不同。", title="政策2", kb="default")
+    assert "kb-reembed" in str(exc_info.value)
+    await svc2.aclose()

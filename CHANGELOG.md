@@ -23,6 +23,8 @@
 
 - **`replace_existing` 先嵌入后删旧**（中-3）：`ingest_text`/`ingest_file` 的同标题更新（默认开启）先删旧文档再嵌入——嵌入端点瞬时不可用（LLMError）时旧文档已删、新文档未写，一次普通更新变成数据丢失（实测库由 1 篇变 0 篇；`POST /kb/ingest/*` 把该错误映射为 503，用户重试时旧内容已不在）。现在删除移到嵌入成功之后：失败时旧文档原样保留、重试即恢复；成功路径替换语义不变。回归测试：嵌入故障下同标题入库旧文档仍在、成功路径仍替换。
 
+- **Qdrant 后端错误路径收口**（中-15）：chunks 集合延迟创建的设计让**全新部署**的读路径直接 scroll 不存在的集合——`/kb/search`、`stats`、`dim_histogram`、`/kb/reembed` 全部裸 `ValueError: Collection not found` → 500（实测）；进程重启后换嵌入模型的首个 upsert 同样是裸 `ValueError: Vector dimension error`（同进程内走的是可操作的 RetrievalError，重启即丢失）。现在：集合不存在时读路径按空库处理（`all_chunks→[]`、`get_chunk→None`、`delete_document→False`）；实例构造时从已存在的集合读出真实维度，维度不匹配统一包成指路 `kb-reembed` 的 `RetrievalError`。回归测试：全新部署六类读操作全空不抛、重启换模型入库 → RetrievalError（qdrant extra 缺失时跳过）。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
