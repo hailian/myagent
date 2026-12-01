@@ -162,7 +162,20 @@ class AgentRegistry:
             return
         for name, asset in self._assets.load().items():
             if name in self._specs:
-                self._specs[name] = self.apply_asset_fields(self._specs[name], asset)
+                merged = self.apply_asset_fields(self._specs[name], asset)
+                # 子代理名必须真实存在（全库核对五 高-3）：热加载把 supervisor 的
+                # subagents 改成不存在的名字时拒绝该字段并告警——静默接受会让该
+                # agent 的每次 /chat 挂起并留下无法取消的孤儿 running run。
+                unknown = [sub for sub in merged.subagents if sub not in self._specs]
+                if unknown:
+                    logger.warning(
+                        "agents.yaml: agent '%s' references unknown subagent(s) %s — keeping previous subagents %s",
+                        name,
+                        unknown,
+                        self._specs[name].subagents,
+                    )
+                    merged = merged.merged(subagents=self._specs[name].subagents)
+                self._specs[name] = merged
 
     @staticmethod
     def apply_asset_fields(spec: AgentSpec, asset: dict[str, Any]) -> AgentSpec:

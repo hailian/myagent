@@ -176,6 +176,17 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
             f"unknown agent '{agent}'; available: {', '.join(state.services.agents.names())}",
             details={"agent": agent, "available": state.services.agents.names()},
         )
+    # 子代理引用校验（全库核对五 高-3）：配置错误的 supervisor（如热加载了坏
+    # agents.yaml）原先在后台任务里才炸——SSE 开流后无任何事件、无 run 记录，
+    # 客户端挂到 600s 空闲超时。入口先查引用，422 快速失败。
+    unknown_subagents = [
+        sub for sub in state.services.agents.get(agent).subagents if sub not in state.services.agents.names()
+    ]
+    if unknown_subagents:
+        raise InvalidInputError(
+            f"agent '{agent}' references unknown subagent(s): {', '.join(unknown_subagents)}",
+            details={"agent": agent, "unknown_subagents": unknown_subagents},
+        )
     if not body.session_id:
         session = await state.runner.create_session(principal.subject, agent)
     # The endpoint owns id generation so it can subscribe *before* the run starts.

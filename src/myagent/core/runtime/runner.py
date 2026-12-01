@@ -395,6 +395,16 @@ class AgentRunner:
                 raise KeyError(f"unknown session '{session_id}'")
             agent_name = agent or session.agent
             spec = self.agents.get(agent_name)
+            # 子代理解析前置到任何持久化之前（全库核对五 高-3）：配置错误的
+            # supervisor（subagents 引用不存在的名字，如热加载了坏 agents.yaml）
+            # 原先在 create_run 之后才炸——任务在后台死亡，留下永久 running 的
+            # 孤儿 run 占据并发槽且无法取消（3 次后会话 429）。
+            try:
+                subagents = {name: self.agents.get(name) for name in spec.subagents}
+            except KeyError as exc:
+                raise ValueError(f"agent '{agent_name}' references unknown subagent: {exc}") from exc
+            if spec.mode == "supervisor" and not subagents:
+                subagents = {}
             run = RunRecord(id=run_id or new_id("run"), session_id=session_id, agent=agent_name, input=content)
             effective = principal or Principal.from_roles(session.subject, ["editor"])
             # 发起者角色随 run 持久化（全库核对二 低-24）：进程内 _principals 重启即失，
@@ -403,9 +413,6 @@ class AgentRunner:
             await self.store.create_run(run)
             session.messages.append(user_message(content))
             await self.store.save_session(session)
-        subagents = {name: self.agents.get(name) for name in spec.subagents}
-        if spec.mode == "supervisor" and not subagents:
-            subagents = {}
         loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
         self._attach_event_buffer(loop, run)
         self._attach_fanout(loop.events, run.id)

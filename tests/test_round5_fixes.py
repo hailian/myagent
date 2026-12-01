@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from myagent.core.agents.spec import AgentSpec
 from myagent.core.events import EventType
 from myagent.core.llm.base import LLMChunk, ToolCallDelta, Usage, messages_to_openai
 from myagent.core.llm.fake import ScriptedLLM, turn
@@ -97,3 +98,40 @@ async def test_malformed_tool_arguments_become_model_visible_failures(settings):
     assert results[0].data["success"] is False
     assert "JSON" in results[0].data["output"]
     assert results[1].data["success"] is True
+
+# ───────────────────────── 高-3# ：子代理配置错误快速失败 ─────────────────────────
+
+
+async def test_unknown_subagent_fails_before_run_creation(settings):
+    """supervisor spec 引用不存在的子代理名：start_run 在落 run 行之前抛错。
+
+    修复前：create_run + 用户消息先落库、子代理解析在后——KeyError 让任务在
+    后台死亡，留下永久 running 的孤儿 run（3 次后会话 429 且无法取消）。
+    """
+    bad = AgentSpec(name="sup", mode="supervisor", subagents=["ghost_agent"], use_memory=False, use_knowledge=False)
+    runner, _ = make_kernel([turn(content="x")], settings, specs=[bad])
+    session = await runner.create_session("alice", "sup")
+    for i in range(3):
+        try:
+            await runner.start_run(session.id, f"hi {i}")
+        except ValueError as exc:
+            assert "ghost_agent" in str(exc)
+    runs = await runner.list_runs(session.id)
+    assert runs == [], "配置错误的 run 不得留下孤儿行"
+    assert len((await runner.get_session(session.id)).messages) == 0  # 用户消息也不落库（本轮对话从未开始）
+
+
+async def test_refresh_assets_rejects_unknown_subagents(settings, tmp_path, caplog):
+    """agents.yaml 把 supervisor 的 subagents 改成不存在的名字：覆盖被拒绝并告警，
+    而不是静默注入会让每次 /chat 挂起的配置。"""
+    import logging
+
+    from myagent.core.agents.spec import AgentRegistry, build_registry
+
+    asset = tmp_path / "agents.yaml"
+    asset.write_text("agents:\n  supervisor:\n    subagents: [ghost_agent]\n", encoding="utf-8")
+    registry: AgentRegistry = build_registry(assets_path=asset)
+    with caplog.at_level(logging.WARNING, logger="myagent.core.agents.spec"):
+        registry.refresh_assets()
+    assert registry.get("supervisor").subagents != ["ghost_agent"]
+    assert "ghost_agent" in caplog.text
