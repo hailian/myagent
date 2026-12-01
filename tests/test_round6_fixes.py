@@ -182,3 +182,30 @@ async def test_delete_session_during_approval_execution(settings):
     assert len(calls) <= 1  # 顶多执行过一次（取消打断 sleep），不会跑完后续轮次
     assert await runner.get_run(run.id) is None
     await engine.dispose()
+
+
+# ───────────────────────── 中-2：OCR 权重缺失的按需下载不再自我死锁 ─────────────────────────
+
+
+def test_ocr_ensure_loaded_download_path_does_not_deadlock(tmp_path, monkeypatch):
+    """中-2：_ensure_loaded 持锁调用 _ensure_file 下载分支（再次取锁）——不可重入锁
+    在权重缺失的主路径上自我等待。修复后工作线程必须在超时内收场（报模型文件
+    无效之类的可操作错误，而不是挂死）。"""
+    import concurrent.futures
+
+    from myagent.rag import ocr_ppocrv6 as ocr_mod
+
+    def fake_download(url: str, target):  # 不联网：写半截垃圾文件
+        target.write_bytes(b"not-an-onnx-model")
+
+    monkeypatch.setattr(ocr_mod, "_download", fake_download)
+    pipeline = ocr_mod.PPocrv6OCR(tmp_path)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(pipeline._ensure_loaded)
+        try:
+            future.result(timeout=20)
+            raise AssertionError("expected _ensure_loaded to fail loudly on garbage weights")
+        except concurrent.futures.TimeoutError:
+            raise AssertionError("deadlock: _ensure_file nested lock acquisition hangs (中-2 回归)") from None
+        except Exception as exc:  # noqa: BLE001 - 垃圾权重 → 加载报错（预期路径）
+            assert "onnx" in str(exc).lower() or "protobuf" in str(exc).lower() or "模型" in str(exc), str(exc)

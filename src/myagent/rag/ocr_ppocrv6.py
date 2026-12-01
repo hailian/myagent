@@ -97,7 +97,12 @@ class PPocrv6OCR:
         self.max_pages = max_pages
         self.det_thresh = det_thresh
         self.deskew = deskew
-        self._lock = threading.Lock()
+        # RLock 而非 Lock（全库核对六 中-2）：_ensure_loaded 持锁期间调用
+        # _ensure_file，其"文件缺失 → 下载"分支（低-27 的并发首下载互斥）会再次
+        # 取同一把锁——不可重入的 threading.Lock 在"权重缺失需按需下载"的主路径
+        # 上自我等待，工作线程永久挂起且锁永不释放（实测 det/rec/preprocessor
+        # 三种缺失形态全部挂死）。可重入锁保持互斥语义（跨线程）而嵌套取放安全。
+        self._lock = threading.RLock()
         self._det: Any | None = None
         self._rec: Any | None = None
         self._table: list[str] | None = None

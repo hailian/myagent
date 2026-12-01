@@ -19,6 +19,8 @@
 
 - **批准执行入可取消任务、已删会话不再被复活消息行**（中-1）：approve 路径把被批准的工具**内联在 HTTP 请求协程里**执行——执行期间 run 不在 `_tasks`，`request_cancel` 对它返回 False；`DELETE /sessions` 到达时工具照常执行，恢复 run 继续调模型（实测删除后又调 2 次），收尾 `_persist_session` 退回整表覆盖分支把 6 行消息 INSERT 回已删会话。现在：①批准执行登记为 `_tasks` 任务（取消/删会话与运行中 run 同语义；取消窗口按取消意图终态化、已产生结果先落会话、端点照常返回 cancelled 状态）；②`_persist_session` 区分「会话已删」（跳过持久化）与「存储故障」（退回原行为报错）。回归测试：慢退款执行中删会话 → sessions/runs/messages/run_events 四表 0 行、退款至多执行一次。
 
+- **OCR 权重缺失的「按需下载」不再自我死锁**（中-2）：`_ensure_loaded` 持有不可重入的 `threading.Lock` 期间调用 `_ensure_file`，其"文件缺失 → 下载"分支（第四轮 低-27 的并发首下载互斥）再次 `with self._lock`——同一线程自我等待、锁永不释放（实测 det/rec/preprocessor 三种缺失形态的工作线程全部挂死）。这是 README/AGENTS 写明的首次使用路径（`data/models/ppocrv6/` 只在本地）。锁改 `threading.RLock`：跨线程互斥语义不变、嵌套取放安全。回归测试：假下载（不联网）下 `_ensure_loaded` 必须在超时内大声失败而不是挂死。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
