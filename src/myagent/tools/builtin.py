@@ -20,6 +20,7 @@ import json
 import math
 import operator
 import os
+import re
 import socket
 import stat
 from collections.abc import Callable
@@ -226,6 +227,12 @@ def _split_url(url: str) -> httpx2.URL:
 # 取 max_chars×4（CJK UTF-8 约 3 字节/字符，留余量）与该硬上限的较小值。
 _MAX_RESPONSE_BYTES = 5_000_000
 
+# 跨源重定向剥离的敏感头模式（全库核对六 中-11，见 http_request 内注释）。
+_SENSITIVE_HEADER = re.compile(
+    r"authorization|cookie|proxy-|token|secret|credential|api[-_]?key|auth|signature|session",
+    re.IGNORECASE,
+)
+
 
 @tool(
     risk_level=RiskLevel.WRITE,
@@ -287,14 +294,14 @@ async def http_request(
                     )
             if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
                 target = _split_url(str(target.join(response.headers["location"])))
-                # 跨源跳转剥离敏感头（全库核对五 中-4）：模型/用户配置的
-                # Authorization/Cookie 原样转发给另一源（实测 302 → 另一端口收到
-                # 完整 Bearer token）——httpx 原生 follow_redirects 会剥，手工
-                # 跟随必须自己剥；同源跳转（同 scheme+host+port）保留。
+                # 跨源跳转剥离敏感头（全库核对五 中-4 + 六 中-11）：模型/用户配置的
+                # 凭据类头不转发给另一源——固定三元组漏掉了最常见的 API 认证头
+                # （X-Api-Key、X-Auth-Token 实测原样转发给跳转目标），改为按名称
+                # 模式剥离，凭据语义的头宁枉勿纵；普通自定义头（X-Request-Id 等）
+                # 不受影响。同源跳转（同 scheme+host+port）保留。
                 next_origin = f"{target.scheme}://{target.netloc}"
                 if next_origin != current_origin:
-                    sensitive = ("authorization", "cookie", "proxy-authorization")
-                    request_headers = {k: v for k, v in request_headers.items() if k.lower() not in sensitive}
+                    request_headers = {k: v for k, v in request_headers.items() if not _SENSITIVE_HEADER.search(k)}
                     current_origin = next_origin
                 if response.status_code == 303 or (response.status_code in (301, 302) and method == "POST"):
                     method, payload = "GET", None

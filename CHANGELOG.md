@@ -43,6 +43,8 @@
 
 - **上下文溢出不再重试、不进熔断**（中-10）：`LLMContextLengthError.retryable=True`（语义是"调用方压缩后可重试"）被韧性层当成瞬时故障——同一超长请求原样重试 3 次 + fallback 1 次，且计入熔断：单个用户连发两条超长消息就把主模型熔断 60s，全站流量被切到备用模型（实测两次溢出后 primary failures=5、state=open，后续正常请求跳过主模型）。现在 `LLMContextLengthError`/`LLMUnsupportedParamError` 视为确定性失败：当前模型内不重试（每次请求恰好 1 次）、不计熔断；fallback 到更大上下文/不同参数集模型的语义保留。回归测试：三次超长请求下两模型各恰好被请求 3 次（每请求 1 次）、熔断器保持 closed。
 
+- **跨源重定向剥离 API 认证头**（中-11，五 中-4 残余）：固定三元组 `authorization/cookie/proxy-authorization` 漏掉了最常见的 API 认证头——实测 A 源 302 → B 源（另一端口）收到完整 `X-Api-Key: SECRET-APIKEY` 与 `X-Auth-Token: SECRET-XAUTH`。改为按名称模式剥离（authorization/cookie/proxy-/token/secret/credential/api-key/auth/signature/session），凭据语义的头宁枉勿纵，普通自定义头（X-Request-Id）不受影响。回归测试：双回环靶机下跨源 302 后 X-Api-Key/X-Auth-Token 不转发、X-Request-Id 照常（五 中-4 原测试继续通过）。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。

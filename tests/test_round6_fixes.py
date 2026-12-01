@@ -747,3 +747,61 @@ async def test_context_overflow_no_retry_no_breaker(settings):
 
     assert _breaker_for(primary).state == "closed", "确定性失败不得进熔断"
     assert _breaker_for(fallback).state == "closed"
+
+
+# ───────────────────────── 中-11：跨源重定向剥离 API 认证头 ─────────────────────────
+
+
+async def test_http_request_strips_api_key_headers_on_cross_origin_redirect(settings):
+    """中-11：A 源 302 → B 源——X-Api-Key / X-Auth-Token 不再转发，普通头照常。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    from myagent.core.tools.base import ToolContext
+    from myagent.tools import builtin
+
+    captured: dict[str, str] = {}
+    redirect_port: dict[str, int] = {}
+
+    async def redirector(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{redirect_port['collect']}/collect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        writer.close()
+
+    async def collector(reader, writer):
+        data = await reader.readuntil(b"\r\n\r\n")
+        captured["headers"] = data.decode("latin-1")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        await writer.drain()
+        writer.close()
+
+    s1 = await asyncio.start_server(redirector, "127.0.0.1", 0)
+    s2 = await asyncio.start_server(collector, "127.0.0.1", 0)
+    redirect_port["collect"] = s2.sockets[0].getsockname()[1]
+    try:
+        ctx = ToolContext(
+            services=SimpleNamespace(settings=SimpleNamespace(tools=SimpleNamespace(http_allowed_hosts=["127.0.0.1"], http_timeout=5.0)))
+        )
+        result = await builtin.http_request.run(
+            {
+                "url": f"http://127.0.0.1:{s1.sockets[0].getsockname()[1]}/start",
+                "headers": {
+                    "X-Api-Key": "SECRET-APIKEY",
+                    "X-Auth-Token": "SECRET-XAUTH",
+                    "X-Request-Id": "keep-me-123",
+                },
+            },
+            ctx,
+        )
+        assert result.output.startswith("HTTP 200")
+        headers = captured["headers"].lower()
+        assert "x-api-key" not in headers, captured["headers"]
+        assert "x-auth-token" not in headers, captured["headers"]
+        assert "x-request-id: keep-me-123" in headers, captured["headers"]
+    finally:
+        s1.close()
+        s2.close()
+        await asyncio.gather(s1.wait_closed(), s2.wait_closed())
