@@ -9,6 +9,7 @@ principal: ``kb:read`` to search, ``kb:write`` to ingest/delete.
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import time
 from collections.abc import Callable
@@ -47,6 +48,16 @@ class KnowledgeService:
         # 全库合并视图（kb=None 的检索用；与每 KB 索引同步维护）
         self._all_index: BM25Index | None = None
         self._all_indexed = False
+        # per-KB 索引互斥（全库核对五 中-2）：并发首建各自全量 add 同一批块会把
+        # df 翻倍（IDF 系统性低估、词法腿归零，重启前不自愈）；构建与增量维护
+        # 串行化后重复 add 也不再可能。asyncio.Lock 不可重入——持锁期间不得再调
+        # _ensure_index/_ensure_all_index。
+        self._index_locks: dict[str, asyncio.Lock] = {}
+
+    _ALL_INDEX_KEY = "\0all"
+
+    def _index_lock(self, kb: str) -> asyncio.Lock:
+        return self._index_locks.setdefault(kb, asyncio.Lock())
 
     # ───────────────────────── index management ─────────────────────────
     def _kb_index(self, kb: str) -> BM25Index:
@@ -58,34 +69,36 @@ class KnowledgeService:
 
     async def _ensure_index(self, kb: str) -> BM25Index:
         """Build the BM25 index for a KB on first use (later adds are incremental)."""
-        index = self._kb_index(kb)
-        if kb not in self._indexed:
-            chunks = await _to_thread(self.store.all_chunks, kb)
+        async with self._index_lock(kb):
+            index = self._kb_index(kb)
+            if kb not in self._indexed:
+                chunks = await _to_thread(self.store.all_chunks, kb)
 
-            def _build(idx: BM25Index = index, rows: list[StoredChunk] = chunks) -> None:
-                for chunk in rows:
-                    idx.add(chunk.id, chunk.text)  # jieba 分词是 CPU 密集（全库核对二 低-32）
+                def _build(idx: BM25Index = index, rows: list[StoredChunk] = chunks) -> None:
+                    for chunk in rows:
+                        idx.add(chunk.id, chunk.text)  # jieba 分词是 CPU 密集（全库核对二 低-32）
 
-            await _to_thread(_build)
-            self._indexed.add(kb)
-        return index
+                await _to_thread(_build)
+                self._indexed.add(kb)
+            return index
 
     async def _ensure_all_index(self) -> BM25Index:
         """全库合并 BM25 视图（kb=None 的跨库检索用），首次使用时全量构建。"""
-        if self._all_index is None:
-            self._all_index = BM25Index()
-        if not self._all_indexed:
-            rows: list[StoredChunk] = []
-            for name in await self._all_kbs():
-                rows.extend(await _to_thread(self.store.all_chunks, name))
+        async with self._index_lock(self._ALL_INDEX_KEY):
+            if self._all_index is None:
+                self._all_index = BM25Index()
+            if not self._all_indexed:
+                rows: list[StoredChunk] = []
+                for name in await self._all_kbs():
+                    rows.extend(await _to_thread(self.store.all_chunks, name))
 
-            def _build_all(idx: BM25Index = self._all_index, items: list[StoredChunk] = rows) -> None:
-                for chunk in items:
-                    idx.add(chunk.id, chunk.text)
+                def _build_all(idx: BM25Index = self._all_index, items: list[StoredChunk] = rows) -> None:
+                    for chunk in items:
+                        idx.add(chunk.id, chunk.text)
 
-            await _to_thread(_build_all)
-            self._all_indexed = True
-        return self._all_index
+                await _to_thread(_build_all)
+                self._all_indexed = True
+            return self._all_index
 
     async def _index_new_chunks(self, kb: str, stored: list[StoredChunk]) -> None:
         """入库后维护 BM25 索引（每 KB 一份 + 全库合并视图）。
@@ -102,12 +115,26 @@ class KnowledgeService:
             for chunk in items:
                 idx.add(chunk.id, chunk.text)
 
-        already_kb = kb in self._indexed
-        index = await self._ensure_index(kb)
-        if already_kb:
-            await _to_thread(_add_all, index, stored)
+        # 首建与增量在同一条 per-KB 锁内完成（全库核对五 中-2）：原实现"查
+        # already_kb → ensure → 增量 add"三步无锁，与并发检索的首建交错时新块被
+        # add 两次（df 翻倍）。asyncio.Lock 不可重入——锁内内联 ensure 逻辑。
+        async with self._index_lock(kb):
+            already_kb = kb in self._indexed
+            index = self._kb_index(kb)
+            if not already_kb:
+                chunks = await _to_thread(self.store.all_chunks, kb)
+
+                def _build(idx: BM25Index = index, rows: list[StoredChunk] = chunks) -> None:
+                    for chunk in rows:
+                        idx.add(chunk.id, chunk.text)
+
+                await _to_thread(_build)
+                self._indexed.add(kb)
+            else:
+                await _to_thread(_add_all, index, stored)
         if self._all_indexed and self._all_index is not None:
-            await _to_thread(_add_all, self._all_index, stored)
+            async with self._index_lock(self._ALL_INDEX_KEY):
+                await _to_thread(_add_all, self._all_index, stored)
 
     # ───────────────────────── ingestion ─────────────────────────
     async def ingest_text(

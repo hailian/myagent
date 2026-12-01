@@ -93,6 +93,10 @@ class BM25Index:
         for token in tokens:
             tf[token] = tf.get(token, 0) + 1
         with self._lock:
+            if chunk_id in self._docs:
+                # 幂等（全库核对五 中-2）：并发首建/重复构建路径对同一 id 的重复
+                # add 原先把 df 累加两遍——IDF 系统性低估甚至转负、词法腿归零。
+                self._remove_locked(chunk_id)
             self._docs[chunk_id] = tokens
             self._tf[chunk_id] = tf
             self._doc_len[chunk_id] = len(tokens)
@@ -106,15 +110,19 @@ class BM25Index:
 
     def remove(self, chunk_id: str) -> None:
         with self._lock:
-            for token in self._tf.pop(chunk_id, {}):
-                if self._df.get(token, 0) <= 1:
-                    self._df.pop(token, None)
-                else:
-                    self._df[token] -= 1
-            self._docs.pop(chunk_id, None)
-            self._doc_len.pop(chunk_id, None)
-            if self._doc_len:
-                self._avg_len = sum(self._doc_len.values()) / len(self._doc_len)
+            self._remove_locked(chunk_id)
+
+    def _remove_locked(self, chunk_id: str) -> None:
+        """调用方必须已持有 ``_lock``（add 的幂等路径与 remove 共用）。"""
+        for token in self._tf.pop(chunk_id, {}):
+            if self._df.get(token, 0) <= 1:
+                self._df.pop(token, None)
+            else:
+                self._df[token] -= 1
+        self._docs.pop(chunk_id, None)
+        self._doc_len.pop(chunk_id, None)
+        if self._doc_len:
+            self._avg_len = sum(self._doc_len.values()) / len(self._doc_len)
 
     def search(self, query: str, top_k: int = 10) -> list[tuple[str, float]]:
         with self._lock:

@@ -214,3 +214,49 @@ async def test_double_cancel_during_terminal_write_still_finalizes(settings):
     assert stored.finished_at is not None
     assert await runner.request_cancel(run.id) is False
     await engine.dispose()
+
+
+# ───────────────────────── 中-2：BM25 并发首建不得重复累加 df ─────────────────────────
+
+
+async def test_concurrent_first_index_build_keeps_df_exact(settings, tmp_path):
+    """重启后首批检索并发到达：df 精确、IDF 全部非负、词法腿完整命中。
+
+    修复前：_ensure_index 对同一 KB 无互斥——N 个并发协程各自全量 add 同一批块，
+    df 翻倍（6 篇文档实测 df=18、20/26 个词项 IDF 转负、查询命中 0）。
+    """
+    from myagent.rag.service import KnowledgeService
+    from myagent.rag.store import VectorStore
+
+    from .fake_embedder import FakeEmbedder
+
+    texts = [f"XX3000 网关手册第 {i} 节：退货需要在七天内申请，运费自理。配置项 retention={i}。" for i in range(6)]
+    path = tmp_path / "kb.db"
+    seeder = KnowledgeService(VectorStore(path), FakeEmbedder())
+    for i, text in enumerate(texts):
+        await seeder.ingest_text(text, title=f"doc{i}", kb="default")
+
+    # 重启后的新实例：索引为空，首批检索并发到达
+    racing = KnowledgeService(VectorStore(path), FakeEmbedder())
+    await asyncio.gather(*(racing.search("退货 运费", kb="default") for _ in range(3)))
+    reference = KnowledgeService(VectorStore(path), FakeEmbedder())
+    await reference.search("退货 运费", kb="default")
+    race_df = racing._index_by_kb["default"]._df
+    good_df = reference._index_by_kb["default"]._df
+    assert race_df == good_df, {k: (race_df.get(k), good_df.get(k)) for k in set(race_df) | set(good_df) if race_df.get(k) != good_df.get(k)}
+    assert len(racing._index_by_kb["default"]) == 6
+    assert len(racing._index_by_kb["default"].search("XX3000 退货 运费", top_k=6)) == 6
+
+
+def test_bm25_add_is_idempotent_per_chunk_id():
+    """同一 chunk id 重复 add 不再累加 df（修复前 df 翻倍、IDF 转负）。"""
+    from myagent.rag.retriever import BM25Index
+
+    index = BM25Index()
+    index.add("c1", "退货政策 七天无理由")
+    df_after_first = dict(index._df)
+    index.add("c1", "退货政策 七天无理由")  # 重复 add（并发首建/重建路径）
+    assert index._df == df_after_first
+    assert len(index) == 1
+    index.remove("c1")
+    assert len(index) == 0 and not index._df
