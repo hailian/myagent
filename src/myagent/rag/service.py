@@ -133,8 +133,13 @@ class KnowledgeService:
                 self._indexed.add(kb)
             else:
                 await _to_thread(_add_all, index, stored)
-        if self._all_indexed and self._all_index is not None:
-            async with self._index_lock(self._ALL_INDEX_KEY):
+        # 全库合并视图的增量维护必须在全库锁**内**判断（全库核对六 中-16）：判断在
+        # 锁外时，若 _ensure_all_index 正在首建（已读完 store 快照、仍在 _build_all），
+        # 本判断为 False → 新块不入全库索引；首建完成后 _all_indexed=True，新块永久
+        # 缺席（实测 store 31 块 / 全库索引 30，跨库检索命中不到新文档且不自愈）。
+        # 锁内等待首建完成后判断即为 True，新块正常增量加入。
+        async with self._index_lock(self._ALL_INDEX_KEY):
+            if self._all_indexed and self._all_index is not None:
                 await _to_thread(_add_all, self._all_index, stored)
 
     # ───────────────────────── ingestion ─────────────────────────

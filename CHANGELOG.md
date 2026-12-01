@@ -25,6 +25,8 @@
 
 - **Qdrant 后端错误路径收口**（中-15）：chunks 集合延迟创建的设计让**全新部署**的读路径直接 scroll 不存在的集合——`/kb/search`、`stats`、`dim_histogram`、`/kb/reembed` 全部裸 `ValueError: Collection not found` → 500（实测）；进程重启后换嵌入模型的首个 upsert 同样是裸 `ValueError: Vector dimension error`（同进程内走的是可操作的 RetrievalError，重启即丢失）。现在：集合不存在时读路径按空库处理（`all_chunks→[]`、`get_chunk→None`、`delete_document→False`）；实例构造时从已存在的集合读出真实维度，维度不匹配统一包成指路 `kb-reembed` 的 `RetrievalError`。回归测试：全新部署六类读操作全空不抛、重启换模型入库 → RetrievalError（qdrant extra 缺失时跳过）。
 
+- **全库合并 BM25 视图首建与并发入库的竞态**（中-16）：`_index_new_chunks` 对全库视图的判断在 `_ALL_INDEX_KEY` 锁**外**——`_ensure_all_index` 首建期间（已读完 store 快照、仍在工作线程构建）并发入库的新块判断为 False 被跳过，首建完成后 `_all_indexed=True`，新块在跨库检索（`kb=None`）里永久缺席且不自愈（实测 store 31 块 / 全库索引 30）。现在判断与增量 add 整体移入全库锁内：首建进行中则等待，完成后新块正常加入。回归测试：SlowIndex + HookedStore 协调（首建线程读完快照时事件通知）下并发入库，全库索引必须含新文档且检索命中。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。

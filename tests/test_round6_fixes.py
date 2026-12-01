@@ -295,3 +295,66 @@ async def test_qdrant_dim_mismatch_after_restart_is_actionable(tmp_path):
         await svc2.ingest_text("换嵌入模型后的新内容，维度不同。", title="政策2", kb="default")
     assert "kb-reembed" in str(exc_info.value)
     await svc2.aclose()
+
+
+# ───────────────────────── 中-16：全库 BM25 视图首建与并发入库的竞态 ─────────────────────────
+
+
+async def test_all_index_incremental_add_during_first_build(tmp_path):
+    """中-16：_ensure_all_index 首建期间并发入库——新文档必须进入全库索引。"""
+    import asyncio
+    import time
+
+    import numpy as np
+
+    from myagent.rag.retriever import BM25Index
+    from myagent.rag.service import KnowledgeService
+    from myagent.rag.store import VectorStore
+
+    class ConstEmbedder:
+        name = "const"
+        dim = 4
+
+        async def embed(self, texts):
+            return np.ones((len(texts), 4), dtype=np.float32)
+
+        async def embed_one(self, text):
+            return np.ones(4, dtype=np.float32)
+
+    class SlowIndex(BM25Index):
+        def add(self, cid, text):
+            time.sleep(0.01)  # 模拟大库 jieba 分词耗时（构建跑在工作线程）
+
+            super().add(cid, text)
+
+    class HookedStore(VectorStore):
+        """首建线程读完 store 快照时通知事件循环（复现脚本同款协调）。"""
+
+        read_done: object = None
+        loop: object = None
+
+        def all_chunks(self, kb=None):
+            rows = super().all_chunks(kb)
+            if self.read_done is not None and not self.read_done.is_set():
+                self.loop.call_soon_threadsafe(self.read_done.set)
+            return rows
+
+    store = HookedStore(str(tmp_path / "kb.db"))
+    svc = KnowledgeService(store, ConstEmbedder())
+    base = "\n\n".join(f"段落{i} " + "甲乙丙丁戊己庚辛" * 30 for i in range(30))
+    await svc.ingest_text(base, title="base", kb="a")
+    n_before = len(store.all_chunks("a"))
+
+    svc._all_index = SlowIndex()
+    ev = asyncio.Event()
+    store.read_done = ev
+    store.loop = asyncio.get_running_loop()
+    task_b = asyncio.create_task(svc.search("段落", kb=None))  # B：首建全库索引
+    await asyncio.wait_for(ev.wait(), 10)  # B 已读完快照、仍在构建
+    await svc.ingest_text("Zebra777 独有令牌 " + "内容" * 40, title="new", kb="a")  # A：并发入库
+    await asyncio.wait_for(task_b, 30)
+
+    assert len(store.all_chunks("a")) == n_before + 1
+    assert svc._all_index.search("Zebra777"), "并发入库的文档必须进入全库索引（修复前全库索引缺新块且不自愈）"
+    hits = await svc.search("Zebra777", kb=None)
+    assert hits and any(h.title == "new" for h in hits)
