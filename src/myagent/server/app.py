@@ -149,13 +149,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        # 422 明细截断（全库核对五 低-6）：pydantic errors() 的 input 原样回显——
+        # 24001 字符的非法 content 被完整反射回响应体（第四轮只在 EvalDataset.load
+        # 截了 200 字，请求校验这条路径没管）。超长字符串输入统一截到 200 字符。
+        errors = []
+        for error in exc.errors():
+            cleaned = dict(error)
+            value = cleaned.get("input")
+            if isinstance(value, str) and len(value) > 200:
+                cleaned["input"] = value[:200] + f"…[+{len(value) - 200} chars]"
+            errors.append(cleaned)
         return JSONResponse(
             status_code=422,
             content={
                 "error": {
                     "code": "invalid_input",
                     "message": "request validation failed",
-                    "details": exc.errors(),
+                    "details": errors,
                     "retryable": False,
                 }
             },

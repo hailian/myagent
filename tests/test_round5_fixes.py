@@ -628,3 +628,31 @@ def test_guardrail_configuration_is_wired(tmp_path):
     assert verdict.rule == "prompt_injection"
     verdict2 = guardrail.check_input("这是内部密钥abc123")
     assert verdict2.allowed is False and verdict2.rule == "no_secret"
+
+
+# ───────────────────────── 低-6：422 明细不再完整回显超长输入 ─────────────────────────
+
+
+def test_validation_errors_truncate_long_input(tmp_path):
+    """超长非法输入的 422 details 不再原样回显（修复前 24001 字符全部反射）。"""
+    import json as _json
+
+    from fastapi.testclient import TestClient
+
+    from myagent.config import ApiKeySpec, Settings
+    from myagent.server.app import create_app
+
+    settings = Settings(environment="test", data_dir=tmp_path / "d", database_url=f"sqlite+aiosqlite:///{tmp_path / 'v.db'}", _env_file=None)
+    settings.auth.api_keys = {"admin": ApiKeySpec(key="admin-key-0123456789abcdef", subject="root", roles=["admin"])}
+    settings.rate_limit.enabled = False
+    with TestClient(create_app(settings)) as client:
+        resp = client.post(
+            "/api/v1/chat",
+            json={"content": "A" * 24_001},
+            headers={"X-API-Key": "admin-key-0123456789abcdef"},
+        )
+        assert resp.status_code == 422
+        body = _json.dumps(resp.json()["error"]["details"])
+        assert len(body) < 2_000, len(body)
+        assert "A" * 300 not in body
+        assert "[+" in body  # 截断标记
