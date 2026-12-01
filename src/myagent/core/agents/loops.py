@@ -138,7 +138,12 @@ class BaseLoop:
     # ───────────────────────── model access ─────────────────────────
     def _route(self, state: ConversationState, budget: LoopBudget) -> tuple[BaseLLM, str]:
         router = self.services.router
+        last_user = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
         hint = RouteHint(
+            # text 必须带上（全库核对五 低-7）：routing.policy=complexity 的
+            # reasoning_keywords 只对 hint.text 匹配——原实现不传 text，关键词
+            # 路由在该策略下永不生效（只剩长度/轮数两个信号）。
+            text=last_user,
             input_tokens=sum(len(m.content) for m in state.messages) // 2,
             history_turns=sum(1 for m in state.messages if m.role is Role.USER),
             needs_tools=True,

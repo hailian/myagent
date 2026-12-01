@@ -656,3 +656,33 @@ def test_validation_errors_truncate_long_input(tmp_path):
         assert len(body) < 2_000, len(body)
         assert "A" * 300 not in body
         assert "[+" in body  # 截断标记
+
+
+# ───────────────────────── 低-7：复杂度路由拿到用户文本 ─────────────────────────
+
+
+async def test_route_hint_carries_user_text(settings):
+    """routing.policy=complexity 的 reasoning_keywords 依赖 hint.text——循环必须传。"""
+    from types import SimpleNamespace
+
+    hints: list = []
+
+    class _CapturingRouter:
+        def __init__(self, llm):
+            self.llm_instance = llm
+
+        def select(self, hint=None, *, tier=None, model=None):  # noqa: ANN001, ANN202
+            hints.append(hint)
+            return SimpleNamespace(
+                llm=self.llm_instance, model=self.llm_instance.model, spec_name="default", tier="medium", reason="stub", estimated_cost=0.0
+            )
+
+        def llm(self, name=None):  # noqa: ANN001, ANN202
+            return self.llm_instance
+
+    runner, llm = make_kernel([turn(content="你好")], settings, specs=[REACT_SPEC])
+    runner.services.router = _CapturingRouter(llm)
+    session = await runner.create_session("alice", "cs")
+    await runner.start_run(session.id, "请一步步推导 17 乘 23", wait=True)
+    assert hints, "路由未被调用"
+    assert hints[0].text == "请一步步推导 17 乘 23", hints[0]
