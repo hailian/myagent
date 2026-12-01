@@ -330,13 +330,19 @@ class DatabaseStore(SessionStore):
         return {"audit": audit_count or 0, "run_events": event_count or 0}
 
     async def list_audit(
-        self, *, limit: int = 100, action: str | None = None, outcome: str | None = None
+        self, *, limit: int = 100, action: str | None = None, outcome: str | None = None, actor: str | None = None
     ) -> list[dict[str, Any]]:
+        """审计读取（全库核对五 中-3）：非 admin 按 actor 收窄——审计行含 run_id/
+        session_id/工具与参数，跨属主可见与「会话属主私有」的隔离口径矛盾
+        （实测：editor bob 可读 editor alice 的全部审计行，而同一 bob 访问
+        alice 的 run/session 分别是 404/403）。"""
         query = select(AuditRow).order_by(AuditRow.created_at.desc()).limit(limit)
         if action:
             query = query.where(AuditRow.action == action)
         if outcome:
             query = query.where(AuditRow.outcome == outcome)
+        if actor:
+            query = query.where(AuditRow.actor == actor)
         async with self.factory() as session:
             rows = (await session.execute(query)).scalars().all()
         return [

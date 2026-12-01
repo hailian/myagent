@@ -260,3 +260,35 @@ def test_bm25_add_is_idempotent_per_chunk_id():
     assert len(index) == 1
     index.remove("c1")
     assert len(index) == 0 and not index._df
+
+
+# ───────────────────────── 中-3：审计读取按属主收窄 ─────────────────────────
+
+
+def test_audit_endpoint_scopes_to_owner_for_non_admin(tmp_path):
+    """editor 只读自己的审计行，admin 保留全平台视角（修复前 editor 互见）。"""
+    from fastapi.testclient import TestClient
+
+    from myagent.config import ApiKeySpec, Settings
+    from myagent.server.app import create_app
+
+    settings = Settings(environment="test", data_dir=tmp_path / "d", database_url=f"sqlite+aiosqlite:///{tmp_path / 'audit.db'}", _env_file=None)
+    settings.auth.api_keys = {
+        "root": ApiKeySpec(key="root-key-0123456789abcdef0123", subject="root", roles=["admin"]),
+        "alice": ApiKeySpec(key="alice-key-0123456789abcdef01", subject="alice", roles=["editor"]),
+        "bob": ApiKeySpec(key="bob-key-0123456789abcdef01234", subject="bob", roles=["editor"]),
+    }
+    settings.rate_limit.enabled = False
+    app = create_app(settings)
+    with TestClient(app) as client:
+        alice = {"X-API-Key": "alice-key-0123456789abcdef01"}
+        bob = {"X-API-Key": "bob-key-0123456789abcdef01234"}
+        root = {"X-API-Key": "root-key-0123456789abcdef0123"}
+        client.post("/api/v1/sessions", json={"agent": "general"}, headers=alice)
+        client.post("/api/v1/sessions", json={"agent": "general"}, headers=bob)
+        seen_bob = {r["actor"] for r in client.get("/api/v1/audit", headers=bob).json()["records"]}
+        seen_alice = {r["actor"] for r in client.get("/api/v1/audit", headers=alice).json()["records"]}
+        seen_root = {r["actor"] for r in client.get("/api/v1/audit", headers=root).json()["records"]}
+        assert seen_bob == {"bob"}, seen_bob
+        assert seen_alice == {"alice"}, seen_alice
+        assert seen_root == {"alice", "bob"}, seen_root  # admin 全平台视角（root 自身无动作行）

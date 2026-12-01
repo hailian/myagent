@@ -607,7 +607,16 @@ async def audit_list(
 ):
     require(principal, "audit:read")
     # 下界钳到 0（全库核对二 低-22）：负数 limit 不再退化为全表
-    return {"records": await state.store.list_audit(limit=max(0, min(limit, 500)), action=action, outcome=outcome)}
+    # 属主收窄（全库核对五 中-3）：审计行含 run_id/session_id/工具与参数——
+    # 非 admin 只读自己的审计行，admin（"*" 通配）保留全平台视角。
+    return {
+        "records": await state.store.list_audit(
+            limit=max(0, min(limit, 500)),
+            action=action,
+            outcome=outcome,
+            actor=None if principal.is_admin else principal.subject,
+        )
+    }
 
 
 @admin_router.post("/audit/purge")
