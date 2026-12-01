@@ -442,3 +442,33 @@ def test_memory_store_concurrent_writes_are_serialized(tmp_path):
     assert errors == [], sorted(set(errors))[:3]
     assert store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 320
     assert store._conn.execute("SELECT MIN(hits) FROM memories").fetchone()[0] == 1
+
+
+# ───────────────────────── 中-9：shell 导出的厂商 key 不得让测试联网 ─────────────────────────
+
+
+def test_shell_exported_vendor_keys_cannot_make_tests_online(tmp_path):
+    """端到端复现：导出 OPENAI_API_KEY/DASHSCOPE_API_KEY + 禁网跑真实用例必须照常通过。
+
+    修复前：config._KEY_FALLBACKS 在 Settings 校验期捡起这些变量，自建
+    Settings(_env_file=None) 的用例（test_platform 等）真的向厂商端点发请求——
+    禁网下 `LLMError: Connection error.` 失败（黄金法则 1 的缺口）。
+    """
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    env = {**os.environ}
+    env["OPENAI_API_KEY"] = "sk-fake-exported"
+    env["DASHSCOPE_API_KEY"] = "sk-fake-exported"
+    env["MYAGENT_TEST_NET_BLOCK"] = "1"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_platform.py::test_runner_exports_otel_spans_on_terminal_state"],
+        env=env,
+        cwd=str(Path(__file__).resolve().parent.parent),
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-1000:]

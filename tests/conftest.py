@@ -57,6 +57,21 @@ if os.environ.get("MYAGENT_TEST_NET_BLOCK") == "1":
     _install_net_guard()
 
 
+@pytest.fixture(autouse=True)
+def _offline_vendor_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """离线纪律的环境变量兜底（全库核对五 中-9）：shell 导出 OPENAI_API_KEY /
+    DASHSCOPE_API_KEY 等厂商 key 时，config._KEY_FALLBACKS 会在 Settings 校验期
+    把它们捡起来——tests/test_platform、test_evals_adapter、test_api 等自行构造
+    ``Settings(_env_file=None)`` 的用例会真的向厂商端点发请求（禁网下实测
+    ``LLMError: Connection error.`` 失败；有网时烧真实额度）。settings 夹具原先
+    只删 5 个变量（漏 DASHSCOPE_API_KEY）且盖不住自建 Settings 的用例；这里
+    autouse 清空全部兜底变量，任何路径构造出的 Settings 都离线。"""
+    from myagent.config import _KEY_FALLBACKS
+
+    for var in _KEY_FALLBACKS:
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.fixture
 def settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
     """Offline settings (demo model, hash embeddings) with a temp database."""
