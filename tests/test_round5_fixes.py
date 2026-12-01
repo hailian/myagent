@@ -801,3 +801,47 @@ def test_audit_purge_defaults_to_daily():
 
     assert Settings(_env_file=None).audit.purge_interval_hours == 24
     assert Settings(_env_file=None, audit={"purge_interval_hours": 0}).audit.purge_interval_hours == 0
+
+
+# ───────────────────────── 低-13：纠正轮带上模型上一轮原文 ─────────────────────────
+
+
+async def test_plan_and_decide_retries_include_previous_output(settings):
+    """_make_plan / _decide 的纠正消息序列里必须真的有"上面的输出"。"""
+    pe = AgentSpec(name="pe", mode="plan_execute", use_memory=False, use_knowledge=False)
+    runner, llm = make_kernel(
+        [
+            turn(content="我想想……这不是 JSON"),
+            turn(content='{"steps":[{"id":1,"title":"唯一一步"}]}'),
+            turn(content="步骤已完成"),
+            turn(content="最终答案"),
+        ],
+        settings,
+        specs=[pe],
+    )
+    session = await runner.create_session("alice", "pe")
+    run = await runner.start_run(session.id, "目标", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    second_call = llm.calls[1]
+    assistant_texts = [m.get("content") or "" for m in second_call if m.get("role") == "assistant"]
+    assert any("这不是 JSON" in text for text in assistant_texts), assistant_texts  # 上一轮原文被带上
+
+    sup2 = AgentSpec(name="sup2", mode="supervisor", subagents=["expert"], use_memory=False, use_knowledge=False)
+    expert = AgentSpec(name="expert", use_memory=False, use_knowledge=False)
+    runner2, llm2 = make_kernel(
+        [
+            turn(content="好的我来处理（非 JSON）"),
+            turn(content='{"agent": "expert", "instruction": "查一下"}'),
+            turn(content="专家报告"),
+            turn(content='{"final": true}'),
+            turn(content="最终整合"),
+        ],
+        settings,
+        specs=[sup2, expert],
+    )
+    session2 = await runner2.create_session("alice", "sup2")
+    run2 = await runner2.start_run(session2.id, "请求", wait=True)
+    assert run2.status is RunStatus.COMPLETED, run2.error
+    second_decide = llm2.calls[1]
+    assistant_texts2 = [m.get("content") or "" for m in second_decide if m.get("role") == "assistant"]
+    assert any("非 JSON" in text for text in assistant_texts2), assistant_texts2

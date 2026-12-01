@@ -546,6 +546,9 @@ class PlanExecuteLoop(BaseLoop):
             plan = self._parse_plan(message.content)
             if plan:
                 return plan
+            # 纠正轮带上模型的上一轮原文（全库核对五 低-13）：原实现只追加 user
+            # 纠正——"上面的输出"在消息序列里并不存在，弱模型无从对照修正。
+            prompt.append(Message(role=Role.ASSISTANT, content=message.content or "（空输出）"))
             prompt.append(
                 Message(
                     role=Role.USER,
@@ -1044,6 +1047,8 @@ class SupervisorLoop(BaseLoop):
                     return data
                 if str(data.get("agent", "")) in self.subagents:
                     return data
+            # 纠正轮带上模型的上一轮原文（全库核对五 低-13，与 _make_plan 同款）
+            messages.append(Message(role=Role.ASSISTANT, content=message.content or "（空输出）"))
             messages.append(
                 Message(
                     role=Role.USER, content='输出必须是 JSON，如 {"agent":"kb_qa","instruction":"查询退货政策"} 或 {"final":true}'
