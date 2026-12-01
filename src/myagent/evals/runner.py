@@ -48,7 +48,12 @@ class EvalRunner:
                 )
             session = await self.runner.create_session(f"eval:{eval_id}", agent_name, title=f"eval {case.id}")
             try:
-                run = await self.runner.start_run(session.id, case.query, principal=self.principal, agent=agent_name, wait=True)
+                # extract_memory=False（全库核对六 低项）：评测以一次性 eval:<id> 为主体，
+                # 自动抽取的长期记忆没有清理通道、按评测次在 memory.db 里累积（实测
+                # delete_session 后仍残留 1 条/次）。评测也不该被记忆注入影响可复现性。
+                run = await self.runner.start_run(
+                    session.id, case.query, principal=self.principal, agent=agent_name, wait=True, extract_memory=False
+                )
                 result = score_case(case, run)
                 if use_judge and self.judge is not None:
                     result.scores["llm_judge"] = await self.judge.judge(case.query, result.output)

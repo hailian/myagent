@@ -57,6 +57,8 @@
 
 - **`/memory` 端点接线 `memory:*` 权限**（低）：`memory:*`（三 低-13 清点过的"定义后从未被检查"残余）——`GET /memory` 无 require：零权限 key 200（对照 `/audit` 403）、无 `memory:*` 的 viewer `DELETE /memory/{id}` 通过授权门、仅在查找时 404（黑盒实测）。现在读 `memory:read`、写 `memory:write`：editor 的 `memory:*` 前缀匹配不受影响，viewer/零权限 403。回归测试：黑盒三类 key 的读/删矩阵。
 
+- **评测记忆不抽取、会话锁回收**（低）：①`EvalRunner` 以一次性 `eval:<id>` 为主体发起 run，收尾的自动记忆抽取照常运行——抽取的记忆无清理通道、按评测次在 memory.db 累积（实测 delete_session 后仍残留 1 条/次），也让评测可复现性受记忆注入影响。`start_run` 新增 `extract_memory` 开关，评测路径关闭。②`_session_locks` 全部 `setdefault`、无删除点——会话删光后每会话一把 asyncio.Lock 永久留存。`delete_session` 成功后弹出（并发来迟者拿新锁，而会话已删、持久化走 vanished 跳过）。回归测试：评测主体零记忆残留、正常路径仍抽取、删除后锁回收。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。

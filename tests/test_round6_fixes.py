@@ -975,3 +975,37 @@ def test_memory_endpoints_require_memory_permission(tmp_path):
         assert r.status_code == 403, f"viewer 不得过授权门：{r.json()}"
         assert client.get("/api/v1/memory", headers={"X-API-Key": "e" * 24}).status_code == 200
         assert client.delete("/api/v1/memory/mem_x", headers={"X-API-Key": "e" * 24}).status_code == 404
+
+
+# ───────────────────────── 低：评测记忆不抽取 + 会话锁回收 ─────────────────────────
+
+
+async def test_eval_runs_skip_memory_extraction_and_locks_recycled(settings, tmp_path):
+    """低项：①eval:<id> 主体的 run 不再抽取长期记忆（memory.db 无残留）；
+    ②delete_session 后 _session_locks 回收，不再只增不减。"""
+    from myagent.core.llm.fake import ScriptedLLM
+    from myagent.core.memory import MemoryService, MemoryStore
+    from tests.fake_embedder import FakeEmbedder
+
+    store = MemoryStore(settings.data_dir / "memory.db")
+    extract_llm = ScriptedLLM([turn(content="preference | 0.9 | 用户偏好周末收货")])
+    memory = MemoryService(store, FakeEmbedder(), llm=None, extract_tier_llm=extract_llm)
+    runner, _ = make_kernel([turn(content="好的。"), turn(content="好的。")], settings, specs=[REACT_SPEC])
+    runner.services.memory = memory
+    runner.memory = memory
+
+    # 评测路径：extract_memory=False → 不抽取
+    s1 = await runner.create_session("eval:eval_aaaaaaaa", "cs", title="eval x")
+    r1 = await runner.start_run(s1.id, "我周末在家，周末收货", wait=True, extract_memory=False)
+    assert r1.status is RunStatus.COMPLETED
+    items = await memory.list_for("eval:eval_aaaaaaaa")
+    assert items == [], f"评测主体不得残留记忆：{[i.text for i in items]}"
+
+    # 对照：正常路径仍抽取
+    s2 = await runner.create_session("alice", "cs")
+    await runner.start_run(s2.id, "我周末在家，周末收货", wait=True)
+    assert len(await memory.list_for("alice")) == 1
+
+    # 锁回收
+    assert await runner.delete_session(s1.id) is True
+    assert s1.id not in runner._session_locks, "删除会话后锁应回收"

@@ -367,7 +367,13 @@ class AgentRunner:
                 await self.request_cancel(run.id)
         lock = self._session_locks.setdefault(session_id, asyncio.Lock())
         async with lock:
-            return await self.store.delete_session(session_id)
+            deleted = await self.store.delete_session(session_id)
+        if deleted:
+            # 锁回收（全库核对六 低项）：_session_locks 只增不减，会话删光后每会话
+            # 一把 asyncio.Lock 永久留存。删除成功后弹出——并发来迟的使用者会经
+            # setdefault 拿到新锁，而会话已删、持久化走 vanished 跳过，无竞态面。
+            self._session_locks.pop(session_id, None)
+        return deleted
 
     async def session_messages(self, session_id: str, limit: int | None = None) -> list[Message]:
         session = await self.store.get_session(session_id)
@@ -386,11 +392,14 @@ class AgentRunner:
         agent: str | None = None,
         wait: bool = False,
         run_id: str | None = None,
+        extract_memory: bool = True,
     ) -> RunRecord:
         """Create a run for one user turn. ``wait=True`` runs it inline (CLI/evals).
 
         ``run_id`` lets SSE endpoints subscribe *before* the run starts so no
-        event is missed.
+        event is missed. ``extract_memory=False`` 供评测路径关闭长期记忆自动
+        抽取（全库核对六 低项）——评测以一次性 `eval:<id>` 为主体，抽取的记忆
+        无清理通道，在 memory.db 里按评测次累积。
         """
         # 会话追加写与 _persist_session/rename/archive 同锁（全库核对三 中-10）：
         # 锁内重读最新消息再追加——无锁时两个并发 start_run 各持陈旧副本互相
@@ -430,7 +439,7 @@ class AgentRunner:
         self._attach_fanout(loop.events, run.id)
         self._attach_audit(loop.events, run.id, session, effective)
         task = asyncio.create_task(
-            self._execute(run, session, loop, spec, effective, content),
+            self._execute(run, session, loop, spec, effective, content, extract_memory=extract_memory),
             name=f"run:{run.id}",
         )
         self._principals[run.id] = effective
@@ -554,7 +563,15 @@ class AgentRunner:
             await self.store.save_session(session)
 
     async def _execute(
-        self, run: RunRecord, session: SessionRecord, loop: Any, spec: AgentSpec, principal: Principal, content: str
+        self,
+        run: RunRecord,
+        session: SessionRecord,
+        loop: Any,
+        spec: AgentSpec,
+        principal: Principal,
+        content: str,
+        *,
+        extract_memory: bool = True,
     ) -> None:
         state = ConversationState(
             messages=list(session.messages), rolling_summary=session.rolling_summary, scratchpad=session.scratchpad
@@ -711,6 +728,7 @@ class AgentRunner:
                 result=result,
                 subject=subject,
                 content=content,
+                extract_memory=extract_memory,
             )
         except asyncio.CancelledError:
             # 收尾窗口被取消（全库核对二 中-10）：不兜底则 run 永远停在 running、
@@ -829,6 +847,7 @@ class AgentRunner:
         result: LoopResult,
         subject: str,
         content: str,
+        extract_memory: bool = True,
     ) -> None:
         """两个执行路径（首轮/审批恢复）共用的成功收尾：输出护栏、终态持久化、
         记忆抽取、应答缓存、OTel 导出——恢复分支此前缺后四者（todo 恢复分支对齐）。"""
@@ -883,7 +902,8 @@ class AgentRunner:
         # completed 帧之后补推 run.cancelled，终态契约与审计/历史互相矛盾）。
         try:
             # Auto-extract durable facts from this exchange (never blocks the answer).
-            if self.memory is not None:
+            # extract_memory=False 供评测路径（eval:<id> 主体的记忆无清理通道，低项）
+            if self.memory is not None and extract_memory:
                 with contextlib.suppress(Exception):
                     await self.memory.extract_and_store(subject, content, final_content)
                     await loop.events.emit(EventType.MEMORY_SAVED, {"extracted": True})
