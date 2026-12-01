@@ -15,7 +15,7 @@ from myagent.core.llm.fake import turn
 from myagent.core.runtime.runner import RunStatus
 from myagent.security.permissions import Principal
 
-from .test_agent_kernel import REACT_SPEC, make_kernel
+from .test_agent_kernel import REACT_SPEC, get_order, make_kernel
 
 # ───────────────────────── 高-1：工作区目录名白名单 ─────────────────────────
 
@@ -859,3 +859,58 @@ def test_ocr_failed_load_resets_partial_state(tmp_path, monkeypatch):
             outcomes.append(exc.__class__.__name__)
     assert outcomes[0] == outcomes[1], f"第二次调用必须重新尝试加载而不是 AttributeError 坏态：{outcomes}"
     assert "AttributeError" not in outcomes, "不得以 AttributeError 坏态暴露半初始化状态"
+
+
+# ───────────────────────── 低：NaN 金额 / 未知工具名泄露 ─────────────────────────
+
+
+def _refund_tool():
+    from myagent.core.tools.base import RiskLevel, tool
+
+    @tool(description="退款", risk_level=RiskLevel.DANGEROUS, name="process_refund")
+    def process_refund(order_id: str, amount: float) -> str:
+        return f"订单 {order_id} 已退款"
+
+    return process_refund
+
+
+def test_nan_amount_rejected():
+    """低项：JSON 参数层的 NaN（严格解析拒绝）+ 金额守卫的 NaN 双保险。"""
+    import math
+
+    from myagent.tools import business
+    from myagent.utils import parse_tool_arguments
+
+    # 参数层：NaN 字面量与解析出 NaN 的 dict 都不再透传
+    assert parse_tool_arguments('{"amount": NaN, "x": 1}') is None
+    assert parse_tool_arguments({"amount": float("nan")}) is None
+    assert parse_tool_arguments('{"amount": 1.5}') == {"amount": 1.5}  # 正常参数不受影响
+
+    # 守卫层：float('nan') 直接给工具也必须被拒（双保险）
+    business.reset_business_state()
+    r = asyncio.run(
+        business.process_refund.run({"order_id": "ORD20240001", "amount": float("nan"), "confirmed_item": "无线降噪耳机"}, None)
+    )
+    assert not r.success and "退款金额" in r.output
+    assert "ORD20240001" not in business._REFUNDED  # type: ignore[attr-defined]
+    assert not any(math.isnan(v) for v in business._REFUNDED)  # type: ignore[attr-defined]
+
+
+async def test_unknown_tool_error_hides_unauthorized_names(settings):
+    """低项：未知工具报错不再把全量工具名回给低权限主体（hide_unauthorized 被绕过）。"""
+    from myagent.core.tools.base import ToolContext, ToolRegistry
+    from myagent.security.permissions import Principal
+
+    registry = ToolRegistry()
+    registry.register(get_order)
+    registry.register(_refund_tool())
+
+    viewer_ctx = ToolContext(principal=Principal.from_roles("bob", ["viewer"]), user_id="bob")
+    r = await registry.invoke("definitely_not_a_tool", {}, viewer_ctx)
+    assert not r.success
+    assert "process_refund" not in r.output, f"低权限主体不得看到未授权工具名：{r.output}"
+    assert "get_order" in r.output  # 授权可见的仍会提示
+
+    admin_ctx = ToolContext(principal=Principal.admin(), user_id="admin")
+    r = await registry.invoke("definitely_not_a_tool", {}, admin_ctx)
+    assert "process_refund" in r.output  # admin 全量可见

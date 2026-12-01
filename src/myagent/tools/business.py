@@ -8,6 +8,7 @@ including a DANGEROUS refund that triggers human-in-the-loop approval.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from pathlib import Path
@@ -120,7 +121,9 @@ def process_refund(order_id: str, amount: float, confirmed_item: str, reason: st
         )
     if order["id"] in _REFUNDED:
         return ToolResult.failed("该订单已退款，请勿重复操作")
-    if amount <= 0 or amount > order["amount"]:
+    # NaN 双保险（全库核对六 低项）：JSON 参数层已拒 NaN，这里再守一道——
+    # NaN 与任何数比较恒 False，`x <= 0 or x > 上限` 形同虚设（实测退款 nan 元成功）。
+    if not math.isfinite(float(amount)) or amount <= 0 or amount > order["amount"]:
         return ToolResult.failed(f"退款金额必须在 0 到 {order['amount']} 元之间")
     _REFUNDED.add(order["id"])
     return ToolResult.ok(

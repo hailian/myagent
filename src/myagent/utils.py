@@ -194,16 +194,36 @@ def extract_json(text: str) -> Any | None:
         pos = start + 1
 
 
+def _reject_json_constant(name: str) -> Any:
+    """strict JSON 的 NaN/Infinity/-Infinity 拒绝（全库核对六 低项）：非严格
+    json.loads 会把 NaN 解析成 float('nan')，金额类守卫 `x <= 0 or x > 上限`
+    对 NaN 恒为 False 而放行（实测 process_refund 退款 nan 元成功）。"""
+    raise ValueError(f"non-finite JSON constant: {name}")
+
+
+def _all_finite(value: Any) -> bool:
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, dict):
+        return all(_all_finite(item) for item in value.values())
+    if isinstance(value, list):
+        return all(_all_finite(item) for item in value)
+    return True
+
+
 def parse_tool_arguments(raw: str | dict | None) -> dict[str, Any] | None:
     """Best-effort parse of tool-call arguments into a dict (``None`` on failure)."""
     if raw is None or raw == "":
         return {}
     if isinstance(raw, dict):
-        return raw
+        return raw if _all_finite(raw) else None
     try:
-        value = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+        value = json.loads(raw, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, TypeError, ValueError):
         value = extract_json(raw) if isinstance(raw, str) else None
+    # extract_json 的修复路径仍是宽松解析——二次把关非有限数
+    if isinstance(value, dict) and not _all_finite(value):
+        return None
     return value if isinstance(value, dict) else None
 
 

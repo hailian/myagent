@@ -365,7 +365,12 @@ class ToolRegistry:
         try:
             item = self._tools.get(call.name)
             if item is None:
-                raise LookupError(f"unknown tool '{call.name}'. Available tools: {', '.join(self.names()) or 'none'}")
+                # 可用清单按调用者权限过滤（全库核对六 低项）：`hide_unauthorized`
+                # 让未授权工具不出现在 schema 里，但原先的报错文本把全量工具名
+                # 回给低权限主体——viewer 的 schema 只有 get_order，模型幻觉一个
+                # 工具名后却从错误文本看到 process_refund 等全部工具。
+                visible = [name for name in self.names() if self.authorized(ctx.principal, self._tools[name])]
+                raise LookupError(f"unknown tool '{call.name}'. Available tools: {', '.join(visible) or 'none'}")
             missing = [perm for perm in item.permissions() if not has_permission(ctx.principal, perm)]
             if missing:
                 raise ToolPermissionDeniedError(

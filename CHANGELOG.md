@@ -51,6 +51,8 @@
 
 - **OCR 加载失败不残留半初始化坏态**（低）：`_ensure_loaded` 顺序赋值 `_det → _rec → _table`——rec.onnx 损坏时 `_det` 已置、其余为 None，下次调用因 `self._det is None` 不成立跳过加载，`recognize_image` 直接 `AttributeError: 'NoneType' object has no attribute 'run'`，直到重启（实测两次调用形态为 `RuntimeError` → `AttributeError`）。现在失败时整体回滚三个字段再抛出：下一次调用真正重试。回归测试：垃圾权重下两次 `_ensure_loaded` 同形失败、无 AttributeError 坏态。
 
+- **NaN 金额与未知工具名泄露**（低，两项一并提交）：①`parse_tool_arguments` 用非严格 `json.loads`——`{"amount": NaN}` 解析成 `float('nan')` 后，退款守卫 `x <= 0 or x > 上限` 对 NaN 恒为 False，实测 `process_refund` 退款 **nan 元**成功且订单被标记已退。现在参数层严格解析（`parse_constant` 拒绝 NaN/Infinity）+ 递归 `_all_finite` 二次把关（extract_json 修复路径仍宽松）+ 守卫层 `math.isfinite` 双保险。②未知工具的报错把全量工具名回给低权限主体——`hide_unauthorized` 让 viewer 的 schema 只有 `get_order`，但模型幻觉一个工具名后收到的错误文本却列出 `process_refund` 等全部工具。现在可用清单按调用者权限过滤。回归测试：NaN 字面量/NaN dict 均被拒、正常参数不变、退款守卫拒绝 nan；viewer 收不到未授权工具名而 admin 全量可见。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
