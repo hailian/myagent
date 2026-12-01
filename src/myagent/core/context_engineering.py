@@ -10,8 +10,9 @@ Pipeline for every model call:
    when the budget is crossed; the summary is itself part of the prompt cache
    prefix, so it only changes when compression actually runs.
 
-Everything is measured with the cheap :func:`~myagent.utils.estimate_tokens`
-heuristic (CJK≈1 token/char, latin≈1.3/word) instead of shipping a tokenizer.
+Tokens are measured by :func:`~myagent.utils.estimate_tokens` — tiktoken
+o200k_base BPE when the encoding file is available, a conservative heuristic
+(slightly high) as offline fallback.
 """
 
 from __future__ import annotations

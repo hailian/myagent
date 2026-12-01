@@ -48,6 +48,10 @@
 - **热加载后应答缓存同批失效**（低-11）：`POST /agents/refresh-assets` 只刷新 persona——应答缓存键只含 subject+agent+query，TTL 窗口（默认 1h）内继续回放旧 persona 生成的回答，热加载对已问过的问题不生效。现在 refresh 成功后调用 `cache.invalidate()` 清空两级缓存。回归测试：预置缓存条目 → refresh-assets → stats entries==0。
 - **审计/run_events 默认周期清理**（低-12）：`audit.purge_interval_hours` 原默认 None = 只在显式配置或手动触发时清理，默认部署的审计与运行事件无限增长且无任何提醒。默认改为 24h（lifespan 周期任务），显式设 0/None 关闭。回归测试：默认值断言 + 0 关闭路径。
 - **纠正轮带上模型上一轮原文**（低-13）：`_make_plan` / `_decide` 的纠正消息原先只追加一条 user 纠正（"上面的输出不是合法的计划 JSON…"）——消息序列里根本没有"上面的输出"，弱模型无从对照修正，纠正轮退化为重复提问。现在先追加 `assistant` 消息携带上一轮原文，再追加纠正指令。回归测试：plan_execute 与 supervisor 两条路径的第二次调用消息序列都包含上一轮原文。
+#### 文档对齐（第五轮）
+
+- vitest 基线数字 48 → 54（README/AGENTS/todo.md；此前两轮已经漂移过一次 43→48，本轮随新增分段测试一并校正并补齐本轮前的 49 差值）；`pyproject.toml` 覆盖率注释的本机口径 84% → 89.0%（与 README 一致）；`context_engineering.py` 模块 docstring 的"cheap heuristic"表述更新为实际实现（tiktoken BPE 优先、启发式保守兜底）；AGENTS.md 的 agents.yaml"热加载"补注为手动触发（改文件后调 `POST /api/v1/agents/refresh-assets`，无文件监听）。
+
 #### 死代码/死配置清理与离线 LLM 命名
 
 - **死代码与死配置清点（第五轮）**：删除全仓零调用方——`builtin.check_host`（生产入口已是 `_resolve_pinned`，两个测试改打 `_resolve_pinned` 保持原断言语义）、`ToolRegistry.listener`/`ToolCallListener`（生产审计经 runner._attach_audit 订阅 TOOL_RESULT 落库，listener 无任何传参方，配套测试一并移除）、`AppServices.context_builder()`、`EmbeddingSettings.dim`（注释自认"预留"，零消费）。`_demo_llm` 的懒创建实例同步如实报 `demo-rules`（原先 `model=spec.model`——与两轮修过的"离线谎报 glm-4-flash"同源，只是这条路径不进事件流）。
