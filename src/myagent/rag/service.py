@@ -432,6 +432,13 @@ class KnowledgeService:
     async def list_chunks(self, kb: str | None = None) -> list[StoredChunk]:
         return await _to_thread(self.store.all_chunks, kb)
 
+    async def aclose(self) -> None:
+        """释放向量库连接（全库核对五 低-14）：AppServices.aclose 此前
+        getattr(knowledge, "aclose") 拿到 None——SQLite 句柄拖到进程退出才回收。"""
+        close = getattr(self.store, "close", None)
+        if callable(close):
+            await _to_thread(close)
+
     async def list_documents(self, kb: str | None = None) -> list[Document]:
         return await _to_thread(self.store.list_documents, kb)
 

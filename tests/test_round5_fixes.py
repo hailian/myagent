@@ -845,3 +845,22 @@ async def test_plan_and_decide_retries_include_previous_output(settings):
     second_decide = llm2.calls[1]
     assistant_texts2 = [m.get("content") or "" for m in second_decide if m.get("role") == "assistant"]
     assert any("非 JSON" in text for text in assistant_texts2), assistant_texts2
+
+
+# ───────────────────────── 低-14：KnowledgeService.aclose 释放向量库 ─────────────────────────
+
+
+async def test_knowledge_aclose_closes_the_store(tmp_path):
+    import sqlite3
+
+    import pytest
+
+    from myagent.rag.service import KnowledgeService
+    from myagent.rag.store import VectorStore
+
+    from .fake_embedder import FakeEmbedder
+
+    svc = KnowledgeService(VectorStore(tmp_path / "kb.db"), FakeEmbedder())
+    await svc.aclose()
+    with pytest.raises(sqlite3.ProgrammingError):
+        svc.store.list_documents()
