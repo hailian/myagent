@@ -187,6 +187,12 @@ class AgentSettings(BaseModel):
     max_cost_per_run: float = 2.0
     max_seconds_per_run: float = 300.0
     output_guardrails: bool = True
+    # 护栏接线（全库核对五 低-5）：Guardrail 的注入判定模式与自定义规则原先硬编码
+    # 在构造默认值里——README 写「warn/block 两种模式」而 warn 不可达，注入正则
+    # 固定 5 条（对"讨论注入攻击"的正常提问误伤且无法放宽）。
+    guardrail_injection_action: Literal["block", "warn"] = "block"
+    guardrail_injection_patterns: list[str] | None = None  # None = 内置默认
+    guardrail_blocked_patterns: list[dict[str, str]] = Field(default_factory=list)  # [{"name": ..., "pattern": ...}]
 
 
 class CacheSettings(BaseModel):

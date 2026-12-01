@@ -39,6 +39,7 @@
 - **被拒的手动直调落审计**（低-2）：`registry.invoke` strict 模式在权限拒绝/超时/未知工具时**先抛错**，而路由的审计调用在其后——安全上最该留痕的失败尝试（viewer 尝试直调 dangerous 工具）恰恰没有任何记录（实测 403 后审计 0 行）。现在 try/except 包裹，被拒落 `outcome=denied`、其他失败落 `error`，参数仍走仓储侧脱敏。回归测试：viewer 直调 `process_refund` 403 后审计恰好 1 行（actor/outcome 正确）。
 - **带国家码前缀的手机号脱敏**（低-3）：`redact.py` 的手机号正则 `(?<!\d)(1[3-9]\d)…` 对 `+86`/`0086`/`86` 前缀整串漏网（实测 8/8 样本明文落库；13 位的 `8613812345678` 还可能碰巧过 Luhn 被错当卡号整段遮蔽），分组分隔的 `+86 138 1234 5678` 同样落到卡号正则被遮成 `+***-****-****-****`。现在前缀可选分组保留原样、号码段容许空格/连字符分隔，脱敏为 `+86 138****5678`；非 1[3-9] 段与更长数字串不受影响。回归测试：四种前缀形态正确遮蔽、无关数字串不变。
 - **多智能体直播流按 agent 分段**（低-4）：子代理与主管共用同一条 SSE 流，`ChatView` 原先把所有 `message.delta` 拼进最后一个 assistant 气泡——黑盒实测事件序列 `delta(customer_service) → completed → delta(supervisor) → completed`，流式期间子代理中间回答与主管整合答案连成一整段、两次 message.completed 挂在同一气泡。现在 api.ts 把 AgentEvent 顶层的 `agent` 字段透传给 onEvent（直播与 after_seq 重放两条路径都补），新增纯函数 `appendDelta`（lib/chatStream.ts）按 agent 分段成独立气泡——同一 agent 合并、换 agent 换气泡、工具卡后新起、agent 未标注沿用原合并行为。回归测试：vitest 5 例（合并/分段/工具卡后新起/未标注兼容/reasoning 通道），前端 49→54 用例。
+- **护栏 warn 模式与自定义规则可配置**（低-5）：`state.py` 固定 `Guardrail()` 默认构造——README 写「正则规则 + warn/block 两种模式」而 warn 从不可达，注入正则固定 5 条硬编码（对"讨论注入攻击"的正常提问误伤且无法放宽），自定义阻断规则无入口。现在 `AgentSettings` 新增 `guardrail_injection_action`（block/warn，默认 block 行为不变）、`guardrail_injection_patterns`（None=内置默认）、`guardrail_blocked_patterns`（`[{"name","pattern"}]`）并接线装配。回归测试：warn 放行注入并标注规则、自定义阻断规则命中。
 
 #### 2026-11-30 全库核对批次·第四轮
 

@@ -106,7 +106,16 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
             metrics=metrics,
             redis_url=settings.cache.redis_url,
         )
-    guardrail = Guardrail() if settings.agent.output_guardrails else None
+    # 护栏按配置构造（全库核对五 低-5）：warn 模式与自定义注入/阻断规则原先不可达
+    guardrail = (
+        Guardrail(
+            injection_action=settings.agent.guardrail_injection_action,
+            injection_patterns=settings.agent.guardrail_injection_patterns,
+            blocked_patterns=[(rule["name"], rule["pattern"]) for rule in settings.agent.guardrail_blocked_patterns],
+        )
+        if settings.agent.output_guardrails
+        else None
+    )
 
     services = AppServices(
         settings=settings,
