@@ -33,6 +33,10 @@
 - **`extra_body` 厂商参数真正进入请求体**（中-10）：`openai_compat._request_kwargs` 原先 `kwargs.update(merged.extra_body)` 把它摊到 SDK `create()` 调用的顶层——openai SDK 签名不接受未知关键字（已核签名无 VAR_KEYWORD），GLM `thinking: {...}` 等厂商专属参数直接 `LLMError: AsyncCompletions.create() got an unexpected keyword argument 'thinking'`（实测），配置里这一档形同虚设。现在走 SDK 的 `extra_body` 参数（语义即并入请求体顶层，厂商文档要的形状）。回归测试：mock 传输捕获请求体，`thinking` 键出现在顶层且流式解析正常。
 - **删会话先取消在途 run，已删行不再被写回**（中-11）：`DELETE /sessions` 原先直接删行——在途 run 继续调模型、执行带副作用的工具，收尾 `update_run` 的 `session.merge` 把已删的 run 行连同事件原样 INSERT 回库（SQLite 仓储实测：删除后 run 照常 completed，库里留下悬挂 run 行）。现在 `runner.delete_session` 先取消该会话全部非终态 run（锁外做——`_cancel_parked` 自身要拿会话锁，锁内调用会死锁），仓储 `update_run` 对已不存在的 run 跳过写入兜底并发窗口。回归测试：删会话后 runs 表 0 行、`get_run` 为 None、任务以 cancelled 收场。
 
+#### 2026-12-01 全库核对第五轮·低优先级
+
+- **`POST /sessions` 未知 agent 返回 422**（低-1）：路由不预检 agent 名，`runner.create_session` 的 KeyError 落成 500 internal_error（真实服务实测）——用户输入错误当内部错误，与 /chat 的同类修复（三高-5）口径不一致。现在入口预检，422 信封含可用清单。
+
 #### 2026-11-30 全库核对批次·第四轮
 
 - **SSE 实时事件 payload 归一化（README 截图实测发现的真实缺陷，第四轮补遗）**：`streamChat` 的 SSE `data:` 帧是完整 AgentEvent dump（真实载荷嵌在 `.data` 里），而 api.ts 把整个事件当 payload 透传给 `onEvent`——对话页**实时**工具卡与审批卡全部显示 "undefined"（`data.tool` 取不到）；`after_seq` 重放路径却直接返回 `event.data`，两条路径不一致、重放好的实时坏的，第四轮审查漏网（测试帧用的是扁平形状，未对齐服务端真实形状）。现归一化为内层 payload（带 `type`+`data` 外壳时解包），测试帧改用服务端真实形状并补回归用例。vitest 48→49。（对应 todo.md「全库核对第四轮」节，条目编号即其 高/中/低-N；杂项-34 为小项合并；修复状态与逐条 hash 见该节头部）

@@ -92,6 +92,13 @@ runs_router = APIRouter(tags=["runs"])
 
 @sessions_router.post("/sessions")
 async def create_session(body: SessionCreate, state: StateDep, principal: PrincipalDep):
+    # 未知 agent 预检（全库核对五 低-1）：KeyError 落成 500 internal_error——
+    # 用户输入错误当内部错误，与 /chat 的同类修复（三高-5）口径不一致
+    if body.agent not in state.services.agents.names():
+        raise InvalidInputError(
+            f"unknown agent '{body.agent}'; available: {', '.join(state.services.agents.names())}",
+            details={"agent": body.agent, "available": state.services.agents.names()},
+        )
     session = await state.runner.create_session(principal.subject, body.agent, body.title)
     await state.store.audit(actor=principal.subject, action="session.create", resource=session.id)
     return {"session": session.public()}

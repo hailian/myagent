@@ -536,3 +536,23 @@ async def test_delete_session_cancels_active_runs_and_leaves_no_rows(settings):
         stored_session = rows
     assert stored_session == 0
     await engine.dispose()
+
+
+# ───────────────────────── 低-1：POST /sessions 未知 agent 422 ─────────────────────────
+
+
+def test_create_session_unknown_agent_is_422(tmp_path):
+    """未知 agent 是调用方输入错误：422 invalid_input 信封而非 500。"""
+    from fastapi.testclient import TestClient
+
+    from myagent.config import ApiKeySpec, Settings
+    from myagent.server.app import create_app
+
+    settings = Settings(environment="test", data_dir=tmp_path / "d", database_url=f"sqlite+aiosqlite:///{tmp_path / 's.db'}", _env_file=None)
+    settings.auth.api_keys = {"admin": ApiKeySpec(key="admin-key-0123456789abcdef", subject="root", roles=["admin"])}
+    settings.rate_limit.enabled = False
+    with TestClient(create_app(settings), raise_server_exceptions=False) as client:
+        resp = client.post("/api/v1/sessions", json={"agent": "ghost"}, headers={"X-API-Key": "admin-key-0123456789abcdef"})
+        assert resp.status_code == 422, resp.json()
+        assert resp.json()["error"]["code"] == "invalid_input"
+        assert "available" in resp.json()["error"]["details"]
