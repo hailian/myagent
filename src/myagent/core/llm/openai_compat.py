@@ -48,7 +48,11 @@ _CONTEXT_OVERFLOW_MARKERS = (
     "prompt is too long",
     "too many tokens",
     "reduce the length",
-    "max_tokens",  # vLLM: "longest prompt ... is larger than the maximum model length"
+    # vLLM: "longest prompt ... is larger than the maximum model length"（全库核对五
+    # 低-9：原用裸 "max_tokens" 兜底——OpenAI 推理模型对 max_tokens 参数的报错
+    # "Use 'max_completion_tokens' instead of 'max_tokens'" 也含该词，会被误判成
+    # 上下文溢出、触发无意义的压缩重试）
+    "maximum model length",
 )
 
 

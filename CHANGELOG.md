@@ -43,6 +43,7 @@
 - **422 明细截断回显**（低-6）：`RequestValidationError` 处理器把 pydantic `exc.errors()` 原样放进 `details`——24001 字符的非法 content 被完整反射回响应体（实测 details 回显 24155 字符；第四轮只在 `EvalDataset.load` 一处截了 200 字，请求校验这条路径没管）。现在超长字符串 input 统一截到 200 字符并附截断标记。回归测试：超长非法输入的 422 details 总长 <2000 字符、含截断标记。
 - **复杂度路由拿到用户文本**（低-7）：循环构造 `RouteHint` 时不传 `text`，而 `routing.policy=complexity` 的 `reasoning_keywords` 只对 `hint.text` 匹配（`router.complexity_tier:205`）——该策略的推理关键词信号在真实循环里永不生效，只剩输入长度与历史轮数两个维度。现在 `_route` 把最后一条用户消息填进 `hint.text`。回归测试：捕获路由的桩断言 `hint.text == 用户消息`。
 - **覆盖率门禁在 CI 真正执行**（低-8）：CI 的 test 作业名叫 "Offline tests + coverage" 却只跑 `make test-offline`（无 `--cov`）——pyproject 的 `fail_under=78` 从未在 CI 生效，删测试/跳测试导致的覆盖率回退在 CI 不可见。现在 CI 改跑 `make coverage`，Makefile 的 coverage 目标补 `MYAGENT_TEST_NET_BLOCK=1`（与 test-offline 同口径禁网）。回归测试：配置一致性断言（ci.yml 含 make coverage、coverage 目标含禁网开关）。
+- **上下文溢出误判收窄**（低-9）：`_CONTEXT_OVERFLOW_MARKERS` 含裸词 `"max_tokens"`——OpenAI 推理模型对 `max_tokens` 参数的 400 报错（"Use 'max_completion_tokens' instead of 'max_tokens'"）也含该词，被误分类为 `llm_context_length_exceeded`，调用方按"该压缩了"走无意义的重试。改用 vLLM 措辞 `"maximum model length"` 精确匹配，其余标记不变。回归测试：max_tokens 参数报错 → 普通 `llm_error`；真实溢出措辞 → 溢出分类。
 
 #### 2026-11-30 全库核对批次·第四轮
 

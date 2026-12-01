@@ -701,3 +701,31 @@ def test_coverage_gate_is_wired_into_ci():
     makefile = (repo / "Makefile").read_text(encoding="utf-8")
     coverage_line = next(line for line in makefile.splitlines() if "--cov" in line)
     assert "MYAGENT_TEST_NET_BLOCK=1" in coverage_line  # coverage 目标与 test-offline 同口径禁网
+
+
+# ───────────────────────── 低-9：max_tokens 参数报错不再误判为上下文溢出 ─────────────────────────
+
+
+def test_max_tokens_param_error_is_not_context_overflow():
+    """OpenAI 推理模型对 max_tokens 的参数报错是配置错误，不是上下文溢出。"""
+    import httpx2
+    from openai import APIStatusError
+
+    from myagent.core.llm.openai_compat import classify_provider_error
+
+    request = httpx2.Request("POST", "https://api.example.com/v1/chat/completions")
+    response = httpx2.Response(400, request=request)
+    exc = APIStatusError(
+        "This model supports 'max_completion_tokens' instead of 'max_tokens'",
+        response=response,
+        body=None,
+    )
+    error = classify_provider_error(exc, provider="openai", model="o4-mini")
+    assert error.code == "llm_error", error.code  # 修复前 llm_context_length_exceeded
+    # vLLM 的真实溢出措辞仍被识别
+    exc2 = APIStatusError(
+        "This model's maximum context length is larger: longest prompt is 200000 tokens, however you asked for 100 tokens",
+        response=httpx2.Response(400, request=request),
+        body=None,
+    )
+    assert classify_provider_error(exc2, provider="vllm", model="m").code == "llm_context_length_exceeded"
