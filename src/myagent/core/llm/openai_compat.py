@@ -184,7 +184,13 @@ class OpenAICompatLLM(BaseLLM):
             kwargs.setdefault("tool_choice", "auto")
         if merged.response_format:
             kwargs["response_format"] = merged.response_format
-        kwargs.update(merged.extra_body)
+        if merged.extra_body:
+            # extra_body 走 openai SDK 的 extra_body 参数（全库核对五 中-10）：
+            # 原先 kwargs.update 摊到 create() 顶层——SDK 签名不接受未知关键字，
+            # GLM "thinking"、DeepSeek "thinking" 等厂商专属参数直接
+            # LLMError: unexpected keyword argument（实测）。SDK 的 extra_body
+            # 语义就是把键并入请求体顶层，这才是厂商文档要的形状。
+            kwargs["extra_body"] = {**merged.extra_body}
         if stream and self._stream_usage:
             kwargs["stream_options"] = {"include_usage": True}
         return kwargs

@@ -472,3 +472,41 @@ def test_shell_exported_vendor_keys_cannot_make_tests_online(tmp_path):
         timeout=180,
     )
     assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-1000:]
+
+
+# ───────────────────────── 中-10：extra_body 厂商参数真正进入请求体 ─────────────────────────
+
+
+async def test_extra_body_reaches_the_request_body(settings):
+    """extra_body 的键并入请求体顶层（GLM thinking 等），而不是裸传给 SDK 顶层。
+
+    修复前 kwargs.update(merged.extra_body) → create() 不接受未知关键字 →
+    LLMError: unexpected keyword argument 'thinking'，厂商专属参数一个都配不进。
+    """
+    import json as _json
+
+    import httpx2
+
+    from myagent.core.llm.base import ChatParams
+    from myagent.core.llm.openai_compat import OpenAICompatLLM
+    from myagent.core.types import user_message
+
+    captured: dict[str, bytes] = {}
+
+    async def handler(request):
+        captured["body"] = request.content
+        return httpx2.Response(200, content=b'data: {"choices":[{"delta":{"content":"ok","index":0},"finish_reason":null}],"model":"m"}\n\ndata: [DONE]\n\n')
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    llm = OpenAICompatLLM(
+        model="glm-4-flash",
+        api_key="k",
+        base_url="http://127.0.0.1:9/v1",
+        http_client=client,
+        default_params=ChatParams(extra_body={"thinking": {"type": "enabled"}}),
+    )
+    chunks = [chunk async for chunk in llm.stream([user_message("hi")])]
+    assert any(c.delta_content == "ok" for c in chunks)
+    body = _json.loads(captured["body"].decode())
+    assert body["thinking"] == {"type": "enabled"}, body
+    assert body["model"] == "glm-4-flash"
