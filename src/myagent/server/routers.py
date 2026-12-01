@@ -201,6 +201,15 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
             f"agent '{agent}' references unknown subagent(s): {', '.join(unknown_subagents)}",
             details={"agent": agent, "unknown_subagents": unknown_subagents},
         )
+    # supervisor 必须至少有一个子代理（全库核对六 高-2）：空列表（自定义 spec/旧版
+    # 热加载写入）放行到 start_run 的 build_loop 才抛 ValueError——run 行与用户消息
+    # 已落库，孤儿 running run 无法取消、SSE 只剩 keepalive 直到 600s 空闲超时。
+    supervisor_spec = state.services.agents.get(agent)
+    if supervisor_spec.mode == "supervisor" and not supervisor_spec.subagents:
+        raise InvalidInputError(
+            f"agent '{agent}' 是 supervisor 但未配置任何子代理；请在 agents.yaml 中为其配置可用的 subagents",
+            details={"agent": agent},
+        )
     if not body.session_id:
         session = await state.runner.create_session(principal.subject, agent)
     # The endpoint owns id generation so it can subscribe *before* the run starts.

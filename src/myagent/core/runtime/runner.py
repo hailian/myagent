@@ -417,10 +417,15 @@ class AgentRunner:
             # 发起者角色随 run 持久化（全库核对二 低-24）：进程内 _principals 重启即失，
             # 审批恢复只能回落 editor——viewer 发起的危险工具 run 会以 editor 权限执行。
             run.principal_roles = list(effective.roles)
+            # build_loop 前置到任何持久化之前（全库核对六 高-2）：supervisor 配
+            # subagents: []（热加载/自定义 spec 均可产生，第五轮 高-3 的"未知名字"
+            # 校验罩不住空列表）时 SupervisorLoop.__init__ 抛 ValueError——原先在
+            # create_run + 用户消息落库之后才炸，留下永久 running 的孤儿 run
+            #（cancel 返回 False、SSE 只剩 keepalive、3 条后会话 429）。
+            loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
             await self.store.create_run(run)
             session.messages.append(user_message(content))
             await self.store.save_session(session)
-        loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
         self._attach_event_buffer(loop, run)
         self._attach_fanout(loop.events, run.id)
         self._attach_audit(loop.events, run.id, session, effective)

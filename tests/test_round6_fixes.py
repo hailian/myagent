@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+from myagent.core.agents.spec import AgentSpec
 from myagent.security.permissions import Principal
 
 # ───────────────────────── 高-1：工作区目录名白名单 ─────────────────────────
@@ -54,3 +55,38 @@ def test_python_execute_with_malicious_subject(settings):
     # 工作区目录名不含任何 shell 元字符
     dirs = [p.name for p in settings.sandbox_dir.iterdir()]
     assert dirs and all('"' not in d and ";" not in d and "/" not in d for d in dirs)
+
+
+# ───────────────────────── 高-2：supervisor 空子代理快速失败 ─────────────────────────
+
+
+async def test_start_run_supervisor_without_subagents_leaves_no_rows(settings):
+    """高-2：空子代理在 create_run/用户消息落库**之前**抛错——不再留下孤儿 running run。"""
+    from .test_agent_kernel import make_kernel
+
+    sup = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", use_memory=False, subagents=[])
+    runner, _ = make_kernel([], settings, specs=[sup])
+
+    session = await runner.create_session("alice", "sup")
+    try:
+        await runner.start_run(session.id, "你好")
+        raise AssertionError("start_run should have raised ValueError")
+    except ValueError as exc:
+        assert "sub-agent" in str(exc)
+    # 不留用户消息；修复前 run 行已落库且 request_cancel 返回 False（孤儿 running）
+    assert (await runner.get_session(session.id)).messages == []
+
+
+def test_apply_assets_rejects_empty_supervisor_subagents(settings, tmp_path, caplog):
+    """高-2：热加载把 supervisor 的 subagents 改成空列表时拒绝该字段并告警（与未知名字同口径）。"""
+    import logging
+
+    from myagent.core.agents.spec import build_registry
+
+    yaml = tmp_path / "agents.yaml"
+    yaml.write_text("agents:\n  supervisor:\n    subagents: []\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger="myagent.core.agents.spec"):
+        reg = build_registry(assets_path=yaml)
+    sup = reg.get("supervisor")
+    assert sup.subagents == ["customer_service", "kb_qa", "data_analyst", "office"]
+    assert any("subagent" in r.message.lower() or "子代理" in r.message for r in caplog.records)

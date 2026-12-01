@@ -175,6 +175,16 @@ class AgentRegistry:
                         self._specs[name].subagents,
                     )
                     merged = merged.merged(subagents=self._specs[name].subagents)
+                # 空子代理同样拒绝（全库核对六 高-2）：supervisor 配 subagents: [] 会让
+                # 每次 /chat 留下无法取消的孤儿 running run（SupervisorLoop.__init__ 抛
+                # ValueError，而 start_run/chat 预检只查"未知名字"罩不住空列表）。
+                if merged.mode == "supervisor" and not merged.subagents:
+                    logger.warning(
+                        "agents.yaml: agent '%s' is a supervisor with empty subagents — keeping previous subagents %s",
+                        name,
+                        self._specs[name].subagents,
+                    )
+                    merged = merged.merged(subagents=self._specs[name].subagents)
                 self._specs[name] = merged
 
     @staticmethod

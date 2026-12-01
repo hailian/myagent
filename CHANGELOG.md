@@ -13,6 +13,8 @@
 
 - **沙箱工作区目录名白名单**（高-1）：直调工具（`POST /tools/{name}/invoke` 无 session_id）的工作区名取 `subject-<subject>`，而 `subject` 来自 JWT `sub`（外部 IdP 签发、平台不校验字符）——`sub="x/.."` 经 resolve 后恰为**沙箱根**（`read_file` 直读他会话文件，实测拿到他人 `secret.txt`）；含引号的 `sub` 被字符串替换进监狱引导脚本的 `sh -c` 双引号里，在 pivot_root 与 capability 降权之前的**宿主侧**执行任意命令（实测宿主文件被复制出来）。现在 `workspace_for` 对目录名做字符白名单（`[A-Za-z0-9][A-Za-z0-9_.-]{0,127}` 且无 `..`），不合规一律落 `w-<sha256[:24]>` 哈希目录（不报错，保持可用性）；正常会话 id 行为不变。回归测试：别名/引号两种 `subject` 的工作区安全 + 恶意 subject 直调 `python_execute` 黑盒正常执行。
 
+- **supervisor 空子代理三处快速失败**（高-2）：第五轮 高-3 只堵了"子代理名不存在"——`subagents: []`（自定义 spec / 旧版热加载写入）在 `/chat` 预检（只查未知名字）放行后，`start_run` 在 create_run + 用户消息落库**之后**才经 `build_loop` 抛 `ValueError`：真实服务黑盒复现 `/chat` 200 开流后 0 事件、run 永久 `running`、`cancel` 返回 `requested:false`、日志仅一条 asyncio "Task exception was never retrieved"，3 条后会话并发槽占满。现在：①`AgentRegistry.apply_assets` 拒绝空列表并告警（保留旧值）；②`/chat` 入口预检 supervisor 至少一个子代理（422）；③`start_run` 的 `build_loop` 前置到任何持久化之前——配置错误不再留任何行。回归测试：空子代理 `start_run` 抛错不留用户消息、热加载空列表被拒绝。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
