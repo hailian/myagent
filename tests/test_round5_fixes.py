@@ -758,3 +758,25 @@ def test_fallback_models_receive_metrics():
     assert ("main", "METRICS-SENTINEL") in calls
     fallback_llm = llm.fallbacks[0]
     assert getattr(fallback_llm, "metrics", None) == "METRICS-SENTINEL"  # 修复前 None
+
+
+# ───────────────────────── 低-11：热加载后应答缓存同批失效 ─────────────────────────
+
+
+async def test_refresh_assets_invalidates_answer_cache(tmp_path):
+    """refresh-assets 后应答缓存清空——旧 persona 的回答不再被回放。"""
+    from fastapi.testclient import TestClient
+
+    from myagent.config import ApiKeySpec, Settings
+    from myagent.server.app import create_app
+
+    settings = Settings(environment="test", data_dir=tmp_path / "d", database_url=f"sqlite+aiosqlite:///{tmp_path / 'c.db'}", _env_file=None)
+    settings.auth.api_keys = {"admin": ApiKeySpec(key="admin-key-0123456789abcdef", subject="root", roles=["admin"])}
+    settings.rate_limit.enabled = False
+    app = create_app(settings)
+    with TestClient(app) as client:
+        cache = app.state.platform.services.cache
+        await cache.put("general", "旧问题", "旧 persona 的回答", subject="root")
+        admin = {"X-API-Key": "admin-key-0123456789abcdef"}
+        assert client.post("/api/v1/agents/refresh-assets", headers=admin).status_code == 200
+        assert cache.stats()["entries"] == 0

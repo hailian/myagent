@@ -667,6 +667,11 @@ async def agents_refresh_assets(state: StateDep, principal: PrincipalDep):
     """显式触发热加载：重读 prompts/agents.yaml 并覆盖已注册 spec。"""
     require(principal, "agent:write")
     updated = state.services.agents.refresh_assets()
+    # persona 变更后应答缓存同批失效（全库核对五 低-11）：缓存键只含
+    # subject+agent+query——不清则 TTL 窗口（默认 1h）内继续回放旧 persona
+    # 生成的回答，热加载对已问过的问题不生效。
+    if state.services.cache is not None:
+        await state.services.cache.invalidate()
     return {"updated": updated, "agents": state.services.agents.names()}
 
 
