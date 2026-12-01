@@ -3,7 +3,7 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式；条目中的 hash 对应 git 提交。
 同一类型内的多个批次按时间正序排列，批次用四级子标题标注。
 
-## [Unreleased]
+## [0.3.0] - 2026-12-01
 
 ### Security
 
