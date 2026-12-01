@@ -36,6 +36,7 @@
 #### 2026-12-01 全库核对第五轮·低优先级
 
 - **`POST /sessions` 未知 agent 返回 422**（低-1）：路由不预检 agent 名，`runner.create_session` 的 KeyError 落成 500 internal_error（真实服务实测）——用户输入错误当内部错误，与 /chat 的同类修复（三高-5）口径不一致。现在入口预检，422 信封含可用清单。
+- **被拒的手动直调落审计**（低-2）：`registry.invoke` strict 模式在权限拒绝/超时/未知工具时**先抛错**，而路由的审计调用在其后——安全上最该留痕的失败尝试（viewer 尝试直调 dangerous 工具）恰恰没有任何记录（实测 403 后审计 0 行）。现在 try/except 包裹，被拒落 `outcome=denied`、其他失败落 `error`，参数仍走仓储侧脱敏。回归测试：viewer 直调 `process_refund` 403 后审计恰好 1 行（actor/outcome 正确）。
 
 #### 2026-11-30 全库核对批次·第四轮
 

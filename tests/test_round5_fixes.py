@@ -556,3 +556,32 @@ def test_create_session_unknown_agent_is_422(tmp_path):
         assert resp.status_code == 422, resp.json()
         assert resp.json()["error"]["code"] == "invalid_input"
         assert "available" in resp.json()["error"]["details"]
+
+
+# ───────────────────────── 低-2：被拒的直调落审计 ─────────────────────────
+
+
+def test_denied_manual_invocation_is_audited(tmp_path):
+    """viewer 直调 dangerous 工具被拒（403）时也要留下审计行。"""
+    from fastapi.testclient import TestClient
+
+    from myagent.config import ApiKeySpec, Settings
+    from myagent.server.app import create_app
+
+    settings = Settings(environment="test", data_dir=tmp_path / "d", database_url=f"sqlite+aiosqlite:///{tmp_path / 'inv.db'}", _env_file=None)
+    settings.auth.api_keys = {
+        "admin": ApiKeySpec(key="admin-key-0123456789abcdef", subject="root", roles=["admin"]),
+        "viewer": ApiKeySpec(key="viewer-key-0123456789abcdef", subject="vic", roles=["viewer"]),
+    }
+    settings.rate_limit.enabled = False
+    with TestClient(create_app(settings)) as client:
+        admin = {"X-API-Key": "admin-key-0123456789abcdef"}
+        resp = client.post(
+            "/api/v1/tools/process_refund/invoke",
+            json={"arguments": {"order_id": "ORD-1", "amount": 1}},
+            headers={"X-API-Key": "viewer-key-0123456789abcdef"},
+        )
+        assert resp.status_code == 403
+        records = client.get("/api/v1/audit", params={"action": "tool.invoke"}, headers=admin).json()["records"]
+        assert len(records) == 1, records
+        assert records[0]["actor"] == "vic" and records[0]["outcome"] == "denied"

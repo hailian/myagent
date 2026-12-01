@@ -10,7 +10,14 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from ..errors import AppError, ConflictError, InvalidInputError, PermissionDeniedError, RateLimitedError
+from ..errors import (
+    AppError,
+    ConflictError,
+    InvalidInputError,
+    PermissionDeniedError,
+    RateLimitedError,
+    ToolPermissionDeniedError,
+)
 from ..security.permissions import can_access_session, require
 from ..utils import new_id, resolve_asset
 from .deps import PrincipalDep, StateDep
@@ -386,7 +393,20 @@ async def invoke_tool(name: str, body: ToolInvokeRequest, state: StateDep, princ
     from ..core.tools.base import ToolContext
 
     ctx = ToolContext(principal=principal, user_id=principal.subject, services=state.services)
-    result = await state.services.registry.invoke(name, body.arguments, ctx, strict=True)
+    try:
+        result = await state.services.registry.invoke(name, body.arguments, ctx, strict=True)
+    except Exception as exc:
+        # 被拒/失败的直调也要落审计（全库核对五 低-2）：strict 模式在权限拒绝/
+        # 超时/未知工具时先抛错，原实现审计在调用之后永不执行——安全上最该
+        # 留痕的失败尝试恰恰没有记录。参数仓储侧脱敏同口径。
+        await state.store.audit(
+            actor=principal.subject,
+            action="tool.invoke",
+            resource=name,
+            outcome="denied" if isinstance(exc, ToolPermissionDeniedError) else "error",
+            detail={"arguments": body.arguments, "error": str(exc)[:500]},
+        )
+        raise
     await state.store.audit(
         actor=principal.subject,
         action="tool.invoke",
