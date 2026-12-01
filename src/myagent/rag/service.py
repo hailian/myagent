@@ -13,6 +13,7 @@ import asyncio
 import functools
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -154,7 +155,12 @@ class KnowledgeService:
         self._require_write(principal)
         if not text or not text.strip():
             raise RetrievalError("cannot ingest empty text")
-        title = title or "未命名文档"
+        title = title.strip() if title else ""
+        if not title:
+            # 空标题生成唯一标题（全库核对五 中-7）：固定字面量 + replace_existing
+            # 默认 True = 第二次不填标题的入库静默替换第一份（实测两段不同内容
+            # 只剩一篇「未命名文档」，第一份内容永久丢失）。
+            title = f"未命名文档-{datetime.now():%Y%m%d-%H%M%S}-{new_id()[:8]}"
         if replace_existing:
             await self._delete_same_title(kb, title, principal=principal)
         document_id = new_id("doc")

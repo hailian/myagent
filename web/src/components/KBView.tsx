@@ -59,7 +59,8 @@ export function KBView() {
     setBusy("paste");
     setMessage(null);
     try {
-      const { document } = await api.kbIngestText(pasteText, kb, pasteTitle || "未命名文档", 300, 60);
+      // 空标题交由后端生成唯一标题——固定字面量 + replace_existing 默认 True 会静默替换上一份空标题文档（第五轮中-7）
+      const { document } = await api.kbIngestText(pasteText, kb, pasteTitle, 300, 60);
       setMessage({ ok: true, text: `已入库「${document.title}」：${document.chunk_count} 个块` });
       setPasteText("");
       setPasteTitle("");

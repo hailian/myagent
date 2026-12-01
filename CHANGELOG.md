@@ -27,6 +27,7 @@
 - **http_request 跨源重定向剥离敏感头**（中-4）：手工逐跳跟随重定向时 `request_headers` 每跳复用、跨源也不剥离——模型/用户配置的 `Authorization`/`Cookie`/`Proxy-Authorization` 被原样转发给跳转目标（本机靶机实测：A 源 302 → B 源，B 收到完整 `Authorization: Bearer sk-live-…`；httpx 原生 `follow_redirects` 会剥，手工跟随必须自己剥）。现在每跳计算源（scheme+host+port），跨源剥离三个敏感头、同源保留。回归测试：跨源 302 后目标侧无 Authorization/Cookie、普通自定义头照常转发。
 - **run 收尾不再回滚 run 期间的改名/归档**（中-5）：`save_session` 写回 `title/archived/agent`，而这些字段取自 run 启动时的会话快照——run 进行中 `PATCH /sessions`（改名/归档）成功后，run 收尾的 `_persist_session` 用陈旧快照原样写回（SQLite 仓储实测：改名+归档成功 → run 结束后标题回空、`archived` 翻回 False）。现在 `_persist_session` 合并消息后以库内现行为准收养这三个元数据字段（内存版 store 的 fresh 即本对象，赋值为 no-op，行为不变）。回归测试：run 进行中 rename+archive，收尾后元数据保持、消息合并不受影响。
 - **supervisor 不再把预算超限当"单专家失败"**（中-6）：fanout 的 `run_one` 用 `except Exception` 兜底，`LLMBudgetExceededError` 被吞成"（xx 执行失败）"错误报告——`_integrate` 接着再调一次模型、run 以 completed 收场（实测 max_steps=1 的双专家 fanout：steps=2 已超预算、模型被调 3 次、status=completed、error=None），README「预算（步数/成本/墙钟）硬约束」对 supervisor 路径失效；墙钟超限同理。现在预算/取消类异常从 `run_one` 原样上抛终态化，`_integrate` 开头补 `budget.check()`——预算耗尽不得再调模型。回归测试：max_steps=1 的 fanout run 以 failed 收场（error 含 budget）、无整合调用。
+- **空标题入库生成唯一标题，不再静默替换**（中-7）：`ingest_text` 对空标题回退固定字面量「未命名文档」，叠加 `replace_existing` 默认 True 的"同库同标题视为更新"——控制台粘贴文本不填标题时，第二次入库把第一次**静默删除**（实测两段不同内容只剩一篇「未命名文档」，第一份永久丢失；KBView 还主动传 `pasteTitle || "未命名文档"` 把该路径变成默认行为）。现在后端对空标题生成 `未命名文档-<时间戳>-<短随机>` 唯一标题，前端不再代填固定字面量。回归测试：两次空标题入库 → 两篇文档共存、标题唯一、两份内容各自可召回。
 
 #### 2026-11-30 全库核对批次·第四轮
 

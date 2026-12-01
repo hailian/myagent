@@ -391,3 +391,27 @@ async def test_supervisor_fanout_budget_exceeded_fails_the_run(settings):
     assert "budget" in (run.error or "").lower(), run.error
     # decide + 唯一跑完的子代理；整合调用不得发生（修复前 3 次且 completed）
     assert len(llm.calls) == 2, len(llm.calls)
+
+
+# ───────────────────────── 中-7：空标题入库不再静默替换 ─────────────────────────
+
+
+async def test_empty_ingest_title_generates_unique_titles(settings, tmp_path):
+    """两次不填标题入库：两份文档共存且各自可检索（修复前只剩最后一篇）。"""
+    from myagent.rag.service import KnowledgeService
+    from myagent.rag.store import VectorStore
+
+    from .fake_embedder import FakeEmbedder
+
+    svc = KnowledgeService(VectorStore(tmp_path / "kb.db"), FakeEmbedder())
+    await svc.ingest_text("_ALPHA 第一份资料的唯一内容：保修期十二个月。", kb="default")
+    await svc.ingest_text("BRAVO 第二份资料的唯一内容：退款三到五个工作日到账。", kb="default")
+    docs = await svc.list_documents("default")
+    titles = sorted(d.title for d in docs)
+    assert len(docs) == 2, titles
+    assert len(set(titles)) == 2  # 标题唯一
+    assert all(t.startswith("未命名文档-") for t in titles)
+    hits_a = await svc.search("保修期", kb="default")
+    hits_b = await svc.search("退款", kb="default")
+    assert any("保修期十二个月" in h.text for h in hits_a)  # 第一份仍在库且可召回
+    assert any("退款三到五个工作日" in h.text for h in hits_b)
