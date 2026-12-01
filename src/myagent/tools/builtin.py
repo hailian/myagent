@@ -266,6 +266,7 @@ async def http_request(
     text = ""
     truncated = False
     # 每跳独立 client：钉住解析的 backend 只对该跳的目标有效
+    current_origin = f"{target.scheme}://{target.netloc}"
     for _hop in range(4):  # manual redirects so every hop is re-checked
         pinned_ip = await asyncio.to_thread(_resolve_pinned, target.host, tuple(allowed))
         async with (
@@ -290,6 +291,15 @@ async def http_request(
                     )
             if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
                 target = _split_url(str(target.join(response.headers["location"])))
+                # 跨源跳转剥离敏感头（全库核对五 中-4）：模型/用户配置的
+                # Authorization/Cookie 原样转发给另一源（实测 302 → 另一端口收到
+                # 完整 Bearer token）——httpx 原生 follow_redirects 会剥，手工
+                # 跟随必须自己剥；同源跳转（同 scheme+host+port）保留。
+                next_origin = f"{target.scheme}://{target.netloc}"
+                if next_origin != current_origin:
+                    sensitive = ("authorization", "cookie", "proxy-authorization")
+                    request_headers = {k: v for k, v in request_headers.items() if k.lower() not in sensitive}
+                    current_origin = next_origin
                 if response.status_code == 303 or (response.status_code in (301, 302) and method == "POST"):
                     method, payload = "GET", None
                 continue

@@ -292,3 +292,58 @@ def test_audit_endpoint_scopes_to_owner_for_non_admin(tmp_path):
         assert seen_bob == {"bob"}, seen_bob
         assert seen_alice == {"alice"}, seen_alice
         assert seen_root == {"alice", "bob"}, seen_root  # admin 全平台视角（root 自身无动作行）
+
+
+# ───────────────────────── 中-4：跨源重定向剥离敏感头 ─────────────────────────
+
+
+async def test_http_request_strips_sensitive_headers_on_cross_origin_redirect(settings):
+    """A 源 302 → B 源：Authorization/Cookie 不转发，普通头照常转发。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    from myagent.core.tools.base import ToolContext
+    from myagent.tools import builtin
+
+    captured: dict[str, str] = {}
+    redirect_port: dict[str, int] = {}
+
+    async def redirector(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{redirect_port['collect']}/collect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        writer.close()
+
+    async def collector(reader, writer):
+        data = await reader.readuntil(b"\r\n\r\n")
+        captured["headers"] = data.decode("latin-1")
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        await writer.drain()
+        writer.close()
+
+    s1 = await asyncio.start_server(redirector, "127.0.0.1", 0)
+    s2 = await asyncio.start_server(collector, "127.0.0.1", 0)
+    redirect_port["collect"] = s2.sockets[0].getsockname()[1]
+    try:
+        ctx = ToolContext(
+            services=SimpleNamespace(settings=SimpleNamespace(tools=SimpleNamespace(http_allowed_hosts=["127.0.0.1"], http_timeout=5.0)))
+        )
+        result = await builtin.http_request.run(
+            {
+                "url": f"http://127.0.0.1:{s1.sockets[0].getsockname()[1]}/start",
+                "method": "GET",
+                "headers": {"Authorization": "Bearer sk-live-SECRET", "Cookie": "session=abc", "X-Custom": "keep-me"},
+            },
+            ctx,
+        )
+        assert result.output.startswith("HTTP 200")
+        headers = captured["headers"]
+        assert "authorization" not in headers.lower(), headers
+        assert "cookie:" not in headers.lower(), headers
+        assert "x-custom: keep-me" in headers.lower(), headers
+    finally:
+        s1.close()
+        s2.close()
+        await asyncio.gather(s1.wait_closed(), s2.wait_closed())
