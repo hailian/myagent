@@ -632,3 +632,56 @@ def test_middlewares_honor_root_path(tmp_path):
         assert r.status_code == 200
         after = state.rate_limiter.snapshot()
         assert after["general_subjects"] >= before["general_subjects"] + 1, f"限流未入桶：{before} → {after}"
+
+# ───────────────────────── 中-9：KB 变更失效缓存 + 命中带 citations ─────────────────────────
+
+
+async def test_cache_hit_carries_citations_and_kb_change_invalidates(settings):
+    """中-9：①命中路径回放写入时的引用（不再恒空）；②KB 变更后失效缓存（重新检索）。"""
+    from types import SimpleNamespace
+
+    from myagent.core.cache import SemanticCache
+
+    kb_calls = 0
+
+    class KB:
+        policy = "退货需在 7 天内申请"
+
+        async def search(self, query, principal=None, top_k=5):
+            nonlocal kb_calls
+            kb_calls += 1
+            hit = SimpleNamespace(
+                text=f"退货政策：{self.policy}", title="售后手册", page=1, document_id="doc1", source="手册.pdf", chunk_id="c1", score=0.9
+            )
+            return [hit]
+
+    kb = KB()
+    cache = SemanticCache()  # 无 embedder：纯精确缓存（覆盖本条的口径）
+    script = [
+        turn(content="根据 [1] 售后手册：退货需在 7 天内申请。"),
+        turn(content="根据 [1] 售后手册：现在支持 30 天。"),  # 失效后重新检索作答
+        turn(content="unused"),  # 第 2 次命中缓存不调模型；此轮次仅为占位
+    ]
+    spec = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库问答", use_memory=False, use_knowledge=True, max_steps=3)
+    runner, llm = make_kernel(script, settings, specs=[spec])
+    runner.services.container.cache = cache
+    runner.services.knowledge = kb
+
+    s1 = await runner.create_session("alice", "kb_qa")
+    r1 = await runner.start_run(s1.id, "退货政策是什么？", wait=True)
+    assert r1.output.startswith("根据 [1]")
+    assert len(r1.citations) == 1 and r1.citations[0]["title"] == "售后手册"
+
+    # KB 文档更新（不失效缓存的旧行为：回放旧答案、citations 恒空）
+    kb.policy = "现在支持 30 天无理由退货"
+    s2 = await runner.create_session("alice", "kb_qa")
+    r2 = await runner.start_run(s2.id, "退货政策是什么？", wait=True)
+    assert r2.usage.get("cache_hit") is True
+    assert len(r2.citations) == 1 and r2.citations[0]["title"] == "售后手册", "命中路径必须回放写入时的引用（中-9）"
+
+    # 路由层同款失效：cache.invalidate 后重新检索
+    await cache.invalidate()
+    s3 = await runner.create_session("alice", "kb_qa")
+    r3 = await runner.start_run(s3.id, "退货政策是什么？", wait=True)
+    assert kb_calls == 2, f"失效后应重新检索（检索次数={kb_calls}）"
+    assert "30 天" in r3.output

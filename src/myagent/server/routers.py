@@ -91,6 +91,14 @@ def _run_public(run, *, include_events: bool = False) -> dict[str, Any]:
     return run.public(include_events=include_events)
 
 
+async def _invalidate_kb_cache(state: Any) -> None:
+    """知识库变更（入库/删除/重嵌入）后失效应答缓存（全库核对六 中-9）：缓存键只含
+    subject+agent+query，不失效则命中路径回放旧文档的答案（实测文档更新后仍回答
+    旧政策且 citations 为空），与 refresh-assets 后失效同口径。"""
+    if state.services.cache is not None:
+        await state.services.cache.invalidate()
+
+
 # ───────────────────────── sessions & chat ─────────────────────────
 sessions_router = APIRouter(tags=["sessions"])
 chat_router = APIRouter(tags=["chat"])
@@ -491,6 +499,7 @@ async def ingest_text(body: KBIngestText, state: StateDep, principal: PrincipalD
         principal=principal,
         replace_existing=body.replace_existing,
     )
+    await _invalidate_kb_cache(state)
     await state.store.audit(
         actor=principal.subject, action="kb.ingest", resource=document.id, detail={"kb": body.kb, "title": document.title}
     )
@@ -518,6 +527,7 @@ async def ingest_file(
         principal=principal,
         replace_existing=replace_existing,
     )
+    await _invalidate_kb_cache(state)
     await state.store.audit(
         actor=principal.subject, action="kb.ingest", resource=document.id, detail={"kb": kb, "filename": file.filename}
     )
@@ -537,6 +547,7 @@ async def kb_reembed(state: StateDep, principal: PrincipalDep, kb: str | None = 
     """按当前 embedding 模型原地重嵌入维度不匹配的知识块（模型切换后的迁移）。"""
     require(principal, "kb:write")
     report = await state.services.knowledge.reembed_mismatched(kb=kb, principal=principal)
+    await _invalidate_kb_cache(state)  # KB 变更失效应答缓存（中-9）
     await state.store.audit(actor=principal.subject, action="kb.reembed", outcome="ok", detail=report)
     return {"report": report}
 
@@ -547,6 +558,7 @@ async def kb_delete(document_id: str, state: StateDep, principal: PrincipalDep):
     deleted = await state.services.knowledge.delete_document(document_id, principal=principal)
     if not deleted:
         raise HTTPException(404, detail="document not found")
+    await _invalidate_kb_cache(state)  # KB 变更失效应答缓存（中-9）
     await state.store.audit(actor=principal.subject, action="kb.delete", resource=document_id)
     return {"deleted": True}
 

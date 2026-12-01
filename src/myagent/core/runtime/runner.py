@@ -607,6 +607,10 @@ class AgentRunner:
                 await self._persist_session(session, state)
                 run.status = RunStatus.COMPLETED
                 run.output = answer.content
+                # 缓存命中带上写入时的引用（全库核对六 中-9）：kb_qa 类命中原先
+                # citations 恒空——严格引用代理的回答只剩正文里的 [n] 标记。
+                citations = cached.metadata.get("citations") or []
+                run.citations = citations
                 run.usage = {
                     **budget.usage.model_dump(),
                     "steps": budget.steps,
@@ -616,7 +620,9 @@ class AgentRunner:
                 }
                 run.finished_at = time.time()
                 await loop.events.emit(EventType.CACHE_HIT, {"layer": cached.metadata.get("layer", "exact")})
-                await loop.events.emit(EventType.MESSAGE_COMPLETED, {"content": answer.content, "citations": [], "cached": True})
+                await loop.events.emit(
+                    EventType.MESSAGE_COMPLETED, {"content": answer.content, "citations": citations, "cached": True}
+                )
                 staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage, "cached": True})
                 run.events = self._collect_events(run, loop)
                 await self.store.update_run(run)
@@ -880,7 +886,12 @@ class AgentRunner:
                         spec.name,
                         content,
                         final_content,
-                        metadata={"agent": spec.name, "layer": "exact"},
+                        # 引用随条目缓存（全库核对六 中-9）：命中路径回放，不再恒空
+                        metadata={
+                            "agent": spec.name,
+                            "layer": "exact",
+                            **({"citations": result.citations} if result.citations else {}),
+                        },
                         subject=subject,
                     )
             with contextlib.suppress(Exception):

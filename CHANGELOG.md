@@ -39,6 +39,8 @@
 
 - **root_path 子路径部署下门卫与限流失效**（中-7）：`OpsAuthGateMiddleware` 用 `scope["path"]` 精确匹配、限流中间件用它做 `startswith(api_prefix)`——都不剥 `root_path`，而 Starlette 路由层会剥：`uvicorn --root-path /pfx` + 不剥前缀的反代下，未认证 `/pfx/metrics`、`/pfx/openapi.json`、`/pfx/docs` 全部 200（21KB API schema 匿名可读），带 key 的 `/pfx/api/v1/*` 不消耗任何限流桶（实测）。现在两个纯 ASGI 中间件统一经 `_route_path`（剥 root_path，旧版 Starlette 的不含前缀形态不受影响）。顺带：`/docs/oauth2-redirect` 与 `/docs/`、`/redoc/` 家族路径纳入门卫（原先仅四个精确路径，Swagger 重定向页匿名可达）。回归测试：TestClient(root_path="/pfx") 下运维端点 401、API 请求入限流桶、oauth2-redirect 401。
 
+- **知识库变更失效应答缓存、命中路径回放引用**（中-9）：缓存键只含 subject+agent+query，KB 入库/删除/重嵌入不失效缓存——知识以召回块注入（非工具调用）的 `kb_qa`/`customer_service` 回答照常落缓存，文档更新后命中路径回放旧政策（实测第二次提问仍答"7 天内申请"且未检索）；且命中路径硬编码 `citations=[]`——严格引用代理的命中回答只剩正文里的 `[n]` 标记。现在：四个 KB 变更端点统一经 `_invalidate_kb_cache` 失效两级缓存（与 refresh-assets 同口径）；缓存写入时把引用存进条目 metadata、命中时回放。回归测试：命中 run 带 1 条引用、失效后重新检索并给出新政策答案。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
