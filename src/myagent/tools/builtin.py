@@ -14,11 +14,14 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import ipaddress
 import json
 import math
 import operator
+import os
 import socket
+import stat
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -414,6 +417,28 @@ def resolve_in_sandbox(root: Path, path: str) -> Path:
     return candidate
 
 
+def _open_verified(target: Path, root: Path, *, flags: int) -> int:
+    """open 后按 fd 的真实路径复核包含性（全库核对六 中-17）。
+
+    ``resolve_in_sandbox`` 的检查与 ``open()`` 之间存在 TOCTOU：工作区对沙箱是
+    rw bind 挂载，python_execute 的代码可以在两步之间把路径分量换成指向宿主的
+    符号链接（实测 4000 次并发换链读到 20 次 /etc/hostname）。fd 一旦打开，
+    ``/proc/self/fd/N`` 指向的就是**实际打开的对象**——打开后再复核即可闭合
+    竞态（open 之后路径再被换链也只影响名字，不影响已打开的 inode）。
+    Linux 专属（/proc）；其他平台退化为主机行为（沙箱本身也依赖 unshare）。
+    """
+    fd = os.open(target, flags)
+    try:
+        real = os.path.realpath(f"/proc/self/fd/{fd}")
+        root_real = os.path.realpath(root)
+        if real != root_real and not Path(real).is_relative_to(root_real):
+            raise PermissionError(f"path '{target}' escapes the sandbox directory")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def sandbox_root(ctx: ToolContext) -> Path:
     services = ctx.services
     if services is None or not hasattr(services, "workspace_for"):
@@ -428,12 +453,21 @@ def sandbox_root(ctx: ToolContext) -> Path:
 @tool(risk_level=RiskLevel.READ, category="files", annotations=ToolAnnotations(read_only_hint=True))
 def read_file(path: str, ctx: ToolContext = None) -> str:  # type: ignore[assignment]
     """Read a UTF-8 text file from the sandbox workspace (max 200KB)."""
-    target = resolve_in_sandbox(sandbox_root(ctx), path)
-    if not target.is_file():
-        raise FileNotFoundError(f"'{path}' does not exist")
-    if target.stat().st_size > 200_000:
-        raise ValueError(f"'{path}' is larger than 200KB; read it in chunks or summarise it with python_execute")
-    return truncate_text(target.read_text(encoding="utf-8", errors="replace"), 60_000)
+    root = sandbox_root(ctx)
+    target = resolve_in_sandbox(root, path)
+    fd = _open_verified(target, root, flags=os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise FileNotFoundError(f"'{path}' does not exist")
+        if st.st_size > 200_000:
+            raise ValueError(f"'{path}' is larger than 200KB; read it in chunks or summarise it with python_execute")
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
+            return truncate_text(handle.read(), 60_000)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
 
 
 @tool(risk_level=RiskLevel.WRITE, category="files", annotations=ToolAnnotations(idempotent_hint=True))
@@ -441,22 +475,34 @@ def write_file(path: str, content: str, ctx: ToolContext = None) -> str:  # type
     """Create or overwrite a UTF-8 text file (markdown, csv, json, html...) in the sandbox workspace."""
     if len(content.encode("utf-8")) > 2_000_000:
         raise ValueError("file content exceeds 2MB")
-    target = resolve_in_sandbox(sandbox_root(ctx), path)
+    root = sandbox_root(ctx)
+    target = resolve_in_sandbox(root, path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    fd = _open_verified(target, root, flags=os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
     return f"wrote {len(content)} chars to {path}"
 
 
 @tool(risk_level=RiskLevel.READ, category="files", annotations=ToolAnnotations(read_only_hint=True))
 def list_dir(path: str = ".", ctx: ToolContext = None) -> str:  # type: ignore[assignment]
     """List files and folders in the sandbox workspace."""
-    target = resolve_in_sandbox(sandbox_root(ctx), path)
-    if not target.is_dir():
-        raise NotADirectoryError(f"'{path}' is not a directory")
-    entries = sorted(target.iterdir(), key=lambda p: (p.is_file(), p.name))
-    if not entries:
-        return "(empty)"
-    return "\n".join(f"{'d' if entry.is_dir() else '-'} {entry.name}" for entry in entries[:500])
+    root = sandbox_root(ctx)
+    target = resolve_in_sandbox(root, path)
+    fd = _open_verified(target, root, flags=os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        names = sorted(os.listdir(fd))
+        if not names:
+            return "(empty)"
+        entries = sorted(((name, (target / name).is_file()) for name in names[:500]), key=lambda item: (item[1], item[0]))
+        return "\n".join(f"{'-' if is_file else 'd'} {name}" for name, is_file in entries)
+    finally:
+        os.close(fd)
 
 
 # ───────────────────────── knowledge base & memory ─────────────────────────

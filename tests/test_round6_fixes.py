@@ -358,3 +358,84 @@ async def test_all_index_incremental_add_during_first_build(tmp_path):
     assert svc._all_index.search("Zebra777"), "并发入库的文档必须进入全库索引（修复前全库索引缺新块且不自愈）"
     hits = await svc.search("Zebra777", kb=None)
     assert hits and any(h.title == "new" for h in hits)
+
+
+# ───────────────────────── 中-17：文件工具 open 后按 fd 复核包含性 ─────────────────────────
+
+
+def test_open_verified_rejects_symlink_escape(tmp_path):
+    """中-17（确定性部分）：路径解析漏网的符号链接在 fd 复核处被拒。"""
+    import os
+    import socket as _s
+
+    from myagent.tools.builtin import _open_verified
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    link = ws / "link"
+    link.symlink_to("/etc/hostname")  # resolve_in_sandbox 已被绕过时（竞态窗口）的第二道防线
+    try:
+        fd = _open_verified(link, ws, flags=os.O_RDONLY)
+        os.close(fd)
+        raise AssertionError("symlink escape should have been rejected")
+    except PermissionError:
+        pass
+    # 正常文件不受影响
+    (ws / "ok.txt").write_text("hello")
+    fd = _open_verified(ws / "ok.txt", ws, flags=os.O_RDONLY)
+    assert os.fstat(fd).st_size == 5
+    os.close(fd)
+    del _s
+
+
+async def test_read_file_toctou_race_closed(tmp_path):
+    """中-17（竞态回归）：并发把路径分量在「目录」与「→ /etc 的符号链接」间切换，
+    read_file 不得读到宿主文件（修复前 4000 次命中 20 次）。"""
+    import os
+    import pathlib
+    import threading
+
+    from myagent.core.tools.base import ToolContext
+    from myagent.tools import builtin
+
+    if not pathlib.Path("/proc/self/fd").exists():  # pragma: no cover - 非 Linux
+        import pytest
+
+        pytest.skip("/proc 不可用（非 Linux）")
+
+    ws = tmp_path / "ws"
+    (ws / "flip").mkdir(parents=True)
+    (ws / "flip" / "f").write_text("INNOCENT")
+    host_secret = pathlib.Path("/etc/hostname").read_text().strip()
+
+    class Services:
+        def workspace_for(self, session_id):
+            return ws
+
+    ctx = ToolContext(
+        principal=Principal.from_roles("editor", ["editor"]), user_id="editor", session_id="sess_race", services=Services()
+    )
+    stop = threading.Event()
+
+    def flipper():
+        while not stop.is_set():
+            try:
+                os.rename(ws / "flip", ws / "flip_dir")
+                os.symlink("/etc", ws / "flip")
+                os.unlink(ws / "flip")
+                os.rename(ws / "flip_dir", ws / "flip")
+            except OSError:
+                pass
+
+    t = threading.Thread(target=flipper, daemon=True)
+    t.start()
+    leaked = 0
+    try:
+        for _ in range(1200):
+            r = await builtin.read_file.run({"path": "flip/hostname"}, ctx)
+            if r.success and host_secret and host_secret in r.output:
+                leaked += 1
+    finally:
+        stop.set()
+        t.join(timeout=2)
+    assert leaked == 0, f"TOCTOU 竞态读到宿主文件 {leaked} 次"
