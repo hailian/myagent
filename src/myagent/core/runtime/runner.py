@@ -491,6 +491,14 @@ class AgentRunner:
                     if message.id not in known:
                         merged.append(message)
                 session.messages = merged
+                # 元数据以库内现行为准（全库核对五 中-5）：save_session 会写回
+                # title/archived/agent——这些字段取自本 run 启动时的快照，收尾时
+                # 原样写回会把 run 进行期间的 rename/archive 静默回滚（实测：run
+                # 进行中改名+归档成功，收尾后标题回空、archived 翻回 False）。
+                # 内存版 store 的 fresh 就是本对象，赋值为 no-op。
+                session.title = fresh.title
+                session.archived = fresh.archived
+                session.agent = fresh.agent
                 # scratchpad 按键合并而非整字典替换（全库核对四 中-5）：state.scratchpad
                 # 是本 run 启动时的拷贝——并发 run（如停车 run 的恢复快照）在本 run
                 # 启动后写入 DB 的键会被整字典替换抹掉，审批恢复退化成整体重跑。

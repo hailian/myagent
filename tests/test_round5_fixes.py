@@ -347,3 +347,23 @@ async def test_http_request_strips_sensitive_headers_on_cross_origin_redirect(se
         s1.close()
         s2.close()
         await asyncio.gather(s1.wait_closed(), s2.wait_closed())
+
+
+# ───────────────────────── 中-5：收尾不回滚 run 期间的会话元数据 ─────────────────────────
+
+
+async def test_finalize_does_not_rollback_concurrent_rename_and_archive(settings):
+    """run 进行中的 rename/archive 在收尾后保持生效（修复前被启动时快照覆盖回滚）。"""
+    runner, engine = await _db_runner(settings, [turn(content="answer", delay=1.0)])
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "q1", wait=False)
+    await asyncio.sleep(0.2)
+    await runner.rename_session(session.id, "新标题")
+    await runner.archive_session(session.id, True)
+    mid = await runner.get_session(session.id)
+    assert (mid.title, mid.archived) == ("新标题", True)
+    await runner.wait_for_run(run.id)
+    after = await runner.get_session(session.id)
+    assert (after.title, after.archived) == ("新标题", True), (after.title, after.archived)
+    assert any(m.content == "answer" for m in after.messages)  # 消息合并不受影响
+    await engine.dispose()

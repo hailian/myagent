@@ -25,6 +25,7 @@
 - **BM25 索引并发首建与重复 add 收口**（中-2）：`_ensure_index`/`_ensure_all_index` 对同一 KB 无互斥——重启后首批检索并发到达时 N 个协程各自全量 `add` 同一批块（离线实测：6 篇文档 3 并发首建，df 6→18、26 个词项中 20 个 IDF 转负、查询「XX3000 退货 运费」词法腿命中 0，单建为 6）；`_index_new_chunks` 的"查 already_kb → ensure → 增量 add"三步同样无锁，与并发首建交错时新块被 add 两次。第四轮中-12 的锁只防了 RuntimeError，没防重复构建。现在：per-KB `asyncio.Lock`（含全库合并视图），构建与增量维护同锁串行；`BM25Index.add` 对已存在 id 幂等（先 remove 再 add，df 不再累加）——重复构建/重入库路径从根上免疫。回归测试：3 并发首建后 df 与单建精确一致、词法腿 6/6 命中；同 id 重复 add 后 df 不变。
 - **审计读取按属主收窄**（中-3）：`GET /audit` 只要 `audit:read`（默认 editor 持有）而 `list_audit` 无 actor 过滤——审计行含 run_id/session_id/工具与参数，editor 互见与会话属主私有（can_access_session）的隔离口径矛盾（真实服务实测：editor bob 读到 editor alice 的全部 9 条审计，同一 bob 访问 alice 的 run/session 却是 404/403）。现在 `list_audit` 增 `actor` 参数，非 admin 按调用者 subject 收窄，admin（`*` 通配）保留全平台视角。回归测试：两个 editor 各自只见自己的行、admin 全平台可见。
 - **http_request 跨源重定向剥离敏感头**（中-4）：手工逐跳跟随重定向时 `request_headers` 每跳复用、跨源也不剥离——模型/用户配置的 `Authorization`/`Cookie`/`Proxy-Authorization` 被原样转发给跳转目标（本机靶机实测：A 源 302 → B 源，B 收到完整 `Authorization: Bearer sk-live-…`；httpx 原生 `follow_redirects` 会剥，手工跟随必须自己剥）。现在每跳计算源（scheme+host+port），跨源剥离三个敏感头、同源保留。回归测试：跨源 302 后目标侧无 Authorization/Cookie、普通自定义头照常转发。
+- **run 收尾不再回滚 run 期间的改名/归档**（中-5）：`save_session` 写回 `title/archived/agent`，而这些字段取自 run 启动时的会话快照——run 进行中 `PATCH /sessions`（改名/归档）成功后，run 收尾的 `_persist_session` 用陈旧快照原样写回（SQLite 仓储实测：改名+归档成功 → run 结束后标题回空、`archived` 翻回 False）。现在 `_persist_session` 合并消息后以库内现行为准收养这三个元数据字段（内存版 store 的 fresh 即本对象，赋值为 no-op，行为不变）。回归测试：run 进行中 rename+archive，收尾后元数据保持、消息合并不受影响。
 
 #### 2026-11-30 全库核对批次·第四轮
 
