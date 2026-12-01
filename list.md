@@ -105,7 +105,10 @@
 - `context_engineering.py` 模块 docstring 仍说用"cheap heuristic"估算 token，实际 `estimate_tokens` 已是 tiktoken BPE。
 - README「18 个内置工具」属实（启动日志 tools=18）；README「agents.yaml 热加载」实为需手动调 API 触发（无文件监听），文档未明示。
 
-### 设计层面的风险（读码推导，非已复现缺陷）
+### 设计层面的风险（读码推导，非已复现缺陷）—— 部分已落地（2026-12-01）
+
+> 已落地：召回块降信任位（6a69ff7，R1/R2 的核心通道）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、GLM-5.3-Flash 定价入库（6a69ff7）。
+> **仍是建议项**：知识库按属主/租户的访问控制（KB 仍全局共享，写入侧由 `kb:write` 把守）、记忆抽取的投毒防护（降信任位只削弱权威，未加校验）、检索相关性阈值、`expected_contains` 的全量命中语义、评测 dry-run 模式。
 
 - **检索内容以 system 角色注入 + 知识库全局共享**：`context_engineering.py:168-170` 把知识库/记忆块放 SYSTEM 消息，而知识库对所有主体共用、任何 `kb:write` 都能入库——一篇带指令的文档等于对所有 `use_knowledge` 代理做高信任位提示注入；审批门能挡 dangerous 工具，但 `http_request`/`write_file`/`memory_save` 等 WRITE 级工具默认免审批，存在外泄通道。建议放 user/tool 位并加围栏，或提供 KB 级访问控制。
 - **长期记忆无投毒防护**：`memory.py:304-307` 抽取提示直接拼接原始对话，用户一句话即可种入"事实"，随后以高信任位注入该用户的每一次对话。
