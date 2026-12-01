@@ -15,8 +15,8 @@ test: ## 全量测试（离线）
 test-offline: ## 禁网跑全量测试——阻断非本机连接（黄金法则 1 的机制保障；进程级，见 tests/conftest.py）
 	MYAGENT_TEST_NET_BLOCK=1 $(PYTHON) -m pytest tests/ -q
 
-coverage: ## 测试 + 覆盖率报告（来源统一由 pyproject [tool.coverage.run] 提供）
-	$(PYTHON) -m pytest tests/ --cov --cov-report=term-missing -q
+coverage: ## 测试 + 覆盖率报告（来源统一由 pyproject [tool.coverage.run] 提供；fail_under 门禁）
+	MYAGENT_TEST_NET_BLOCK=1 $(PYTHON) -m pytest tests/ --cov --cov-report=term-missing -q
 
 lint: ## 代码检查
 	$(PYTHON) -m ruff check src tests

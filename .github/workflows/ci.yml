@@ -28,7 +28,10 @@ jobs:
           cache: pip
       # 不装 [ocr]：PP-OCRv6 权重只在本地，OCR 测试按 _ocr_model_available 自动跳过
       - run: pip install -e ".[dev,rag,data]"
-      - run: make test-offline # 黄金法则 1：CI 也禁网（MYAGENT_TEST_NET_BLOCK=1）
+      # 覆盖率门禁在 CI 真正执行（全库核对五 低-8）：原作业只跑 make test-offline
+      # ——作业名叫 "Offline tests + coverage" 却没有 --cov，pyproject 的
+      # fail_under=78 从未在 CI 生效。coverage 目标自带 MYAGENT_TEST_NET_BLOCK=1。
+      - run: make coverage
 
   web:
     name: Web console build

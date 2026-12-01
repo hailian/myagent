@@ -686,3 +686,18 @@ async def test_route_hint_carries_user_text(settings):
     await runner.start_run(session.id, "请一步步推导 17 乘 23", wait=True)
     assert hints, "路由未被调用"
     assert hints[0].text == "请一步步推导 17 乘 23", hints[0]
+
+
+# ───────────────────────── 低-8：覆盖率门禁可执行（配置一致性） ─────────────────────────
+
+
+def test_coverage_gate_is_wired_into_ci():
+    """CI 的 test 作业必须真正跑 make coverage（fail_under=78 的唯一执行点）。"""
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parent.parent
+    ci = (repo / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "make coverage" in ci
+    makefile = (repo / "Makefile").read_text(encoding="utf-8")
+    coverage_line = next(line for line in makefile.splitlines() if "--cov" in line)
+    assert "MYAGENT_TEST_NET_BLOCK=1" in coverage_line  # coverage 目标与 test-offline 同口径禁网

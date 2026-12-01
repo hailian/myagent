@@ -42,6 +42,7 @@
 - **护栏 warn 模式与自定义规则可配置**（低-5）：`state.py` 固定 `Guardrail()` 默认构造——README 写「正则规则 + warn/block 两种模式」而 warn 从不可达，注入正则固定 5 条硬编码（对"讨论注入攻击"的正常提问误伤且无法放宽），自定义阻断规则无入口。现在 `AgentSettings` 新增 `guardrail_injection_action`（block/warn，默认 block 行为不变）、`guardrail_injection_patterns`（None=内置默认）、`guardrail_blocked_patterns`（`[{"name","pattern"}]`）并接线装配。回归测试：warn 放行注入并标注规则、自定义阻断规则命中。
 - **422 明细截断回显**（低-6）：`RequestValidationError` 处理器把 pydantic `exc.errors()` 原样放进 `details`——24001 字符的非法 content 被完整反射回响应体（实测 details 回显 24155 字符；第四轮只在 `EvalDataset.load` 一处截了 200 字，请求校验这条路径没管）。现在超长字符串 input 统一截到 200 字符并附截断标记。回归测试：超长非法输入的 422 details 总长 <2000 字符、含截断标记。
 - **复杂度路由拿到用户文本**（低-7）：循环构造 `RouteHint` 时不传 `text`，而 `routing.policy=complexity` 的 `reasoning_keywords` 只对 `hint.text` 匹配（`router.complexity_tier:205`）——该策略的推理关键词信号在真实循环里永不生效，只剩输入长度与历史轮数两个维度。现在 `_route` 把最后一条用户消息填进 `hint.text`。回归测试：捕获路由的桩断言 `hint.text == 用户消息`。
+- **覆盖率门禁在 CI 真正执行**（低-8）：CI 的 test 作业名叫 "Offline tests + coverage" 却只跑 `make test-offline`（无 `--cov`）——pyproject 的 `fail_under=78` 从未在 CI 生效，删测试/跳测试导致的覆盖率回退在 CI 不可见。现在 CI 改跑 `make coverage`，Makefile 的 coverage 目标补 `MYAGENT_TEST_NET_BLOCK=1`（与 test-offline 同口径禁网）。回归测试：配置一致性断言（ci.yml 含 make coverage、coverage 目标含禁网开关）。
 
 #### 2026-11-30 全库核对批次·第四轮
 
