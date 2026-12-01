@@ -35,13 +35,25 @@ make test                     # 全量测试（离线，无需网络）
 
 ### 控制台速览
 
-零配置离线起服务（`make run`）后浏览器打开 `http://127.0.0.1:8000`（dev key 见启动日志 stdout）。以下均为真实控制台截图（前五张由离线演示模型驱动，后三张为真实模型在线验证）：
+零配置离线起服务（`make run`）后浏览器打开 `http://127.0.0.1:8000`（dev key 见启动日志 stdout）。以下均为真实控制台截图：前三张为**真实模型在线验证**（智谱 GLM glm-5.3-flash），其余由离线演示模型驱动。
 
-**智能客服——工具调用与人工审批门**：`process_refund` 属危险级操作，run 自动停车等待人工批准（批准/拒绝/断开）；切换会话或刷新页面后，审批卡从 `run.pending_call` 持久化状态恢复，不丢失。
+**真实模型在线验证——确认后停车审批**：模型先查订单并引用政策，主动复述「退款一经办理即直接执行」要求确认（思考通道为模型真实推理输出），`process_refund` 属危险级操作，run 自动停车等待人工批准（批准/拒绝/断开）；切换会话或刷新页面后，审批卡从 `run.pending_call` 持久化状态恢复，不丢失。
+
+![真实 GLM：确认后停车审批](docs/images/console-glm-approval.png)
+
+**批准后原流恢复执行**：退款完成，回答含引用与快递提示。
+
+![真实 GLM：退款完成](docs/images/console-glm-refund-done.png)
+
+**知识库问答（严格引用）**：来源编号逐条引用、分类作答与相关追问建议，回答内容全部来自检索到的 KB 文档。
+
+![真实 GLM：知识库问答带引用](docs/images/console-glm-kbqa.png)
+
+**智能客服（离线演示模型）——工具调用与人工审批门**：同一套链路在零配置离线模式下运行（演示模型规则引擎驱动，无网络）。
 
 ![对话：退款审批停车](docs/images/console-chat-approval.png)
 
-**批准后恢复执行**：审批通过原流续跑，回答汇总工具结果与知识库政策依据。
+**审批后恢复执行（离线）**：回答汇总工具结果与知识库政策依据。
 
 ![对话：审批后完成](docs/images/console-chat-refund-done.png)
 
@@ -60,18 +72,6 @@ make test                     # 全量测试（离线，无需网络）
 **工具与模型（API 调试）**：18 个内置工具按风险分级（safe/read/write/dangerous）与审批策略一目了然；每个工具可直接填 JSON 参数调试（`POST /tools/{name}/invoke`，人工调用即视为审批），右侧为 Agent 注册表。
 
 ![工具与模型：API 调试](docs/images/console-tools.png)
-
-**真实模型（智谱 GLM glm-5.3-flash）在线验证**：配好 key 切换真实模型后，同一套链路行为——模型先查订单并引用政策，主动复述「退款一经办理即直接执行」要求确认（思考通道为模型真实推理输出）：
-
-![真实 GLM：确认后停车审批](docs/images/console-glm-approval.png)
-
-批准后原流恢复执行，退款完成（含引用与快递提示）：
-
-![真实 GLM：退款完成](docs/images/console-glm-refund-done.png)
-
-知识库问答：严格引用来源编号、逐条依据与相关追问建议（回答内容全部来自检索到的 KB 文档）：
-
-![真实 GLM：知识库问答带引用](docs/images/console-glm-kbqa.png)
 
 ### 外部系统集成
 
