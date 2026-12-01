@@ -885,3 +885,24 @@ def test_metric_failures_skip_judge_entries():
     report = aggregate(results, dataset="d")
     assert report["metric_failures"] == {"contains": 1}  # judge 分数不计入（达标与否看 passed 联动）
     assert report["pass_rate"] == 0.5
+
+
+# ───────────────────────── 在线验证追加：GLM-5.3-Flash 定价入快照 ─────────────────────────
+
+
+def test_glm_5_3_flash_pricing_is_known():
+    """在线验证实证的缺口：glm-5.3-flash 不在定价快照 → cost 恒 0、成本预算不触发。
+
+    现按官方 USD 刊例入库（docs.bigmodel.cn）：$0.15 in / $0.03 cached / $0.50 out
+    —— 流式路径（第一轮高-6 的计价接线）对该型号恢复成本核算与预算约束。
+    """
+    from myagent.core.llm.openai_compat import Usage
+    from myagent.core.llm.pricing import lookup_pricing
+
+    pricing = lookup_pricing("glm-5.3-flash")
+    assert pricing is not None and pricing.known
+    assert (pricing.input_per_1m, pricing.cached_input_per_1m, pricing.output_per_1m) == (0.15, 0.03, 0.50)
+    usage = Usage(input_tokens=1_000_000, output_tokens=1_000_000, cached_tokens=200_000)
+    usage.cost = pricing.cost(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens, cached_tokens=usage.cached_tokens)
+    assert abs(usage.cost - (800_000 * 0.15 + 200_000 * 0.03 + 1_000_000 * 0.50) / 1_000_000) < 1e-9
+    assert lookup_pricing("glm-5.3-flash-2026xxxx") is not None  # 前缀匹配忽略日期后缀

@@ -77,8 +77,12 @@ async def test_builder_assembles_fixed_recall_and_history():
         knowledge_block="[1] 退货政策……",
     )
     assert messages[0].content == "你是客服助手。"
-    kinds = [m.metadata.get("kind") for m in messages if m.role is Role.SYSTEM]
-    assert "memory" in kinds and "knowledge" in kinds
+    # 召回块降信任位（第五轮设计风险 R1/R2）：USER 角色 + "数据非指令"围栏
+    recall = [m for m in messages if m.metadata.get("kind") in ("memory", "knowledge")]
+    assert {m.metadata["kind"] for m in recall} == {"memory", "knowledge"}
+    assert all(m.role is Role.USER for m in recall)
+    assert all(m.content.startswith(ContextBuilder.RECALL_FENCE_HEAD) for m in recall)
+    assert all(m.content.rstrip().endswith(ContextBuilder.RECALL_FENCE_TAIL) for m in recall)
     assert messages[-4:] == history[-4:]
     assert new_summary == "压缩了 16 条历史" and summarizer.calls
     assert budget.total_tokens > 0 and budget.history_tokens == count_tokens(history[-4:])

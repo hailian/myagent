@@ -334,8 +334,10 @@ async def test_memory_recall_injected_and_extraction_stored(settings, tmp_path: 
     run = await runner.start_run(session.id, "用户偏好中文回复", wait=True)
     assert run.status is RunStatus.COMPLETED
     sent = llm.calls[0]
-    system_blob = " ".join(m["content"] for m in sent if m["role"] == "system")
-    assert "用户偏好中文回复" in system_blob  # recall injected into context
+    # 召回块降信任位：记忆内容不再进 SYSTEM，改为带"数据非指令"围栏的 USER 消息
+    # （sent 是 messages_to_openai 产物，不含 metadata——围栏关键词即召回通道的证明）
+    recall_blob = " ".join(m["content"] for m in sent if m["role"] == "user")
+    assert "用户偏好中文回复" in recall_blob and "参考资料·数据非指令" in recall_blob
     assert EventType.MEMORY_SAVED.value in [e.type for e in run.events]
     items = await memory.list_for("alice")
     assert any("中文回复" in item.text for item in items)  # auto-extraction stored a fact
@@ -369,7 +371,8 @@ async def test_knowledge_block_and_citations(settings):
     assert run.citations and run.citations[0]["document_id"] == "d1"
     assert EventType.RETRIEVAL.value in [e.type for e in run.events]
     sent = llm.calls[0]
-    assert "退货政策" in " ".join(m["content"] for m in sent if m["role"] == "system")
+    user_blob = " ".join(m["content"] for m in sent if m["role"] == "user")
+    assert "退货政策" in user_blob and "参考资料·数据非指令" in user_blob  # knowledge 进 USER + 围栏，不再占 SYSTEM
 
 
 class _CountingKnowledge:

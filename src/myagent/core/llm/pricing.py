@@ -55,6 +55,10 @@ DEFAULT_PRICING: dict[str, tuple[float, float, float]] = {
     "glm-4-flashx": (0.07, 0.0, 0.07),
     "glm-4-air": (0.07, 0.0, 0.07),
     "glm-4-plus": (0.70, 0.0, 0.70),
+    # GLM-5.3-Flash 官方 USD 刊例（docs.bigmodel.cn，2026-12-01 查证；人民币口径
+    # 0.8 / 0.23 / 2.8 元每百万 tokens）。在库之前 run.usage.cost 对该型号恒 0、
+    # max_cost_per_run 不触发（在线验证实测）。
+    "glm-5.3-flash": (0.15, 0.03, 0.50),
     # Alibaba Qwen (DashScope)
     "qwen-turbo": (0.30, 0.0, 0.60),
     "qwen-plus": (0.80, 0.0, 2.00),

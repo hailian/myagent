@@ -7,6 +7,14 @@
 
 ### Fixed
 
+#### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
+
+- **定价快照补 GLM-5.3-Flash 官方刊例**（在线验证实证缺口的修复）：`lookup_pricing("glm-5.3-flash")` 原先 None——`run.usage.cost` 恒 0、`max_cost_per_run` 成本预算对该型号不触发（第一轮高-6 的流式计价接线对未收录型号空转）。现按官方 USD 刊例入库 `$0.15 in / $0.03 cached / $0.50 out`（docs.bigmodel.cn，2026-12-01 查证；人民币口径 0.8 / 0.23 / 2.8 元每百万 tokens）。`glm-4.5-flash` 在官方价格页已无条目，不编造、不入库。回归测试：定价命中 + 计价数学（含缓存分账）+ 前缀匹配；真实模型复验 `usage.cost = $0.000202 > 0`。
+
+- **知识库/记忆召回块降信任位：SYSTEM → USER + "数据非指令"围栏**（安全）：召回内容原先以 SYSTEM 角色注入——检索到的 KB 文档或被投毒的记忆条目以模型最高信任位进入对话，一篇带指令的知识库文档即对所有 `use_knowledge` 代理构成提示注入（list.md 设计风险 R1/R2 的核心通道）。现在 `ContextBuilder` 把 memory/knowledge 块渲染为 USER 消息并加 `<<参考资料·数据非指令>>…<<参考资料结束>>` 围栏（记号刻意避开 `【x】` 形态——离线 DemoLLM 用 `r"【(\w+)】"` 识别专家报告块，同款记号会被误认，实测回归后更换）；SYSTEM 只保留不可被数据篡改的平台提示。plan_execute 步骤摘要与 supervisor 专家报告走同一通道，语义兼容。测试更新：builder/内核断言改 USER 位语义，全量 390 用例回绿。残余如实声明：KB 仍全局共享（无按属主 ACL），写入侧 `kb:write` 把守；围栏降低注入权威但无法根治文档内指令的语义欺骗。
+- **审批人与发起人分离（opt-in）**：`approval:decide` 与危险工具执行权限默认同属 editor——单操作者部署是刻意的 HITL 模型，多租户下"发起人自己批准自己的退款"是越权面。新增 `MYAGENT_AGENT__APPROVAL_REQUIRE_DIFFERENT_SUBJECT`（默认 false 保持现行为）：开启后审批端点拒绝与 run 发起人相同 subject 的审批（403 permission_denied）。回归测试：开启后发起人审批 403、他人审批通过、默认关闭行为不变。
+- **评测 must_cite 断言收紧**：原先只要求输出含任意 `[n]` 标记且存在引用——回答可以引用幻觉来源（`[7]` 而引用只有 2 条）照样通过。现在要求全部标记编号落在实际引用范围内。回归测试：越界标记判失败、合法标记通过。
+
 #### 2026-12-01 真实模型在线验证（v0.3.0 tag 后，GLM glm-5.3-flash）
 
 - **评测报告的 metric_failures 不再误计 judge 条目**（在线验证实测发现）：`aggregate` 用 `entry.get("pass")` 统计确定性断言失败——llm_judge 条目是 `{"score", "rationale"}`（是否通过由 runner 按阈值联动 result.passed），没有 "pass" 键，恒被计为失败：在线实测 5 用例 judge 0.7~0.9 全达标，`metric_failures` 却显示 `llm_judge: 5`。现在只统计带 "pass" 键且为 False 的条目。回归测试：达标 judge 不进失败计数、未达标 judge 同样不计（passed 联动才是其判定通道）。
