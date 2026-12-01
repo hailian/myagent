@@ -1240,7 +1240,15 @@ class AgentRunner:
             emitter.seq = max(emitter.seq, event.seq)
             emitter.events.append(event)
         staged = emitter.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while waiting for approval"})
-        await self.store.update_run(run)
+        # 终态事件随 run.events 一并落库（全库核对六 中-8）：原实现 run.events 停留在
+        # 停车时点——`GET /runs/{id}/events` 重放里永远没有 run.cancelled（实测 status
+        # 已是 cancelled 而事件末尾仍是 approval.required），断线重放通道对这条终态
+        # 永远缺最后一帧。emitter.events 此刻已含重放的全部历史 + 终态帧，整表替换。
+        run.events = list(emitter.events)
+        try:
+            await self.store.update_run(run)
+        except Exception:  # noqa: BLE001 - 存储故障不扣发终态帧（与 _persist_terminal 同口径）
+            logger.exception("failed to persist cancelled terminal state for run %s", run.id)
         await emitter.flush(staged)
         await self._clear_recovery_snapshots(run.session_id)
         self._drop_principal(run.id)

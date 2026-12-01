@@ -9,7 +9,11 @@ import asyncio
 from types import SimpleNamespace
 
 from myagent.core.agents.spec import AgentSpec
+from myagent.core.llm.fake import turn
+from myagent.core.runtime.runner import RunStatus
 from myagent.security.permissions import Principal
+
+from .test_agent_kernel import REACT_SPEC, make_kernel
 
 # ───────────────────────── 高-1：工作区目录名白名单 ─────────────────────────
 
@@ -90,3 +94,28 @@ def test_apply_assets_rejects_empty_supervisor_subagents(settings, tmp_path, cap
     sup = reg.get("supervisor")
     assert sup.subagents == ["customer_service", "kb_qa", "data_analyst", "office"]
     assert any("subagent" in r.message.lower() or "子代理" in r.message for r in caplog.records)
+
+
+# ───────────────────────── 中-8：停车取消的终态事件落 run_events ─────────────────────────
+
+
+async def test_cancel_parked_persists_terminal_event(settings):
+    """中-8：停车 run 被取消后，run.cancelled 必须出现在 run.events（重放通道可见）。"""
+    script = [
+        turn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 1.0})]),
+        turn(content="done"),
+    ]
+    runner, _ = make_kernel(script, settings, specs=[REACT_SPEC])
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款", wait=True)
+    assert run.status is RunStatus.WAITING_APPROVAL
+
+    assert await runner.request_cancel(run.id)
+    stored = await runner.get_run(run.id)
+    assert stored.status is RunStatus.CANCELLED
+    types_ = [e.type for e in stored.events]
+    assert "run.cancelled" in types_, types_
+    # seq 连续：终态帧排在停车事件（approval.required）之后
+    cancelled = next(e for e in stored.events if e.type == "run.cancelled")
+    approval = next(e for e in stored.events if e.type == "approval.required")
+    assert cancelled.seq > approval.seq

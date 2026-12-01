@@ -15,6 +15,8 @@
 
 - **supervisor 空子代理三处快速失败**（高-2）：第五轮 高-3 只堵了"子代理名不存在"——`subagents: []`（自定义 spec / 旧版热加载写入）在 `/chat` 预检（只查未知名字）放行后，`start_run` 在 create_run + 用户消息落库**之后**才经 `build_loop` 抛 `ValueError`：真实服务黑盒复现 `/chat` 200 开流后 0 事件、run 永久 `running`、`cancel` 返回 `requested:false`、日志仅一条 asyncio "Task exception was never retrieved"，3 条后会话并发槽占满。现在：①`AgentRegistry.apply_assets` 拒绝空列表并告警（保留旧值）；②`/chat` 入口预检 supervisor 至少一个子代理（422）；③`start_run` 的 `build_loop` 前置到任何持久化之前——配置错误不再留任何行。回归测试：空子代理 `start_run` 抛错不留用户消息、热加载空列表被拒绝。
 
+- **停车 run 取消的终态事件落 `run_events`**（中-8）：`_cancel_parked` 的新建 emitter 把终态帧 `stage` 后直接 `update_run(run)`——此时 `run.events` 停留在停车时点，`GET /runs/{id}/events` 重放里永远没有 `run.cancelled`（实测 status 已是 cancelled 而事件末尾仍是 `approval.required`），README 声明的断线重放通道对这条终态永远缺最后一帧；且该路径的 `update_run` 无兜底，DB 写失败时终态帧连同状态一起丢失。现在与 `_persist_terminal` 同口径：`run.events` 整表替换为 emitter 的完整序列（重放历史 + 终态帧）、写库失败只记日志不扣发终态帧。回归测试：取消停车 run 后 `run.cancelled` 在 run.events 且 seq 排在 `approval.required` 之后。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
