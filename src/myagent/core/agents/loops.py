@@ -927,6 +927,11 @@ class SupervisorLoop(BaseLoop):
                     "messages": _msgs_to_json(sub_state.messages),
                 }
                 raise
+            except (LLMBudgetExceededError, RunCancelled):
+                # 预算/取消不是"单专家失败"（全库核对五 中-6）：吞成错误报告会让
+                # run 在预算耗尽后继续整合调用并以 completed 收场——README「预算
+                # 硬约束」对 supervisor 路径失效。原样上抛终态化。
+                raise
             except Exception as exc:  # noqa: BLE001 - 单专家失败不影响整批
                 return {"agent": name, "report": f"（{name} 执行失败：{exc}）", "citations": [], "error": str(exc)}
 
@@ -1056,6 +1061,7 @@ class SupervisorLoop(BaseLoop):
         citations: list[dict[str, Any]],
         subject: str,
     ) -> Message:
+        budget.check()  # 整合前先查预算（全库核对五 中-6）：预算耗尽不得再调模型
         if not reports:
             # Nothing delegated: answer directly with a react turn.
             fallback = ReActLoop(self.services, self.spec, self.events)

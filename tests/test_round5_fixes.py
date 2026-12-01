@@ -367,3 +367,27 @@ async def test_finalize_does_not_rollback_concurrent_rename_and_archive(settings
     assert (after.title, after.archived) == ("新标题", True), (after.title, after.archived)
     assert any(m.content == "answer" for m in after.messages)  # 消息合并不受影响
     await engine.dispose()
+
+
+# ───────────────────────── 中-6：supervisor fanout 不再吞掉预算超限 ─────────────────────────
+
+
+async def test_supervisor_fanout_budget_exceeded_fails_the_run(settings):
+    """预算耗尽必须让 run 失败：fanout 吞成"错误报告" + 整合照跑 + completed 是软预算。"""
+    import json as _json
+
+    sup = AgentSpec(name="sup", mode="supervisor", subagents=["a", "b"], use_memory=False, use_knowledge=False, max_steps=1)
+    a = AgentSpec(name="a", use_memory=False, use_knowledge=False)
+    b = AgentSpec(name="b", use_memory=False, use_knowledge=False)
+    decision = _json.dumps({"fanout": [{"agent": "a", "instruction": "x"}, {"agent": "b", "instruction": "y"}]})
+    runner, llm = make_kernel(
+        [turn(content=decision), turn(content="报告A"), turn(content="报告B"), turn(content="最终答案")],
+        settings,
+        specs=[sup, a, b],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "做两件事", wait=True)
+    assert run.status is RunStatus.FAILED, (run.status, run.error)
+    assert "budget" in (run.error or "").lower(), run.error
+    # decide + 唯一跑完的子代理；整合调用不得发生（修复前 3 次且 completed）
+    assert len(llm.calls) == 2, len(llm.calls)
