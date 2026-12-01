@@ -152,7 +152,11 @@ export function KBView() {
           <input
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => event.key === "Enter" && search()}
+            onKeyDown={(event) => {
+              // 输入法组合中的 Enter 不是检索意图（中-14，与 ChatView 同口径）
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+              if (event.key === "Enter") search();
+            }}
             placeholder="试试换个说法提问，验证语义检索…"
           />
           <button className="ghost" onClick={search} disabled={!query.trim() || busy === "search"}>

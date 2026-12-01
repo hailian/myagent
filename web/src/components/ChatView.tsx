@@ -48,6 +48,10 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const runIdRef = useRef<string>("");
+  // 中-13：已成功决策的审批（"run:call"）——批准/拒绝后，同一条流仍在推事件
+  // （恢复 run 的 tool.result/message.delta、deny 决策回传），旧 pending 闭包
+  // 不得再把已决策的审批卡挂出来（复活卡点批准必 409）。
+  const handledApprovalRef = useRef<string>("");
   // 中-26：会话 id 的同步 ref——onEvent/定时器等闭包里以它为准判断"仍是当前
   // 会话"（state 闭包值在切换后会过期）。每次 setActiveId 必须同步更新此 ref。
   const activeIdRef = useRef("");
@@ -90,6 +94,9 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
         abortRef.current.abort();
         abortRef.current = null; // 置空使旧流 finally/onEvent 的 ownership 校验失效
       }
+      // 中-12：旧流已不归本组件管——runIdRef 不清则下一次 run 的 id 写不进来，
+      // 「停止」按钮会取消到上一个会话的旧 run（新 run 服务端继续跑而 UI 显示已停止）。
+      runIdRef.current = "";
       clearDecisionTimer();
       activateSession(id);
       setLive([]);
@@ -141,6 +148,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     setInput("");
     const controller = new AbortController();
     abortRef.current = controller;
+    runIdRef.current = ""; // 中-12：新流从零登记 run id（残留的旧 id 会让「停止」取消到旧 run）
     // 中-26：闭包捕获发起流时的会话 id——onEvent 写入前以 ref 里的当前值比对
     const streamSessionId = activeIdRef.current;
     const stream: ChatMessage[] = [{ role: "user", content }];  // 用户消息常驻流数组，不被事件覆盖
@@ -195,7 +203,8 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
                 card.toolOk = Boolean(data.success);
                 card.content = String(data.output || "");
               }
-            } else if (type === "approval.required") {
+            } else if (type === "approval.required" && !data.decision) {
+              // deny 决策回传（带 decision 字段）不是新的待审批事件（中-13）
               pending = {
                 runId: String(runId), toolCallId: String(data.tool_call_id),
                 tool: String(data.tool), args: JSON.stringify(data.arguments, null, 1),
@@ -213,6 +222,11 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
               setError(reason);
             } else if (type === "run.cancelled") {
               stream.push({ role: "assistant", content: "（运行已取消）" });
+            }
+            // 中-13：本 run 的审批已成功决策过——旧 pending 闭包随任何后续事件
+            // 复活卡片（点批准必 409），此处一并清掉。
+            if (pending && handledApprovalRef.current === `${pending.runId}:${pending.toolCallId}`) {
+              pending = null;
             }
             setLive([...stream]);
             if (pending) setApproval(pending);
@@ -272,7 +286,15 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
   const decide = async (decision: "approve" | "deny") => {
     if (!approval) return;
     const decidedAtSessionId = activeIdRef.current;
-    await api.approve(approval.runId, decision, approval.toolCallId).catch((err) => setError(String(err)));
+    // 中-13：决策成功即登记（run:call）——onEvent 里据此丢弃旧 pending；失败
+    // （409 已被并发决策等）保留卡片并提示，不再走 800ms 刷新。
+    try {
+      await api.approve(approval.runId, decision, approval.toolCallId);
+      handledApprovalRef.current = `${approval.runId}:${approval.toolCallId}`;
+    } catch (err) {
+      setError(String(err));
+      return;
+    }
     // Resumed events arrive on the original stream (still open); keep the UI live
     // by refreshing the transcript shortly after the model finishes.
     // 中-26：定时器 id 存 ref——切换会话/卸载时 clearTimeout；回调执行前
@@ -338,6 +360,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     // 重新打开会话时经 pending_call 恢复审批卡。
     abortRef.current?.abort();
     abortRef.current = null;
+    runIdRef.current = ""; // 中-12：旧 run 已不在本组件的可停止范围内
     setApproval(null);
     setBusy(false);
   };
@@ -506,6 +529,9 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
             placeholder="输入内容，Enter 发送（Shift+Enter 换行）"
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={(event) => {
+              // 输入法组合中的 Enter（选词确认）不是发送意图（中-14）：Firefox/Safari
+              // 选词回车冒泡为 key==="Enter"，直接发送会把拼音半成品发出去。
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
                 send();

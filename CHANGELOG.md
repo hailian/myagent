@@ -45,6 +45,8 @@
 
 - **跨源重定向剥离 API 认证头**（中-11，五 中-4 残余）：固定三元组 `authorization/cookie/proxy-authorization` 漏掉了最常见的 API 认证头——实测 A 源 302 → B 源（另一端口）收到完整 `X-Api-Key: SECRET-APIKEY` 与 `X-Auth-Token: SECRET-XAUTH`。改为按名称模式剥离（authorization/cookie/proxy-/token/secret/credential/api-key/auth/signature/session），凭据语义的头宁枉勿纵，普通自定义头（X-Request-Id）不受影响。回归测试：双回环靶机下跨源 302 后 X-Api-Key/X-Auth-Token 不转发、X-Request-Id 照常（五 中-4 原测试继续通过）。
 
+- **对话页交互三处**（中-12/13/14，同文件簇一并提交，vitest 54→58）：①**「停止」取消到旧 run**（中-12）——`runIdRef` 只在为空时写入、只在流仍持槽位时清空；流式进行中切会话/点「断开」后 `abortRef` 被置空、旧流 finally 跳过清理、`send` 起始也不重置，下一次 run 的 id 写不进 ref，「停止」把请求打到**上一个会话的旧 run**（组件测试实测取消 `/runs/run_A` 而当前是 run_B，新 run 服务端继续跑而 UI 显示已停止）。现在切会话、断开、send 起始三处同步清空 `runIdRef`。②**审批卡复活**（中-13）——`pending` 是流级闭包变量、命中 `approval.required` 即赋值且从不清空，之后每帧 `if (pending) setApproval(pending)`：批准后 800ms 定时器清掉的卡在同一条流的下一帧立即重现（再点批准必 409）；服务端 deny 决策还复用 `approval.required` 事件回传（`tool=None`），前端把 `{'tool': None, 'args': null}` 渲染成「执行 None」的卡。现在：决策成功即登记 `run:call`（onEvent 据此丢弃旧 pending；失败保留卡片并提示）；带 `decision` 的事件不再建卡。③**输入法组合中的 Enter 发送拼音半成品**（中-14）——ChatView/KBView 的 keydown 只判 `key==="Enter"`，Firefox/Safari 选词确认的回车冒泡为 Enter 直接发送（Chrome 发 `Process` 不受影响）。现在 `isComposing || keyCode===229` 直接 return。回归测试：新增 `chatViewFlow.test.tsx` 4 例（fetch 全打桩：停止取消当前 run / 批准后不复活 / deny 回传不建卡 / IME Enter 不发送且普通 Enter 正常）。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
