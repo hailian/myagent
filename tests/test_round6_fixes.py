@@ -685,3 +685,65 @@ async def test_cache_hit_carries_citations_and_kb_change_invalidates(settings):
     r3 = await runner.start_run(s3.id, "退货政策是什么？", wait=True)
     assert kb_calls == 2, f"失效后应重新检索（检索次数={kb_calls}）"
     assert "30 天" in r3.output
+
+
+# ───────────────────────── 中-10：上下文溢出不重试、不进熔断 ─────────────────────────
+
+
+class _CountingLLM:
+    """恒抛指定异常的 LLM 桩，统计被真正请求的次数。"""
+
+    kind = "stub"
+
+    def __init__(self, model: str, exc_factory):
+        self.model = model
+        self.name = model
+        self.exc_factory = exc_factory
+        self.calls = 0
+        self.capabilities = {"tools"}
+        self.pricing = None
+        self.context_window = 128_000
+        self.max_output_tokens = 4096
+        self.default_params = None
+        self.provider = "stub"
+
+    @property
+    def id(self):
+        return f"{self.kind}:{self.model}"
+
+    async def chat(self, messages, params=None):
+        self.calls += 1
+        raise self.exc_factory()
+
+    async def stream(self, messages, params=None):
+        self.calls += 1
+        raise self.exc_factory()
+        yield  # pragma: no cover - 使其成为 async generator
+
+
+async def test_context_overflow_no_retry_no_breaker(settings):
+    """中-10：超长请求在当前模型内只请求 1 次（原 3 次）、不进熔断（原 2 条消息
+    即熔断主模型 60s）；fallback 语义保留。"""
+    import contextlib
+
+    from myagent.core.llm.resilient import ResilientLLM
+    from myagent.errors import LLMContextLengthError
+
+    def overflow():
+        return LLMContextLengthError("maximum context length exceeded")
+
+    primary = _CountingLLM("big-model", overflow)
+    fallback = _CountingLLM("bigger-model", overflow)
+    llm = ResilientLLM(primary, fallbacks=[fallback], retry=None)  # type: ignore[arg-type]
+
+    from myagent.core.types import Message, Role
+
+    msgs = [Message(role=Role.USER, content="长文本" * 10000)]
+    for _ in range(3):  # 原实现：3 次调用后主模型熔断
+        with contextlib.suppress(LLMContextLengthError):
+            await llm.chat(msgs)
+    assert primary.calls == 3 and fallback.calls == 3, (primary.calls, fallback.calls)  # 每次请求各 1 次
+    from myagent.core.llm.resilient import _breaker_for
+
+    assert _breaker_for(primary).state == "closed", "确定性失败不得进熔断"
+    assert _breaker_for(fallback).state == "closed"

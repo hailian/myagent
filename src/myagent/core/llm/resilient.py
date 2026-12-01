@@ -25,7 +25,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ...errors import LLMError
+from ...errors import LLMContextLengthError, LLMError, LLMUnsupportedParamError
 from ..events import EventType
 from ..types import Message, Usage
 from .base import BaseLLM, ChatParams, LLMChunk, LLMResponse, StreamAccumulator
@@ -71,8 +71,22 @@ def _transport_error_types() -> tuple[type[BaseException], ...]:
 _TRANSPORT_ERRORS = _transport_error_types()
 
 
+def is_deterministic_failure(exc: BaseException) -> bool:
+    """确定性失败（全库核对六 中-10）：请求本身有问题——超上下文、不支持的参数。
+
+    同一请求原样重试必然再失败（`LLMContextLengthError.retryable=True` 的语义是
+    「调用方压缩后可重试」，而韧性层只会原样重发）；把它计入熔断更糟——单个用户
+    连发两条超长消息就让主模型熔断 60s、全站流量被切到 fallback（实测）。换模型
+    （更大上下文/不同参数集）仍可能成功，故 fallback 语义保留，仅当前模型内不
+    重试、不计熔断。
+    """
+    return isinstance(exc, LLMContextLengthError | LLMUnsupportedParamError)
+
+
 def is_retryable(exc: BaseException) -> bool:
     if isinstance(exc, asyncio.CancelledError):
+        return False
+    if is_deterministic_failure(exc):
         return False
     if isinstance(exc, LLMError):
         return exc.retryable
@@ -239,7 +253,8 @@ class ResilientLLM(BaseLLM):
                     raise
                 except Exception as exc:  # noqa: BLE001 - normalized below
                     last_error = exc
-                    breaker.record_failure()
+                    if not is_deterministic_failure(exc):  # 确定性失败不进熔断（中-10）
+                        breaker.record_failure()
                     self._record(llm, "error", started)
                     retryable = is_retryable(exc)
                     await self._notify(
@@ -317,7 +332,8 @@ class ResilientLLM(BaseLLM):
                     raise
                 except Exception as exc:  # noqa: BLE001 - normalized below
                     last_error = exc
-                    breaker.record_failure()
+                    if not is_deterministic_failure(exc):  # 确定性失败不进熔断（中-10）
+                        breaker.record_failure()
                     self._record(llm, "error", started)
                     await agen.aclose()
                     if not is_retryable(exc) or attempt >= attempts:
