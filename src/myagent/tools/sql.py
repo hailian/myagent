@@ -82,6 +82,15 @@ class _QueryThread(threading.Thread):
             conn.execute("PRAGMA query_only = ON")
             if _ALLOWED_ACTIONS:
                 conn.set_authorizer(_authorizer)
+            # 单值长度上限（全库核对六 中-5）：hex(zeroblob(150MB)) 一行让 API 进程
+            # 峰值内存 32→1034MB——fetchmany 不约束行内字节数，4096 字符的单元格
+            # 截断发生在整值物化**之后**。连接级 SQLITE_LIMIT_LENGTH 让巨值在
+            # SQLite 层即报错，物化有硬上界（1MB，远超 4096 截断口径，合法单元格
+            # 不受影响）。
+            try:
+                conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
+            except (AttributeError, sqlite3.Error):  # pragma: no cover - 旧版 sqlite3 无 setlimit
+                pass
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(_limit(self.sql, self.max_rows + 1))
             rows = cursor.fetchmany(self.max_rows + 1)

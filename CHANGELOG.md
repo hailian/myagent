@@ -33,6 +33,8 @@
 
 - **沙箱输出读侧上限**（中-4）：`run_python` 用 `communicate()` 无上限地读完整个管道，stdout/stderr 截断发生在**全量物化之后**——实测子进程 1.9s 写 300MB stdout，API 进程峰值内存 40→899MB；模型代码一行 `while True: sys.stdout.write(...)` 即可 OOM 服务进程。现在双读线程各自累计、超过 4MB 上限即停止读取并主动杀进程收场（与墙钟超时同一收场路径；正常输出行为不变，截断语义仍在 python_execute 的 truncate_text）。回归测试：300MB stdout 的读取有界（<5MB）、有界时间内返回，正常输出不受影响。
 
+- **只读 SQL 单值物化上限**（中-5）：`fetchmany` 把整行取回后 `_jsonable` 才做 4096 字符截断——`hex(zeroblob(150MB))` 一行让 API 进程峰值内存 32→1034MB（连接未设 `SQLITE_LIMIT_LENGTH`，默认 1GB）。现在连接级 `setlimit(SQLITE_LIMIT_LENGTH, 1MB)`：巨值在 SQLite 层即报 `string or blob too big`（DataError），物化有硬上界；1MB 远超 4096 截断口径，合法单元格不受影响。回归测试：巨值查询快速报错且 RSS 增长有界、正常查询行为不变。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。

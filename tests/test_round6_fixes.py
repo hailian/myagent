@@ -515,3 +515,37 @@ def test_sandbox_output_bounded_before_materialization(tmp_path):
     # 正常输出不受影响
     ok = sandbox.run_python("print('fine')", ws, timeout=30)
     assert ok["stdout"].strip() == "fine" and ok["exit_code"] == 0
+
+
+# ───────────────────────── 中-5：只读 SQL 单值物化上限 ─────────────────────────
+
+
+def test_sql_single_huge_cell_rejected_at_sqlite_layer(tmp_path):
+    """中-5：hex(zeroblob(150MB)) 在 SQLite 层即报错——不再整值物化进 Python（修复前
+    峰值 RSS 32→1034MB 后才截断到 4131 字符）。"""
+    import resource
+    import sqlite3
+    import time
+
+    from myagent.tools import sql
+
+    db = tmp_path / "probe.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+    conn.execute("INSERT INTO t VALUES (1,'x')")
+    conn.commit()
+    conn.close()
+
+    base = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+    t0 = time.monotonic()
+    with pytest.raises(sqlite3.DatabaseError) as exc_info:  # DataError/OperationalError 同属 DatabaseError
+        sql.run_readonly_query(db, "SELECT hex(zeroblob(150000000)) AS h FROM t", max_rows=50, timeout=10.0)
+    elapsed = time.monotonic() - t0
+    assert "too big" in str(exc_info.value).lower()
+    assert elapsed < 5, f"巨值查询耗时 {elapsed:.1f}s"
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+    assert peak - base < 200, f"物化峰值增长 {peak - base}MB"
+
+    # 正常查询不受影响（小值 < 1MB 限制、4096 截断语义不变）
+    result = sql.run_readonly_query(db, "SELECT v FROM t", max_rows=10, timeout=5.0)
+    assert result["rows"] == [["x"]]
