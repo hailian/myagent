@@ -491,3 +491,27 @@ def test_docx_decompression_bomb_rejected(tmp_path, monkeypatch):
                                  "<w:body><w:p><w:r><w:t>正常说明书内容</w:t></w:r></w:p></w:body></w:document>"))
     text, _ = parsers._parse_docx(small)
     assert "正常说明书内容" in text
+
+
+# ───────────────────────── 中-4：沙箱输出读侧上限 ─────────────────────────
+
+
+def test_sandbox_output_bounded_before_materialization(tmp_path):
+    """中-4：子进程写 300MB stdout——父进程读取有界（<5MB）、有界时间内返回，
+    而不是全量物化后再截断（修复前峰值 RSS +859MB）。"""
+    import time
+
+    from myagent.tools import sandbox
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    code = "chunk = 'x' * 1000000\nfor _ in range(300):\n    sys.stdout.write(chunk)\n"
+    t0 = time.monotonic()
+    result = sandbox.run_python(code, ws, timeout=60)
+    wall = time.monotonic() - t0
+    assert len(result["stdout"]) <= sandbox._MAX_PIPE_BYTES + 100_000, len(result["stdout"])
+    assert wall < 45, f"run_python took {wall:.1f}s"
+    assert "capture limit" in result["stderr"] or result["exit_code"] != 0
+    # 正常输出不受影响
+    ok = sandbox.run_python("print('fine')", ws, timeout=30)
+    assert ok["stdout"].strip() == "fine" and ok["exit_code"] == 0

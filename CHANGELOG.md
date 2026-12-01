@@ -31,6 +31,8 @@
 
 - **DOCX 解压放大上限**（中-18）：上传接口的 20MB 限制按**压缩后**字节计——高压缩比的 `word/document.xml` 解压放大后被 python-docx 全量物化再截断（实测 0.28MB 压缩 → ~240MB XML，耗时 17.5s、峰值内存 +211MB；同压缩比 20MB 上限内可造 ~17GB XML）。现在解析前用 zip 条目的 `file_size` 廉价预检未压缩总量（默认 64MB，`_MAX_DOCX_UNCOMPRESSED`），超限抛可操作的 RetrievalError。回归测试：收紧上限下高压缩 docx 在物化前被拒、正常小文档不受影响。
 
+- **沙箱输出读侧上限**（中-4）：`run_python` 用 `communicate()` 无上限地读完整个管道，stdout/stderr 截断发生在**全量物化之后**——实测子进程 1.9s 写 300MB stdout，API 进程峰值内存 40→899MB；模型代码一行 `while True: sys.stdout.write(...)` 即可 OOM 服务进程。现在双读线程各自累计、超过 4MB 上限即停止读取并主动杀进程收场（与墙钟超时同一收场路径；正常输出行为不变，截断语义仍在 python_execute 的 truncate_text）。回归测试：300MB stdout 的读取有界（<5MB）、有界时间内返回，正常输出不受影响。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。

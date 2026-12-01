@@ -30,6 +30,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 from ..core.tools.base import Artifact, RiskLevel, ToolAnnotations, ToolContext, ToolResult, tool
@@ -150,6 +152,25 @@ def _kill_tree(process: subprocess.Popen) -> None:
             os.kill(pid, signal.SIGKILL)
     with contextlib.suppress(ProcessLookupError):
         os.killpg(process.pid, signal.SIGKILL)
+
+
+# 沙箱输出读侧上限（全库核对六 中-4）：单流累计超过即杀进程收场。
+# 截断语义在 python_execute 的 truncate_text 保持不变——这里只保证**物化前**有界。
+_MAX_PIPE_BYTES = 4 * 1024 * 1024
+
+
+def _read_bounded(stream, sink: list, overflow: threading.Event) -> None:
+    """Read a pipe into ``sink`` until EOF or the byte cap; set ``overflow`` past the cap."""
+    total = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            return
+        total += len(chunk)
+        sink.append(chunk)
+        if total > _MAX_PIPE_BYTES:
+            overflow.set()
+            return  # 停止读取；调用方杀进程，写满的管道让子进程 write 收场
 
 
 _UNSHARE_PATH: str | None | bool = None  # None=未探测；False=不可用；str=可执行文件路径
@@ -455,22 +476,52 @@ def run_python(
         script.unlink(missing_ok=True)
         raise
     try:
-        out, err = process.communicate(timeout=timeout + 5)
-    except subprocess.TimeoutExpired:
-        _kill_tree(process)
-        try:
-            out, err = process.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            # setsid 孙进程仍持有管道（继承 fd）：关闭本端读端并放弃读取，
-            # 保证 run_python 有界返回（审计 P1-3：原第二次 communicate()
-            # 无超时，会被拖到孙进程自愿退出）。
-            for stream in (process.stdout, process.stderr):
+        # 读侧字节上限（全库核对六 中-4）：communicate() 无上限地读完整个管道，
+        # stdout 300MB 的模型代码让 API 进程峰值内存 +859MB，截断发生在物化之后。
+        # 两个读线程各自累计，超过上限即置位并停止读取；由外层杀进程收场
+        # （写满的管道读端停止后子进程 write 阻塞/收到 EPIPE）。
+        overflow = threading.Event()
+        out_parts: list[str] = []
+        err_parts: list[str] = []
+        readers = [
+            threading.Thread(target=_read_bounded, args=(process.stdout, out_parts, overflow), daemon=True),
+            threading.Thread(target=_read_bounded, args=(process.stderr, err_parts, overflow), daemon=True),
+        ]
+        for reader_thread in readers:
+            reader_thread.start()
+        # 三种收场：正常退出 / 读侧溢出 / 墙钟到期——溢出时子进程多半阻塞在
+        # write 上（读端已停止），必须主动杀而不能等它退出（实测干等满 timeout）。
+        deadline = time.monotonic() + timeout + 5
+        timed_out = False
+        while True:
+            if process.poll() is not None:
+                break
+            if overflow.is_set():
+                _kill_tree(process)
                 with contextlib.suppress(Exception):
-                    stream.close()
-            out, err = "", ""
+                    process.wait(timeout=5)
+                limit_mb = _MAX_PIPE_BYTES // 1024 // 1024
+                err_parts.append(f"\n[myagent] output exceeded the capture limit ({limit_mb}MB); terminated")
+                break
+            if time.monotonic() > deadline:
+                _kill_tree(process)
+                with contextlib.suppress(Exception):
+                    process.wait(timeout=5)
+                timed_out = True
+                err_parts.append(f"\n[myagent] execution timed out after {timeout}s")
+                break
+            time.sleep(0.05)
+        # setsid 孙进程仍持有管道（继承 fd）：关闭本端读端并放弃读取，保证有界返回
+        for stream in (process.stdout, process.stderr):
+            with contextlib.suppress(Exception):
+                stream.close()
+        for reader_thread in readers:
+            reader_thread.join(timeout=5)
+        out, err = "".join(out_parts), "".join(err_parts)
+        if timed_out:
+            # 与原 communicate(timeout) 语义一致：墙钟到期也要等子进程树收净
             with contextlib.suppress(Exception):
                 process.wait(timeout=5)
-        err += f"\n[myagent] execution timed out after {timeout}s"
     finally:
         script.unlink(missing_ok=True)
     # RLIMIT_CPU may kill a compute-bound child before the wall clock does.
