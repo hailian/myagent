@@ -57,6 +57,13 @@ async def _live_server(settings):
     import uvicorn
 
     app = create_app(settings)
+    # 知识链路换 FakeEmbedder（黄金法则 1）：真实 fastembed 权重是可选依赖且缓存
+    # 目录在 tmp data_dir——禁网（make test-offline / coverage）下冷缓存加载即
+    # EmbeddingError 503（make coverage 实测），有网时则静默联网下载。嵌入语义由
+    # test_rag 专测；这里只验证 API 层的入库/检索/删除行为。
+    from .fake_embedder import FakeEmbedder
+
+    app.state.platform.services.knowledge.embedder = FakeEmbedder()
     await startup(app.state.platform)
     config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error", lifespan="off")
     server = uvicorn.Server(config)
