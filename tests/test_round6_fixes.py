@@ -585,3 +585,50 @@ async def test_clean_workspace_evicts_by_idle_time_not_rank(tmp_path):
 
     # 0 = 关闭清理
     assert sandbox.clean_workspace(base, max_age_hours=0) == 0
+
+
+# ───────────────────────── 中-7：root_path 子路径部署下中间件仍生效 ─────────────────────────
+
+
+def _api_settings(tmp_path, *, api_key):
+    from myagent.config import ApiKeySpec, Settings
+
+    settings = Settings(
+        environment="test",
+        data_dir=tmp_path / "data",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 't.db'}",
+        _env_file=None,
+    )
+    settings.auth.api_keys = {"admin": ApiKeySpec(key=api_key, subject="admin", roles=["admin"])}
+    settings.cache.enabled = False
+    settings.ensure_dirs()
+    return settings
+
+
+def _build_app(settings):
+    from myagent.server.app import create_app
+
+    app = create_app(settings)
+    return app, app.state.platform
+
+
+def test_middlewares_honor_root_path(tmp_path):
+    """中-7：root_path=/pfx 部署下，未认证 /pfx/metrics 必须 401、/pfx/api/v1/* 必须消耗限流桶。"""
+    keyring = {"k": "x" * 24}
+    settings = _api_settings(tmp_path, api_key=keyring["k"])
+    app, state = _build_app(settings)
+    from fastapi.testclient import TestClient
+
+    with TestClient(app, root_path="/pfx") as client:
+        r = client.get("/pfx/metrics")  # 未认证
+        assert r.status_code == 401, f"子路径部署下运维门卫失效：{r.status_code}"
+        r = client.get("/pfx/openapi.json")
+        assert r.status_code == 401
+        r = client.get("/pfx/docs/oauth2-redirect")
+        assert r.status_code == 401, "Swagger 家族路径也必须进门卫"
+        # 限流桶：一次带 key 的 API 请求必须入桶
+        before = state.rate_limiter.snapshot()
+        r = client.get("/pfx/api/v1/agents", headers={"X-API-Key": keyring["k"]})
+        assert r.status_code == 200
+        after = state.rate_limiter.snapshot()
+        assert after["general_subjects"] >= before["general_subjects"] + 1, f"限流未入桶：{before} → {after}"

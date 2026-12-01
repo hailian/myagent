@@ -175,7 +175,12 @@ class RateLimitASGIMiddleware:
         self.api_prefix = api_prefix
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
-        if scope["type"] != "http" or not scope["path"].startswith(self.api_prefix):
+        # 剥掉 root_path 前缀后再匹配（全库核对六 中-7）：子路径部署下 scope["path"]
+        # 是 /pfx/api/v1/...，不剥则整个 API 面不消耗任何限流桶。
+        from .ops_gate import _route_path
+
+        route_path = _route_path(scope)
+        if scope["type"] != "http" or not route_path.startswith(self.api_prefix):
             await self.app(scope, receive, send)
             return
         headers = {name.decode("latin-1").lower(): value.decode("latin-1") for name, value in scope.get("headers", [])}
@@ -208,7 +213,7 @@ class RateLimitASGIMiddleware:
             return
         try:
             await self.limiter.check_general(principal.subject)
-            if scope["path"].endswith("/chat"):
+            if route_path.endswith("/chat"):
                 await self.limiter.check_chat(principal.subject)
         except RateLimitedError as exc:
             await reject(exc)

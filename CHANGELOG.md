@@ -37,6 +37,8 @@
 
 - **工作区清理改空闲时长淘汰**（中-6）：`clean_workspace` 按目录 mtime 淘汰"最旧的 50 个"——viewer 只需 `list_dir`（`tool:invoke:read`）刷出 51 个新会话目录，即可把活跃会话的工作区挤进淘汰区（实测受害会话的 `report.pdf` 被删除、随后读取 FileNotFoundError；目录 mtime 只在增删条目时变化，长期覆盖写文件的活跃会话反而更"旧"）。改为空闲时长淘汰：目录 mtime 早于保留期（`MYAGENT_TOOLS__SANDBOX_WORKSPACE_RETENTION_HOURS`，默认 24h，0 关闭）才删——`python_execute` 每次执行都在工作区创建/删除运行脚本，活跃会话天然新鲜。回归测试：51 目录挤出攻击下受害工作区完好、过期目录被清、0 关闭路径。
 
+- **root_path 子路径部署下门卫与限流失效**（中-7）：`OpsAuthGateMiddleware` 用 `scope["path"]` 精确匹配、限流中间件用它做 `startswith(api_prefix)`——都不剥 `root_path`，而 Starlette 路由层会剥：`uvicorn --root-path /pfx` + 不剥前缀的反代下，未认证 `/pfx/metrics`、`/pfx/openapi.json`、`/pfx/docs` 全部 200（21KB API schema 匿名可读），带 key 的 `/pfx/api/v1/*` 不消耗任何限流桶（实测）。现在两个纯 ASGI 中间件统一经 `_route_path`（剥 root_path，旧版 Starlette 的不含前缀形态不受影响）。顺带：`/docs/oauth2-redirect` 与 `/docs/`、`/redoc/` 家族路径纳入门卫（原先仅四个精确路径，Swagger 重定向页匿名可达）。回归测试：TestClient(root_path="/pfx") 下运维端点 401、API 请求入限流桶、oauth2-redirect 401。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
