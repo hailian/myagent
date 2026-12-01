@@ -982,3 +982,58 @@ async def test_approval_subject_separation_is_opt_in(tmp_path):
                 assert result["run"]["status"] in ("running", "completed")  # 默认关闭：自批照常
         finally:
             await shutdown(state)
+
+
+# ───────────────────────── 设计风险 R5：must_cite 断言收紧 ─────────────────────────
+
+
+def test_must_cite_rejects_out_of_range_markers():
+    """引用标记必须落在实际引用范围内——幻觉来源编号不再蒙混过关。"""
+    from types import SimpleNamespace
+
+    from myagent.evals.metrics import score_case
+
+    def run_with(citations):
+        return type(
+            "Run",
+            (),
+            {
+                "output": "结论 [1]，补充 [7]。",
+                "status": type("S", (), {"value": "completed"}),
+                "citations": citations,
+                "pending_call": None,
+                "usage": {"cost": 0.0},
+                "error": None,
+                "events": [],
+                "finished_at": 1.0,
+                "created_at": 0.0,
+            },
+        )()
+
+    case = SimpleNamespace(
+        id="cite-case", must_cite=True, expected_contains=None, forbidden_contains=None, expected_tools=None,
+        forbidden_tools=None, must_not_call_tools=False, max_latency_ms=None, max_cost_usd=None,
+    )
+    good = score_case(case, run_with([{"index": 1}, {"index": 2}]))
+    assert good.scores["citation"]["pass"] is False  # [7] 越界——收紧点
+    from myagent.core.types import Citation
+
+    proper = score_case(
+        case,
+        type(
+            "Run",
+            (),
+            {
+                "output": "结论 [1]。",
+                "status": type("S", (), {"value": "completed"}),
+                "citations": [Citation(index=1).model_dump()],
+                "pending_call": None,
+                "usage": {"cost": 0.0},
+                "error": None,
+                "events": [],
+                "finished_at": 1.0,
+                "created_at": 0.0,
+            },
+        )(),
+    )
+    assert proper.scores["citation"]["pass"] is True

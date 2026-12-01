@@ -76,8 +76,12 @@ def score_case(case: Any, run: Any) -> CaseResult:
     if case.must_cite:
         import re
 
-        has_marker = bool(re.search(r"\[\d+\]", output)) and len(run.citations) > 0
-        scores["citation"] = {"pass": has_marker, "citations": run.citations}
+        # 断言收紧（第五轮设计风险 R5）：只查"有 [n] 标记 + 存在引用"时，回答可以
+        # 引用幻觉来源（标记 [7] 而引用仅 2 条）照样通过。现在要求全部标记编号
+        # 落在实际引用范围内。
+        markers = {int(m) for m in re.findall(r"\[(\d+)\]", output)}
+        has_marker = bool(markers) and markers <= set(range(1, len(run.citations) + 1))
+        scores["citation"] = {"pass": has_marker, "citations": run.citations, "markers": sorted(markers)}
     if case.max_latency_ms is not None:
         # 用 run 的墙钟耗时（Usage 没有 latency 字段，原实现恒取 0 导致
         # 预算断言永远通过——审计 P2）
