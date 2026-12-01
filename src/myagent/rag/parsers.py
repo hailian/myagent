@@ -18,6 +18,22 @@ logger = logging.getLogger(__name__)
 
 MAX_DOCUMENT_CHARS = 2_000_000  # ~500K tokens; bigger files should be split upstream
 
+# DOCX 解压后总量上限（全库核对六 中-18）：上传接口的 20MB 限制按**压缩后**字节
+# 计——高压缩比的 document.xml（实测 0.28MB 压缩 → ~240MB XML）解压放大后被
+# python-docx 全量物化，20MB 上限内可造出 ~17GB 的 XML 把 API 进程打爆。zip 条目
+# 的未压缩大小在解析前即可廉价读取，超限直接拒绝并给可操作的指引。
+_MAX_DOCX_UNCOMPRESSED = 64 * 1024 * 1024
+
+
+def _docx_uncompressed_size(path: Path) -> int:
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return int(sum(info.file_size for info in archive.infolist()))
+    except zipfile.BadZipFile as exc:
+        raise RetrievalError(f"cannot read DOCX '{path.name}': {exc}") from exc
+
 _MARKDOWN_NOISE = re.compile(r"<[^>]+>|\{[^}]{0,80}\}")
 
 
@@ -154,6 +170,13 @@ def _parse_docx(path: Path) -> tuple[str, list[tuple[int, int, int]] | None]:
         import docx  # python-docx
     except ImportError as exc:  # pragma: no cover
         raise RetrievalError("DOCX support requires the 'rag' extra: pip install 'myagent[rag]'") from exc
+    uncompressed = _docx_uncompressed_size(path)
+    if uncompressed > _MAX_DOCX_UNCOMPRESSED:
+        limit_mb = _MAX_DOCX_UNCOMPRESSED // 1024 // 1024
+        raise RetrievalError(
+            f"DOCX '{path.name}' 解压后约 {uncompressed / 1024 / 1024:.0f}MB，超过 {limit_mb}MB 上限"
+            "（高压缩比文件可解压放大数百倍）；请拆分后分别上传"
+        )
     try:
         document = docx.Document(str(path))
     except Exception as exc:  # noqa: BLE001 - 损坏/非 zip 文件：用户输入错误 → 领域异常而非裸 500（全库核对四 低-23，与 PDF 路径同口径）

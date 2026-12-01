@@ -439,3 +439,55 @@ async def test_read_file_toctou_race_closed(tmp_path):
         stop.set()
         t.join(timeout=2)
     assert leaked == 0, f"TOCTOU 竞态读到宿主文件 {leaked} 次"
+
+
+# ───────────────────────── 中-18：DOCX 解压放大上限 ─────────────────────────
+
+
+def _make_docx(document_xml: str) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/word/document.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+        )
+        z.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="word/document.xml"/></Relationships>',
+        )
+        z.writestr("word/document.xml", document_xml)
+    return buf.getvalue()
+
+
+def test_docx_decompression_bomb_rejected(tmp_path, monkeypatch):
+    """中-18：解压后超过上限的 DOCX 在 python-docx 物化**之前**被拒（领域异常）。"""
+    from myagent.errors import RetrievalError
+    from myagent.rag import parsers
+
+    payload = _make_docx('<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                         + ("<w:p><w:r><w:t>" + "甲" * 4000 + "</w:t></w:r></w:p>") * 100
+                         + "</w:document>")
+    path = tmp_path / "bomb.docx"
+    path.write_bytes(payload)
+    assert path.stat().st_size < 100_000, "测试前置：压缩后必须远小于上传上限"
+
+    monkeypatch.setattr(parsers, "_MAX_DOCX_UNCOMPRESSED", 1024)  # 收紧上限模拟炸弹
+    with pytest.raises(RetrievalError) as exc_info:
+        parsers._parse_docx(path)
+    assert "拆分" in str(exc_info.value)
+
+    # 正常小文件不受影响（默认上限）
+    small = tmp_path / "ok.docx"
+    small.write_bytes(_make_docx('<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                                 "<w:body><w:p><w:r><w:t>正常说明书内容</w:t></w:r></w:p></w:body></w:document>"))
+    text, _ = parsers._parse_docx(small)
+    assert "正常说明书内容" in text

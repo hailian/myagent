@@ -29,6 +29,8 @@
 
 - **文件工具 open 后按 fd 复核包含性**（中-17）：`resolve_in_sandbox` 的 resolve() 检查与 `open()` 之间存在 TOCTOU——工作区对沙箱是 rw bind 挂载，`python_execute` 的代码可在两步之间把路径分量换成指向宿主的符号链接（实测 4000 次并发换链读到 20 次 `/etc/hostname`，editor 同时直调 python_execute 与 read_file 即可读到服务用户可读的任意宿主文件）。现在 `read_file`/`write_file`/`list_dir` 全部改为 fd 化访问：`os.open` 后经 `/proc/self/fd/N` 复核实际打开对象的包含性——fd 指向的是打开瞬间的 inode，open 之后换链只影响路径名；复核失败的 fd 立即关闭并抛 PermissionError。回归测试：符号链接逃逸被拒（确定性）+ 1200 次并发换链零泄漏（修复前同口径实测命中）。
 
+- **DOCX 解压放大上限**（中-18）：上传接口的 20MB 限制按**压缩后**字节计——高压缩比的 `word/document.xml` 解压放大后被 python-docx 全量物化再截断（实测 0.28MB 压缩 → ~240MB XML，耗时 17.5s、峰值内存 +211MB；同压缩比 20MB 上限内可造 ~17GB XML）。现在解析前用 zip 条目的 `file_size` 廉价预检未压缩总量（默认 64MB，`_MAX_DOCX_UNCOMPRESSED`），超限抛可操作的 RetrievalError。回归测试：收紧上限下高压缩 docx 在物化前被拒、正常小文档不受影响。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
