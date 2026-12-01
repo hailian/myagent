@@ -131,7 +131,6 @@ class EmbeddingSettings(BaseModel):
     model: str = "text-embedding-3-small"
     api_key: str | None = None
     base_url: str | None = None
-    dim: int = 256  # 预留：显式维度覆盖（当前由模型探测）
     batch_size: int = 64
     cache_size: int = 10_000
 

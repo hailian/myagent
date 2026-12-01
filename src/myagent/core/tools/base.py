@@ -9,7 +9,6 @@ run, which keeps authorization out of individual tools.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import time
 from abc import ABC, abstractmethod
@@ -243,8 +242,6 @@ def tool(
     return wrap(fn) if fn is not None else wrap
 
 
-ToolCallListener = Callable[[dict[str, Any]], None]
-
 # Failure classes → (audit status, whether the message is safe to show the model as-is)
 _STRICT_ERRORS: dict[str, type[Exception]] = {
     "denied": ToolPermissionDeniedError,
@@ -259,12 +256,12 @@ class ToolRegistry:
         *,
         approval_policy: str = "dangerous",  # never | dangerous | write_and_dangerous
         hide_unauthorized: bool = True,
-        listener: ToolCallListener | None = None,
         metrics: Any | None = None,
     ) -> None:
         self.approval_policy = approval_policy
         self.hide_unauthorized = hide_unauthorized
-        self.listener = listener
+        # 工具调用审计不走 listener（全库核对五 死代码清理：定义后全仓无传参方，
+        # 生产审计经 runner._attach_audit 订阅 TOOL_RESULT 事件落库）
         self.metrics = metrics
         self._tools: dict[str, BaseTool] = {}
 
@@ -437,10 +434,6 @@ class ToolRegistry:
             labels = {"tool": record["tool"], "status": status}
             self.metrics.incr("tool_calls_total", labels)
             self.metrics.observe("tool_latency_seconds", {"tool": record["tool"]}, time.perf_counter() - started)
-        if self.listener is not None:
-            with contextlib.suppress(Exception):
-                # listeners must never break tool execution
-                self.listener({**record, "status": status, "latency_ms": (time.perf_counter() - started) * 1000})
 
 
 __all__ = [
@@ -449,7 +442,6 @@ __all__ = [
     "FunctionTool",
     "RiskLevel",
     "ToolAnnotations",
-    "ToolCallListener",
     "ToolContext",
     "ToolRegistry",
     "ToolResult",

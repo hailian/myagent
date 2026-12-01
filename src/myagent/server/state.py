@@ -241,7 +241,9 @@ def _demo_llm(router: ModelRouter):
     from ..core.llm.fake import DemoLLM
 
     spec = next(iter(router.specs.values()))
-    return router._llms.get("demo") or router._llms.setdefault("demo", DemoLLM(model=spec.model))  # noqa: SLF001
+    # 如实报 demo-rules（全库核对五 死代码清理附注：与 _install_demo_models 同口径，
+    # 原先 model=spec.model 复发"离线 LLM 实例谎报 glm-4-flash"）
+    return router._llms.get("demo") or router._llms.setdefault("demo", DemoLLM(model="demo-rules", pricing=spec.pricing))  # noqa: SLF001
 
 
 def _small_llm(router: ModelRouter):

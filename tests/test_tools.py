@@ -128,24 +128,6 @@ async def test_model_visible_failures_and_strict_errors(settings):
         await registry.invoke("nope", {}, ctx, strict=True)
 
 
-async def test_audit_listener_gets_one_redacted_record_per_call(settings):
-    records: list[dict[str, Any]] = []
-    registry = ToolRegistry(listener=records.append)
-
-    @tool
-    def login(username: str, password: str) -> str:
-        return "ok"
-
-    registry.register(login)
-    await registry.invoke("login", {"username": "bob", "password": "s3cret!"}, _ctx(settings, run_id="r1"))
-    await registry.invoke("login", {"username": "bob"}, _ctx(settings))  # invalid → also audited
-    assert len(records) == 2
-    first, second = records
-    assert first["status"] == "ok" and first["tool"] == "login" and first["run_id"] == "r1"
-    assert first["arguments"] == {"username": "bob", "password": "***"} and "s3cret" not in str(records)
-    assert second["status"] == "error" and "latency_ms" in second
-
-
 # ───────────────────────── built-in tools ─────────────────────────
 async def test_calculator_and_injection_blocked(settings):
     ctx = _ctx(settings)
@@ -189,13 +171,14 @@ async def test_http_guard_blocks_private_networks(settings, monkeypatch):
         return addresses[host]
 
     monkeypatch.setattr(builtin, "_resolve", fake_resolve)
+    # 生产入口是 _resolve_pinned（check_host 已随第五轮死代码清理移除）
     for host in ("localhost", "internal", "meta"):
         with pytest.raises(PermissionError, match="SSRF"):
-            builtin.check_host(host)
-    builtin.check_host("example.com")  # public address is fine
-    builtin.check_host("internal", ["internal"])  # explicitly allowed internal service
+            builtin._resolve_pinned(host, ())
+    assert builtin._resolve_pinned("example.com", ()) == "93.184.216.34"  # public is fine
+    assert builtin._resolve_pinned("internal", ("internal",)) is None  # allowed → skip resolution
     with pytest.raises(ValueError, match="cannot resolve"):
-        builtin.check_host("missing-host")
+        builtin._resolve_pinned("missing-host", ())
 
 
 async def test_http_tool_round_trip(settings):

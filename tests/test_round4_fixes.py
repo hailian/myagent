@@ -106,16 +106,17 @@ async def test_ssrf_pin_allowed_host_still_uses_system_resolution(settings, monk
     assert result.success is False and "SSRF" not in result.output
 
 
-def test_check_host_allowed_hosts_still_skips_resolution(monkeypatch):
-    """check_host 对允许清单内主机保持早退语义（不解析）。"""
+def test_pinned_resolution_allowed_hosts_still_skip_resolution(monkeypatch):
+    """_resolve_pinned 对允许清单内主机保持早退语义（不解析；check_host 已移除）。"""
+
     def fake_resolve(host: str) -> list[str]:
         raise AssertionError(f"allowed host '{host}' must not resolve")
 
     monkeypatch.setattr(builtin, "_resolve", fake_resolve)
-    builtin.check_host("internal", ["internal"])  # 不抛即通过
+    assert builtin._resolve_pinned("internal", ("internal",)) is None  # 不抛即通过
     monkeypatch.setattr(builtin, "_resolve", lambda host: (_ for _ in ()).throw(socket.gaierror(8, "no such host")))
     with pytest.raises(ValueError, match="cannot resolve"):
-        builtin.check_host("missing-host")
+        builtin._resolve_pinned("missing-host", ())
 
 
 # ───────────────────────── 高-2：评测集名白名单 + 422 input 回显截断 ─────────────────────────

@@ -122,7 +122,7 @@ def _peer_addr_of(response: Any) -> str | None:
     """传输层对端地址（全库核对二 中-8）：httpx2/httpcore 不暴露 response.peer_addr
     （原修复读的属性不存在，复检是死代码）；真实对端在 network_stream 的
     server_addr（= socket.getpeername）。取不到（如 ASGI 测试传输）返回 None，
-    复检跳过、退回连接前 check_host。"""
+    复检跳过（连接前的解析校验仍生效）。"""
     extensions = getattr(response, "extensions", None) or {}
     stream = extensions.get("network_stream")
     if stream is None:
@@ -179,13 +179,6 @@ def _resolve(host: str) -> list[str]:
     except socket.gaierror as exc:
         raise ValueError(f"cannot resolve host '{host}'") from exc
     return [info[4][0] for info in infos]
-
-
-def check_host(host: str, allowed_hosts: list[str] | tuple[str, ...] = ()) -> None:
-    """Reject hosts that resolve to private/reserved ranges unless explicitly allowed."""
-    if any(host == rule or host.endswith(f".{rule}") for rule in allowed_hosts):
-        return
-    _check_addresses(host, _resolve_or_raise(host))
 
 
 def _resolve_or_raise(host: str) -> list[str]:

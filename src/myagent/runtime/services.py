@@ -14,7 +14,6 @@ from typing import Any
 
 from ..config import Settings
 from ..core.agents.spec import AgentRegistry
-from ..core.context_engineering import ContextBuilder, LLMSummarizer
 from ..core.llm.embeddings import Embedder
 from ..core.llm.router import ModelRouter
 from ..core.memory import MemoryService, MemoryStore
@@ -52,18 +51,6 @@ class AppServices:
 
     def principal_for(self, subject: str, roles: list[str] | None = None) -> Principal:
         return Principal.from_roles(subject, roles or ["editor"])
-
-    def context_builder(self) -> ContextBuilder:
-        cfg = self.settings.context
-        summarizer = None
-        if self.settings.memory.summarize and self.router is not None:
-            summarizer = LLMSummarizer(self.router.llm())
-        return ContextBuilder(
-            max_input_tokens=cfg.max_input_tokens,
-            keep_last=cfg.keep_last,
-            tool_result_max_tokens=cfg.tool_result_max_tokens,
-            summarizer=summarizer,
-        )
 
     async def aclose(self) -> None:
         for closer in (
