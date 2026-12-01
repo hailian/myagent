@@ -573,6 +573,16 @@ class AgentRunner:
             # Platform policy runs before the model: input guardrails and cache.
             if guardrail is not None:
                 verdict = guardrail.check_input(content)
+                if verdict.allowed and verdict.rule:
+                    # warn 模式命中（全库核对六 低项）：只阻断不记痕等于 warn 从不可
+                    # 达——放行的注入尝试无事件无日志，运营侧无法观测。GUARDRAIL_
+                    # BLOCKED 事件带 action=warn，控制台/评测消费者按未知类型忽略。
+                    matched = (verdict.details or {}).get("matched", "")
+                    await loop.events.emit(
+                        EventType.GUARDRAIL_BLOCKED,
+                        {"rule": verdict.rule, "action": "warn", "message": verdict.message, "matched": matched},
+                    )
+                    logger.warning("guardrail warn (run %s): rule=%s matched=%s", run.id, verdict.rule, matched)
                 if not verdict.allowed:
                     refusal = Message(
                         role=Role.ASSISTANT, content=REFUSAL_MESSAGE, agent=spec.name, metadata={"guardrail": verdict.rule}

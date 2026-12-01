@@ -53,6 +53,8 @@
 
 - **NaN 金额与未知工具名泄露**（低，两项一并提交）：①`parse_tool_arguments` 用非严格 `json.loads`——`{"amount": NaN}` 解析成 `float('nan')` 后，退款守卫 `x <= 0 or x > 上限` 对 NaN 恒为 False，实测 `process_refund` 退款 **nan 元**成功且订单被标记已退。现在参数层严格解析（`parse_constant` 拒绝 NaN/Infinity）+ 递归 `_all_finite` 二次把关（extract_json 修复路径仍宽松）+ 守卫层 `math.isfinite` 双保险。②未知工具的报错把全量工具名回给低权限主体——`hide_unauthorized` 让 viewer 的 schema 只有 `get_order`，但模型幻觉一个工具名后收到的错误文本却列出 `process_refund` 等全部工具。现在可用清单按调用者权限过滤。回归测试：NaN 字面量/NaN dict 均被拒、正常参数不变、退款守卫拒绝 nan；viewer 收不到未授权工具名而 admin 全量可见。
 
+- **护栏 warn 模式留痕**（低）：五 低-5 让 `guardrail_injection_action=warn` 可配，但 runner 只看 `verdict.allowed`——warn 命中的注入尝试无事件、无日志、无 run 标注（实测相关日志 0 条），运营侧无法观测，warn 与"关闭"无异。现在 warn 命中发 `guardrail.blocked` 事件（带 `action:"warn"`、规则名与命中片段）+ WARNING 日志，放行行为不变；控制台/评测对该事件类型按未知类型忽略，持久化走既有脱敏通道。回归测试：warn 配置下 run 正常完成、事件与日志齐备。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
