@@ -386,11 +386,21 @@ class ToolRegistry:
             if call.raw_arguments is not None:
                 args = parse_tool_arguments(call.raw_arguments)
             if args is None:
-                raise ValueError("tool arguments are not a valid JSON object")
-            # A cancelled to_thread() worker cannot be stopped outright; tools
-            # that spawn processes/queries clean up on CancelledError themselves.
-            async with asyncio.timeout(item.timeout_s):
-                result = await item.run(args, ctx)  # tool exceptions arrive as failed results
+                # 参数不是合法 JSON（max_tokens 截断 / 弱模型输出）是模型可自纠错
+                # 的输入错误（全库核对五 高-2）：原先 raise ValueError 不在任何
+                # except 元组里——穿透 run_tools 让整个 run failed，模型零自纠错
+                # 机会（README「失败回传模型自纠错」对该分支不成立）。模型模式返回
+                # failed 结果并给修正指引；strict（人工直调）仍抛 ToolError。
+                message = "tool arguments are not valid JSON — re-emit the complete call with a single valid JSON object"
+                if strict:
+                    self._finish(record, started, "error")
+                    raise ToolError(message)
+                result = ToolResult.failed(message)
+            else:
+                # A cancelled to_thread() worker cannot be stopped outright; tools
+                # that spawn processes/queries clean up on CancelledError themselves.
+                async with asyncio.timeout(item.timeout_s):
+                    result = await item.run(args, ctx)  # tool exceptions arrive as failed results
         except ApprovalRequired:
             raise
         except (LookupError, ToolPermissionDeniedError, TimeoutError) as exc:

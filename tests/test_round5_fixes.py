@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from myagent.core.events import EventType
+from myagent.core.llm.base import LLMChunk, ToolCallDelta, Usage, messages_to_openai
 from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.core.runtime.runner import RunStatus
 
@@ -53,3 +54,46 @@ async def test_resume_does_not_preapprove_historical_call_ids(settings):
     assert len(executed) == 1, executed
     assert len(approvals) == 2, [e.data for e in approvals]
     assert run.status is RunStatus.WAITING_APPROVAL
+
+# ───────────────────────── 高-2# ：截断的工具参数回传模型自纠错 ─────────────────────────
+
+
+class _TruncatedArgsLLM(ScriptedLLM):
+    """第 1 轮工具参数被截断成非法 JSON（finish_reason=length）；第 2 轮自纠错重发。"""
+
+    async def stream(self, messages: list, params=None):  # noqa: ANN001, ANN202
+        self.calls.append(messages_to_openai(messages))
+        self._cursor += 1
+        if len(self.calls) == 1:
+            yield LLMChunk(tool_calls=[ToolCallDelta(index=0, id="call_t0", name="get_order")])
+            yield LLMChunk(tool_calls=[ToolCallDelta(index=0, arguments='{"order_id": "ORD2024')])
+            yield LLMChunk(finish_reason="length", usage=Usage(input_tokens=10, output_tokens=5))
+        elif len(self.calls) == 2:
+            yield LLMChunk(tool_calls=[ToolCallDelta(index=0, id="call_t1", name="get_order")])
+            yield LLMChunk(tool_calls=[ToolCallDelta(index=0, arguments='{"order_id": "ORD20240001"}')])
+            yield LLMChunk(finish_reason="tool_calls", usage=Usage(input_tokens=10, output_tokens=5))
+        else:
+            yield LLMChunk(delta_content="已发货")
+            yield LLMChunk(finish_reason="stop", usage=Usage(input_tokens=10, output_tokens=5))
+
+
+async def test_malformed_tool_arguments_become_model_visible_failures(settings):
+    """参数不是合法 JSON 时返回 failed 工具结果让模型自纠错，而不是整个 run 失败。
+
+    修复前：registry.invoke 对 raw_arguments 解析失败 raise ValueError（不在
+    except 元组里），穿透 run_tools 让 run 直接 failed——模型零自纠错机会（实测
+    模型只被调用 1 次、0 条 tool.result）。
+    """
+    runner, _ = make_kernel([], settings, specs=[REACT_SPEC])
+    llm = _TruncatedArgsLLM([])
+    runner.services.router.llm_instance = llm
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "查订单", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert run.output == "已发货"
+    assert len(llm.calls) == 3  # 截断轮 → 自纠错轮 → 最终回答轮
+    results = [e for e in run.events if e.type == EventType.TOOL_RESULT.value]
+    assert len(results) == 2
+    assert results[0].data["success"] is False
+    assert "JSON" in results[0].data["output"]
+    assert results[1].data["success"] is True

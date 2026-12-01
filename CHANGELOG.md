@@ -19,6 +19,7 @@
 #### 2026-12-01 全库核对第五轮（对应 list.md「第五轮」，条目编号即其 高/中/低-N）
 
 - **审批恢复只放行本次人工批准的调用**（高-1）：`_execute_resumed` 原先把历史**全部** tool_call id 一并放进 `ctx.approved`，而审批门只按 `call.id not in ctx.approved` 判定——tool_call id 由兼容层/解析器生成的部署（弱模型、本地推理端点；本项目 DemoLLM 修复前每轮都从 `call_0_0` 起号）在停车→批准之后，模型下一轮复用旧 id 即可让**新的**危险调用免审批执行（离线复现：1 次审批、`process_refund` 执行 2 次、run completed、`approval.required` 只有 1 条；id 每轮唯一的对照桩则正确二次停车）。现在恢复后的 ctx 不预放行任何历史 id：已执行的调用本就带结果、循环不会重跑；模型复用旧 id 重发时按未审批停车（deny 后同 id 重发原先也会被静默执行，一并堵住）。回归测试：id 复用桩下批准后必须二次停车、真实执行恰好一次。
+- **工具参数不是合法 JSON 时回传模型自纠错，而不是整个 run 失败**（高-2）：`registry.invoke` 对 `raw_arguments` 解析失败原先 `raise ValueError`——不在 except 元组（LookupError/ToolPermissionDeniedError/TimeoutError）里，穿透 `run_tools` 的控制流上抛让 run 直接 failed：`max_tokens` 截断参数（`finish_reason=length`）或弱模型吐非法 JSON 时模型零自纠错机会（离线复现：模型只被调用 1 次、0 条 tool.result），README「失败回传模型自纠错」与 invoke docstring 对该分支不成立。现在模型模式返回 failed 结果并附修正指引（"re-emit the complete call with a single valid JSON object"），模型可修正参数重发；strict（人工直调）仍抛 `ToolError`。回归测试：截断参数轮 → 自纠错轮 → 最终回答轮，首个 tool.result success=False 且含 JSON 指引。
 
 #### 2026-11-30 全库核对批次·第四轮
 
