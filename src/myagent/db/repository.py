@@ -170,6 +170,12 @@ class DatabaseStore(SessionStore):
 
     async def update_run(self, run: RunRecord) -> None:
         async with self.factory() as session:
+            # 已删 run 不复活（全库核对五 中-11）：delete_session 会级联删 run 行，
+            # 而在途 run 被取消后的终态写入（session.merge）原先把已删行连同事件
+            # 原样 INSERT 回库——删除会话后库里留下 completed 的悬挂 run。跳过。
+            exists = (await session.execute(select(RunRow.id).where(RunRow.id == run.id))).scalar_one_or_none()
+            if exists is None:
+                return
             await session.merge(_run_to_row(run))
             # 事件增量写：只插入尚未持久化的 seq（一次 run 内 update_run 会被
             # 多次调用——停车/终态各一次，逐 token 事件×全量删插是写放大，

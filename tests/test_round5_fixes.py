@@ -510,3 +510,29 @@ async def test_extra_body_reaches_the_request_body(settings):
     body = _json.loads(captured["body"].decode())
     assert body["thinking"] == {"type": "enabled"}, body
     assert body["model"] == "glm-4-flash"
+
+
+# ───────────────────────── 中-11：删会话取消在途 run，已删行不复活 ─────────────────────────
+
+
+async def test_delete_session_cancels_active_runs_and_leaves_no_rows(settings):
+    """删会话先取消在途 run：不再继续烧模型，且取消终态写入不会把已删行 merge 回库。"""
+    runner, engine = await _db_runner(settings, [turn(content="slow answer", delay=2.0)])
+    session = await runner.create_session("carol", "cs")
+    run = await runner.start_run(session.id, "q", wait=False)
+    await asyncio.sleep(0.2)
+    assert await runner.delete_session(session.id) is True
+    await asyncio.sleep(0.5)  # 给取消处理程序落地时间
+    assert await runner.get_session(session.id) is None
+    # 修复前：取消终态写入经 merge 把已删行连事件写回（悬挂 run），且 run 照常 completed
+    assert await runner.get_run(run.id) is None
+    stored_session = None
+    async with engine.connect() as conn:
+        from sqlalchemy import text as _text
+
+        rows = (
+            await conn.execute(_text("SELECT COUNT(*) FROM runs"))
+        ).scalar()
+        stored_session = rows
+    assert stored_session == 0
+    await engine.dispose()

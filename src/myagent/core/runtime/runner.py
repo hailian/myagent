@@ -358,6 +358,13 @@ class AgentRunner:
             return session
 
     async def delete_session(self, session_id: str) -> bool:
+        # 在途 run 先取消（全库核对五 中-11）：原先直接删行——run 继续调模型/
+        # 执行带副作用的工具，收尾 update_run 还会把已删的行 merge 回库（实测：
+        # 删除后 run 照常 completed，库里留下悬挂 run 行与事件）。取消在锁外做：
+        # _cancel_parked 自身要拿会话锁补闭合消息，锁内调用会死锁。
+        for run in await self.store.list_runs(session_id):
+            if run.status.value in (RunStatus.RUNNING.value, RunStatus.WAITING_APPROVAL.value):
+                await self.request_cancel(run.id)
         lock = self._session_locks.setdefault(session_id, asyncio.Lock())
         async with lock:
             return await self.store.delete_session(session_id)
