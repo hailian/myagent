@@ -204,10 +204,12 @@ def _unshare_path() -> str | None:
 _JAIL_BOOTSTRAP = """\
 set -eu
 mount --make-rprivate /
-# mktemp 保证唯一（全库核对二 低-32）：pidns 下 $$ 恒为 1，固定名让并发 jail 共享
-# 同一目录——先结束方 umount+rm 后并发方 chroot 失败（fail-closed 但白丢一次执行）
-J=$(mktemp -d /tmp/.myagent-jail-XXXXXX)
-cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J"; }
+# 监狱目录由父进程创建并传入（全库核对六 低项）：原 mktemp 在命名空间内建目录、
+# 而 pivot_root 之后 "$J" 就是新根——trap 里的 umount/rm 指向新根中不存在的路径，
+# 宿主 /tmp 的目录（tmpfs 挂载点）从来清不掉，每次执行残留一个。现在父进程
+# mkdtemp、等待进程退出（命名空间随之销毁、tmpfs 卸载）后 rmtree 挂载点。
+J="@JAIL@"
+cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J" 2>/dev/null || true; }
 trap cleanup EXIT
 mkdir -p "$J"
 # tmpfs 一律显式 size= 配额（全库核对三 中-11）：默认值为物理内存一半，而
@@ -257,14 +259,18 @@ rmdir /.old_root 2>/dev/null || true
 # capabilities 降权不在这里做（setpriv 依赖宿主 libcap-ng 版本，实测过旧时报
 # "libcap-ng 太旧" exit 127 使监狱路径整体失效）——由用户脚本前部的 _CAPS_GUARD
 # 用 ctypes prctl/capset 在用户代码执行前降权，无外部依赖（全库核对四 中-13）。
-exec /bin/sh -c 'cd "$1" && exec "$2" -I -B "$3"' sh "@WORKSPACE@" "@PYTHON@" "@SCRIPT@"
+# 不用 exec（全库核对六 低项）：exec 用内层 sh 替换本 shell 后，上方 trap cleanup
+# EXIT 永不触发——宿主 /tmp 每次执行残留一个 .myagent-jail-* 目录（实测 1847→1848
+# 只增不减）。改为普通调用：内层 sh exec python，python 退出后本 shell 继续、
+# trap 清理挂载与目录，退出状态透传 python 的。
+/bin/sh -c 'cd "$1" && exec "$2" -I -B "$3"' sh "@WORKSPACE@" "@PYTHON@" "@SCRIPT@"
 """
 
 _JAIL_PROBE_SCRIPT = """\
 set -eu
 mount --make-rprivate /
-J=$(mktemp -d /tmp/.myagent-jail-probe-XXXXXX)
-cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J"; }
+J="@JAIL@"
+cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J" 2>/dev/null || true; }
 trap cleanup EXIT
 mkdir -p "$J"
 mount -t tmpfs tmpfs "$J"
@@ -279,7 +285,7 @@ pivot_root "$J" "$J/.old_root"
 cd /
 umount -l /.old_root 2>/dev/null || true
 rmdir /.old_root 2>/dev/null || true
-exec /bin/sh -c 'echo jail-ok'
+/bin/sh -c 'echo jail-ok'
 """
 
 
@@ -288,8 +294,9 @@ def _fs_jail_works(unshare: str) -> bool:
     global _FS_JAIL_OK
     if _FS_JAIL_OK is None:
         probe_ws = tempfile.mkdtemp(prefix="myagent-jail-probe-")
+        jail_dir = Path(tempfile.mkdtemp(prefix=".myagent-jail-probe-"))
         try:
-            bootstrap = _JAIL_PROBE_SCRIPT
+            bootstrap = _JAIL_PROBE_SCRIPT.replace("@JAIL@", str(jail_dir))
             probe = subprocess.run(  # noqa: S603 - fixed argv probe
                 [unshare, "-r", "-n", "-m", "-p", "-f", "--mount-proc", "/bin/sh", "-c", bootstrap],
                 capture_output=True,
@@ -300,15 +307,19 @@ def _fs_jail_works(unshare: str) -> bool:
             _FS_JAIL_OK = False
         finally:
             shutil.rmtree(probe_ws, ignore_errors=True)
+            shutil.rmtree(jail_dir, ignore_errors=True)  # 命名空间销毁后 tmpfs 已卸载，挂载点可删
     return _FS_JAIL_OK
 
 
-def _isolation_prefix(isolate_net: str, isolate_fs: str, workspace: Path, script: Path) -> tuple[list[str], bool, list[str]]:
+def _isolation_prefix(
+    isolate_net: str, isolate_fs: str, workspace: Path, script: Path, jail_dir: Path
+) -> tuple[list[str], bool, list[str]]:
     """组装沙箱隔离前缀，返回 (argv 前缀, 是否启用文件系统监狱, 降级警告列表)。
 
-    netns（-n）与文件系统监狱（-m + chroot bootstrap）共用一次 unshare：
+    netns（-n）与文件系统监狱（-m + pivot_root bootstrap）共用一次 unshare：
     ``unshare -r [-n] [-m] [sh -c <bootstrap>]``。监狱模式下解释器与脚本路径
-    由 bootstrap 内部携带，调用方 argv 不再追加 python。
+    由 bootstrap 内部携带，调用方 argv 不再追加 python；jail_dir 由父进程
+    创建（bootstrap 内 @JAIL@ 占位），退出后由父进程回收（低项）。
     """
     warnings: list[str] = []
     unshare = _unshare_path()
@@ -352,6 +363,7 @@ def _isolation_prefix(isolate_net: str, isolate_fs: str, workspace: Path, script
     if fs_ready:
         venv = Path(sys.prefix).resolve()
         bootstrap = _JAIL_BOOTSTRAP
+        bootstrap = bootstrap.replace("@JAIL@", str(jail_dir))
         if venv != Path(sys.base_prefix).resolve():
             bootstrap = bootstrap.replace("@VENV@", str(venv))
         else:  # 非 venv 环境（系统 Python）：/usr 绑定已覆盖解释器，无需镜像
@@ -456,9 +468,15 @@ def run_python(
         encoding="utf-8",
     )
     try:
-        prefix, jailed, degraded = _isolation_prefix(isolate_net, isolate_fs, cwd, script)
+        # 监狱根目录由父进程创建（全库核对六 低项）：命名空间内 mktemp + trap 清理
+        # 从来清不掉宿主挂载点（pivot 后 "$J" 即新根）——进程退出、命名空间销毁、
+        # tmpfs 卸载之后由父进程 rmtree。
+        jail_dir = Path(tempfile.mkdtemp(prefix=".myagent-jail-"))
+        prefix, jailed, degraded = _isolation_prefix(isolate_net, isolate_fs, cwd, script, jail_dir)
         for message in degraded:
             logger.warning("%s", message)
+        if not jailed:
+            shutil.rmtree(jail_dir, ignore_errors=True)  # 未启用监狱：目录立即回收
         # 监狱模式下 bootstrap 内部已携带 chroot + python -I -B script
         argv = [*prefix] if jailed else [*prefix, sys.executable, "-I", "-B", str(script)]
         process = subprocess.Popen(  # noqa: S603 - fixed argv, user code lives in the file
@@ -524,6 +542,7 @@ def run_python(
                 process.wait(timeout=5)
     finally:
         script.unlink(missing_ok=True)
+        shutil.rmtree(jail_dir, ignore_errors=True)  # 命名空间已随进程销毁，挂载点可删（低项）
     # RLIMIT_CPU may kill a compute-bound child before the wall clock does.
     # 三种死亡形态：直接信号死亡（非 pidns）；unshare 包装层转成的 128+N；
     # pidns 下子进程 handler 主动退出（sandbox.py 的 SIGXCPU handler，exit 99）。

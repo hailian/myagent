@@ -805,3 +805,31 @@ async def test_http_request_strips_api_key_headers_on_cross_origin_redirect(sett
         s1.close()
         s2.close()
         await asyncio.gather(s1.wait_closed(), s2.wait_closed())
+
+
+# ───────────────────────── 低：监狱临时目录不再残留 ─────────────────────────
+
+
+def test_sandbox_jail_dir_cleaned_up(tmp_path):
+    """低项：bootstrap 末尾 exec 让 trap cleanup EXIT 永不执行——宿主 /tmp 每次执行
+    残留一个 .myagent-jail-* 目录。修复后执行前后目录数不变。"""
+    import glob
+    import tempfile
+    from pathlib import Path
+
+    from myagent.tools import sandbox
+
+    if sandbox._unshare_path() is None or not sandbox._fs_jail_works(sandbox._unshare_path()):  # noqa: SLF001
+        import pytest
+
+        pytest.skip("沙箱监狱不可用（无 unshare / 自检失败）")
+
+    def jail_dirs() -> list[str]:
+        return glob.glob("/tmp/.myagent-jail-*")
+
+    ws = Path(tempfile.mkdtemp(prefix="audit6-clean-"))
+    before = set(jail_dirs())
+    result = sandbox.run_python("print('ok')", ws, timeout=30)
+    assert result["exit_code"] == 0 and result["stdout"].strip() == "ok"
+    after = set(jail_dirs())
+    assert after == before, f"监狱目录残留：{sorted(after - before)}"

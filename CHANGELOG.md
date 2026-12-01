@@ -47,6 +47,8 @@
 
 - **对话页交互三处**（中-12/13/14，同文件簇一并提交，vitest 54→58）：①**「停止」取消到旧 run**（中-12）——`runIdRef` 只在为空时写入、只在流仍持槽位时清空；流式进行中切会话/点「断开」后 `abortRef` 被置空、旧流 finally 跳过清理、`send` 起始也不重置，下一次 run 的 id 写不进 ref，「停止」把请求打到**上一个会话的旧 run**（组件测试实测取消 `/runs/run_A` 而当前是 run_B，新 run 服务端继续跑而 UI 显示已停止）。现在切会话、断开、send 起始三处同步清空 `runIdRef`。②**审批卡复活**（中-13）——`pending` 是流级闭包变量、命中 `approval.required` 即赋值且从不清空，之后每帧 `if (pending) setApproval(pending)`：批准后 800ms 定时器清掉的卡在同一条流的下一帧立即重现（再点批准必 409）；服务端 deny 决策还复用 `approval.required` 事件回传（`tool=None`），前端把 `{'tool': None, 'args': null}` 渲染成「执行 None」的卡。现在：决策成功即登记 `run:call`（onEvent 据此丢弃旧 pending；失败保留卡片并提示）；带 `decision` 的事件不再建卡。③**输入法组合中的 Enter 发送拼音半成品**（中-14）——ChatView/KBView 的 keydown 只判 `key==="Enter"`，Firefox/Safari 选词确认的回车冒泡为 Enter 直接发送（Chrome 发 `Process` 不受影响）。现在 `isComposing || keyCode===229` 直接 return。回归测试：新增 `chatViewFlow.test.tsx` 4 例（fetch 全打桩：停止取消当前 run / 批准后不复活 / deny 回传不建卡 / IME Enter 不发送且普通 Enter 正常）。
 
+- **监狱临时目录不再残留**（低）：bootstrap 的 `trap cleanup EXIT` 因末尾 `exec` 永不触发（内层 sh exec 掉了本 shell）——但即使去掉 exec 也清不掉：`pivot_root` 之后 `$J` 就是新根，trap 里的 `umount/rm "$J"` 指向新根中不存在的路径，宿主 `/tmp` 的目录（tmpfs 挂载点）从来清不掉，每次执行残留一个（实测 1847→1848 只增不减）。现在监狱根目录由**父进程** mkdtemp 并经 `@JAIL@` 占位传入，进程退出、命名空间销毁、tmpfs 卸载后由父进程 rmtree（自检探针同口径）。回归测试：run_python 前后 `/tmp/.myagent-jail-*` 集合不变、正常执行不受影响。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
