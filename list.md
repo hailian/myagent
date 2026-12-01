@@ -1,4 +1,141 @@
-# list.md — 全库核对第五轮：优点与缺点（2026-12-01）
+# list.md — 全库核对第六轮：优点与缺点（2026-12-01）
+
+> 方法：先读文档（README / AGENTS.md / todo.md 五轮核对史 / list.md 第五轮 / CHANGELOG[Unreleased] / pyproject / Makefile / ci.yml / Dockerfile / docker-compose / .env.example）→ 实际执行基线 → 核心链路由主审逐行读码 → 对每条指控用脚本亲手复现（`.venv/bin/python -I`，脚本在 `/tmp/audit6/{core,tools,rag,llm,server,web}/`，仓库零改动，仅新增本节）→ 真实 uvicorn 黑盒验证。
+> 标注：**【实测】**=亲手运行复现；**【读码】**=逐行读码确认机理。未复核的推测不写入本文件。
+> **如实声明**：本轮原计划 5 路并行只读审查（RAG / LLM 层 / 工具安全 / server-db / web），其中 4 路因模型账户用量上限中途失败、无文字报告；它们留在 `/tmp/audit6/` 的复现脚本由主审**逐个审读后亲自运行**并回到源码确认机理，确认成立者才写入（脚本结论与代码不符的一律剔除）。因此本轮对外围模块的覆盖是「脚本探针 + 定点读码」，不是逐行通读——**未逐行覆盖的范围见文末「覆盖范围声明」**。
+> 编号说明：本节为**第六轮**独立编号（高 1-2 / 中 1-18 / 低项不编号），与下方第五轮存档无引用关系；条目中的「五 中-4」等指第五轮条目。
+
+## 基线复核（全部属实）
+
+- `make lint` 全绿；`pytest` **395 用例全绿**（禁网口径 `MYAGENT_TEST_NET_BLOCK=1`，19 个测试文件）；前端 vitest **54 用例** + eslint 全绿——与 README / AGENTS.md / todo.md / CHANGELOG 的数字一致，无漂移。
+- 第五轮之后的 4 笔未审计提交（6a69ff7 召回块降信任位 / 6b2194b 审批人分离 / 06ae34d must_cite 收紧 / c9652e5 update_run 条件 UPDATE）逐笔核对，实现与 CHANGELOG 描述一致；其中 c9652e5 的「已删 run 不复活」在 中-1 的复现里顺带验证成立。
+
+---
+
+## 一、优点（均经代码或实测核对属实）
+
+1. **分层约束真实**：`grep` 证实 `core/ rag/ tools/ db/ security/ evals/ observability/ integrations/` 下零 fastapi/starlette import（含 `mcp_server.py`）；server/ 与 evals/ 中无绕过 `EventEmitter` 自行构造 `AgentEvent` 的代码。
+2. **弱模型降级路径属实**：全仓对模型 JSON 输出的解析点均走 `utils.extract_json`（裸 `json.loads` 只出现在文件/配置读取）；计划 id 非数字回退序号、Supervisor 两次纠正后从原文捞子代理名，均与文档一致。
+3. **第五轮修复抽查落地**：审批恢复只放行本次批准的调用（`runner.py` 恢复路径不再预填 `ctx.approved`）；工具参数非法 JSON 回传模型自纠错（`base.py:385-395`）；`MemoryStore` 写锁 + WAL（`memory.py:156-168`）；审计按属主收窄（`repository.list_audit(actor=…)`）；停车/取消窗口全量兜底（`runner.py:646-657, 1131-1142`）；`update_run` 条件 UPDATE（中-1 复现中已删 run 行确实未复活）；空标题唯一化；`extra_body` 走 SDK 参数；均真实在码。
+4. **SSRF 防护完整**【实测】：十进制 `2130706433`、十六进制 `0x7f000001`、`127.1`、`[::1]`、`[::ffff:127.0.0.1]`、`0.0.0.0`、`localhost` 全部在解析后拦截；重定向逐跳复检；钉住分支不信任 `HTTP_PROXY`；响应体有 5MB 硬上限（流式读取）。
+5. **沙箱降权有效**【实测】：监狱内 `mount -t tmpfs`、`chroot`、`umount /etc`、写 `/etc`、读 `/etc/shadow`、`/proc/kcore`、写 `core_pattern`/`sysrq-trigger` 全部 EPERM/EROFS；忽略 SIGXCPU 的死循环被硬上限 SIGKILL；pidns 下 `os._exit` 绕过 atexit 也不留孤儿。
+6. **终态契约主路径成立**：`stage → update_run → flush` 在首轮/恢复/失败/护栏/缓存五条路径上一致；`_persist_terminal_guarded` 对二次取消的兜底在 C1 场景下实测生效（日志 `cancel arrived during terminal write; persisting anyway`）。
+7. **前端基础加固到位**【实测】：`javascript:`/`data:`/`vbscript:` 链接、iframe/object/embed/meta refresh/base/form 全部被剔除；tsc strict + `react-hooks/exhaustive-deps` 零告警；ErrorBoundary 生效。
+8. **文档诚实度高**：「已知边界」如实声明流式护栏不可撤回、RAG 暴力扫描、沙箱非 hypervisor、工作区配额为前置检查；本轮所有基线数字与文档一致。
+
+---
+
+## 二、缺点
+
+### 🔴 高（安全 / 生产可用性）
+
+**高-1 沙箱工作区路径取自 `subject`：路径别名可读他会话文件，引号可注入监狱引导脚本在宿主执行命令**【实测】
+直调 `POST /tools/{name}/invoke` 不带 session_id 时，工作区名取 `f"subject-{ctx.principal.subject}"`（`tools/builtin.py:424-425`），`AppServices.workspace_for` 只做「解析后仍在沙箱根下」的包含检查（`runtime/services.py:43-50`），而 `subject` 来自 JWT `sub`（`security/auth.py:56`，原样 `str()`，无字符校验）。两个后果：① `sub="x/.."` 解析后**就是沙箱根**（包含检查对 `workspace == root` 放行），`read_file("session_<他人>/…")` 直接读到其他会话的文件；② `python_execute` 的工作区路径以字符串替换塞进 `sh -c` 引导脚本的双引号里（`tools/sandbox.py:218-220,239` ← `:339 bootstrap.replace("@WORKSPACE@", str(workspace))`），`sub` 含 `"` 即闭合引号——注入的命令在 **pivot_root 之前**执行，此时宿主全盘可见、capability 尚未降权。实测（`/tmp/audit6/tools/sbx_wsinject.py`）：`sub='x/../session_deadbeef'` → `read_file` 返回他人文件内容；`sub='q"; cat <宿主文件> > <宿主文件>; echo "'` → `run_python` 退出码 32（后续挂载失败）但 **`host marker leaked: True`**，宿主文件内容已被复制出来。**前提**：攻击者能控制自己凭据的 `sub`（外部 IdP 签发的 JWT，或管理员配置的 API key subject）——条件不常见，但一旦成立即完全绕过沙箱的文件系统隔离。修复方向：`workspace_for` 对名字做字符白名单（不合法则落到哈希目录名）；引导脚本经位置参数/环境变量传工作区（exec 行已是 `$1` 写法，可同样处理）。
+
+**高-2 supervisor 配 `subagents: []` → 每次 /chat 留下永久 running 的孤儿 run + SSE 静默挂起**【实测（runner 级 + 真实服务）】
+第五轮 高-3 的修复只覆盖「子代理名不存在」：`apply_assets` 的校验对空列表放行（`spec.py:169-177`，`unknown=[]`），`/chat` 预检同样只查未知名字（`routers.py:196-203`）。而 `start_run` 在 `create_run` + 用户消息落库**之后**才调 `build_loop`（`runner.py:420-423`），`SupervisorLoop.__init__` 对空子代理抛 `ValueError("supervisor mode needs at least one sub-agent")`（`loops.py:705-706`）。结果与 高-3 修复前完全相同：DB 里留下 `status=running` 的 run 行，`request_cancel` 返回 False（无任务可取消、状态又不是 waiting_approval），SSE 订阅者 0 事件——`/chat` 后台任务的异常从不被下发（`routers.py:227-243` 只在队列上等，600s 内只有 keepalive）。实测：`build_registry(assets_path=<临时 yaml: supervisor.subagents: []>)`（生产装配路径）→ `/chat` HTTP 200 `text/event-stream`，4 秒内 0 事件帧；`GET /runs?session_id=` 显示 `status=['running']`；`cancel` → `{'requested': False}`；日志仅一条 asyncio 的 `Task exception was never retrieved`。连发 3 条即占满会话并发槽、此后 429，需重启（靠 `reconcile_orphan_runs` 收口）。修复方向：`/chat` 与 `start_run` 预检「supervisor 至少一个子代理」并把 `build_loop` 提到任何持久化之前；`event_stream` 用 `task.add_done_callback` 把后台异常作为 `run.failed` 帧下发（第五轮 高-3 列出的修复方向，本轮仍未实现）。
+
+### 🟡 中
+
+**中-1 审批端点内联执行工具期间删除会话：恢复 run 继续在已删会话上运行，并留下孤儿消息行**【实测（SQLite 仓储）】
+`decide_approval` 的 approve 路径在 HTTP 请求内同步执行被批准的工具（`runner.py:1013-1020`），这段时间 run 状态是 `running` 但**没有任何任务登记在 `_tasks`**。此时 `DELETE /sessions/{id}`：`delete_session` 对 running run 调 `request_cancel`（`runner.py:365-367`）→ `_cancel_parked` 的条件迁移不匹配 → 返回 False → 删除照常进行。工具执行完后 `_persist_session` 发现 `get_session` 为 None，退回「`session.messages = state.messages` 后 `save_session`」（`runner.py:536-539`），而 `save_session` 对不存在的会话 UPDATE 0 行、却把全部消息行 INSERT 回去（`repository.py:121-152`；`messages.session_id` 无外键约束，`models.py:48-50`）。随后 `_execute_resumed` 任务照常创建。实测（`/tmp/audit6/core/exp_c_delete_during_approve.py`，危险工具耗时 1s）：删除后会话/run/事件行均为 0；恢复 run 结束后 **messages 孤儿行 = 6，模型在删除之后又被调用 2 次并执行了后续工具**（`get_order`）。run 行未复活（c9652e5 生效），但「删会话即停 run」的语义在审批路径上不成立。修复方向：approve 执行放进可登记的任务（`_tasks`）而非请求协程；`_persist_session` 在会话已删时直接跳过。
+
+**中-2 OCR 权重缺失时的「按需下载」路径自我死锁**【实测】
+`PPocrv6OCR._ensure_loaded` 持有不可重入的 `threading.Lock`（`ocr_ppocrv6.py:100,163`）期间调用 `_ensure_file`（`:165-166,144`），而 `_ensure_file` 的「文件不存在 → 下载」分支再次 `with self._lock`（`:122`，第四轮 低-27 为并发首下载加的锁）→ 同一线程自我等待，永久挂起、锁不再释放。这是 README / AGENTS.md 写明的首次使用路径（「首次从 hf-mirror.com 下载」）。实测（`/tmp/audit6/rag/s01_ocr_deadlock.py`，假下载、不联网）：det/rec 缺失与「仅缺 preprocessor_config.json」两种形态下线程均 `finished=False, lock_still_held=True`；换成 `RLock` 对照组即正常。修复方向：锁改 `RLock`，或把下载互斥拆成独立的锁。
+
+**中-3 `replace_existing=True` 先删旧文档、后嵌入：嵌入失败则旧文档永久丢失**【实测】
+`ingest_text` / `ingest_file` 都在 `embedder.embed` **之前**执行 `_delete_same_title`（`service.py:164-171, 217-225`）。实测（`s04_replace_dataloss.py`）：库中仅有「保修政策」一篇 → 以同标题入库且嵌入端点瞬时不可用（`LLMError`）→ 请求 503，`list_documents` 为空、`stats {'documents': 0}`；`ingest_file` 路径同样。`replace_existing` 是默认值，控制台/CLI 的常规更新操作都走这条路。修复方向：先嵌入成功再删旧写新（或写入临时文档 id 后原子替换）。
+
+**中-4 沙箱输出无读取上限：父进程把 stdout/stderr 全量物化后才截断**【实测】
+`run_python` 用 `process.communicate()` 收集全部输出（`sandbox.py:447-457`），`python_execute` 之后才 `truncate_text(…, _MAX_OUTPUT_CHARS)`（`:570-572`）。实测（`sbx_output.py 300`）：子进程 1.9s 写出 300MB stdout，**API 进程峰值内存 40MB → 899MB**，最终返回 20035 字符。默认 `python_timeout=60` 下模型代码一行 `while True: sys.stdout.write(...)` 即可把 API 进程 OOM。与第三轮 中-12（http_request 同类问题）同族。修复方向：`communicate` 前对管道做字节上限（读侧截断并杀进程），或 `RLIMIT_FSIZE` 之外限制输出量。
+
+**中-5 只读 SQL 单行巨值先物化进内存再截断**【实测】
+`fetchmany` 把整行取回（`sql.py:86-87`），`_jsonable` 的 4096 字符截断发生在其后（`:92,111-117`），连接未设置 `SQLITE_LIMIT_LENGTH`（默认 1e9）。实测（`/tmp/audit6/tools/sql_mem.py`）：`SELECT hex(zeroblob(150000000))` 一行 → **峰值 RSS 32MB → 1034MB**，返回时单元格已被截到 4131 字符。editor 或被提示注入的 data_analyst 一条查询即可 OOM。修复方向：连接级 `setlimit(SQLITE_LIMIT_LENGTH, …)` + `progress_handler` 字节预算。
+
+**中-6 `clean_workspace` 按目录 mtime 淘汰，会删掉存活会话的产物；viewer 即可触发**【实测】
+`clean_workspace` 只按目录 mtime 保留最新 50 个（`sandbox.py:590-599`），不看会话是否存活；每次 `python_execute` 前无条件执行（`:541-544`）。目录 mtime 只在增删条目时变化——长期只在覆盖写文件的活跃会话反而是「最旧」的。实测（`sbx_clean.py`）：受害会话工作区有 `report.pdf`（目录 mtime 1 小时前）→ viewer 以 51 个会话名调 `list_dir`（只需 `tool:invoke:read`，`workspace_for` 的 `mkdir` 即建目录）→ 任意一次 `python_execute` 后 `report.pdf` 被删除、受害会话随后读文件报 FileNotFoundError。修复方向：只清理已不存在会话对应的目录（查会话表），或按目录内最新文件 mtime 排序。
+
+**中-7 `root_path` 子路径部署下，运维端点门卫与限流中间件整体失效**【实测（进程内 ASGI）】
+`OpsAuthGateMiddleware` 用 `scope["path"] not in GATED_PATHS` 精确匹配（`ops_gate.py:28`），`RateLimitASGIMiddleware` 用 `scope["path"].startswith(self.api_prefix)`（`rate_limit.py:178,211`），都不剥 `root_path`；而 Starlette 路由层会剥。实测（`/tmp/audit6/server/mw_probe.py` I 节，`TestClient(app, root_path="/pfx")`，auth 开启）：未认证 `GET /pfx/metrics` → **200**（45B 指标正文）、`/pfx/openapi.json` → 200（21KB schema）、`/pfx/docs` → 200；带 key 的 `/pfx/api/v1/agents` 请求前后限流桶快照不变（未计入任何桶）。CLI 未暴露 `--root-path`，但 `uvicorn --root-path` + 不剥前缀的反代是常见子路径部署方式。修复方向：两个中间件改用 `get_route_path(scope)`（或同时匹配带/不带前缀）。
+
+**中-8 停车 run 被取消时，终态事件只推流、不落 `run_events`**【实测（SQLite 仓储 + 真实服务）】
+`_cancel_parked` 新建 emitter、`stage(RUN_CANCELLED)` 后直接 `update_run(run)`（此时 `run.events` 未包含该事件）再 `flush`（`runner.py:1229-1239`）——其他所有终态路径都先 `run.events = self._collect_events(run, loop)` 再落库，唯独这里漏了。实测：取消停车 run 后 `GET /runs/{id}/events` 返回 `status=cancelled` 但事件末尾是 `approval.required`，**无 `run.cancelled`**；README 声明的断线重放通道对这条终态永远缺最后一帧（控制台靠 status 收场，API/审计/评测消费方看不到）。另外该路径的 `update_run` 无 `_persist_terminal_guarded` 兜底：DB 写失败时状态已由条件迁移置为 cancelled，但 `finished_at`/`pending_call` 不更新且终态帧不投递，SSE 订阅者要等到 600s 空闲超时。修复方向：与 `_write_cancelled_terminal` 同款（collect 后经 guarded 持久化）。
+
+**中-9 知识库文档更新/删除后应答缓存不失效；缓存命中路径 citations 恒为空**【实测】
+应答缓存键只含 `subject+agent+query`（`cache.py:253-256`），全仓只有 `refresh-assets` 与手动端点调用 `invalidate`；`/kb/ingest/*`、`/kb/documents/{id}` DELETE、`/kb/reembed` 都不失效缓存。对知识以「召回块」注入（非工具调用）的 `kb_qa`/`customer_service`，run 的 `tool_calls == 0` → 回答落缓存（`runner.py:859-870`）。实测（`/tmp/audit6/core/exp_f_cache_kb_stale.py`）：同一问题第 1 次返回「7 天内申请」并带 1 条引用；更新知识库文档后第 2 次仍返回旧答案、`citations=0`、知识库检索次数停在 1（事件只有 `cache.hit/message.completed/run.completed`）。缓存命中路径硬编码 `"citations": []`（`runner.py:604`）——严格引用代理的命中回答只剩正文里的 `[n]` 标记、没有来源列表。修复方向：KB 变更（入库/删除/重嵌入）后失效相关 agent 的缓存；命中时回放缓存的 citations。
+
+**中-10 上下文溢出被当作可重试错误：同一超长请求原样重试 + 走 fallback + 计入熔断**【实测】
+`LLMContextLengthError.retryable = True`（`errors.py:119-124`，语义是「压缩后可重试」），`is_retryable` 对所有 `LLMError` 直接读该标志（`resilient.py:74-81`）→ 400 上下文溢出这种**确定性**失败被当成瞬时故障。实测（`/tmp/audit6/llm/r1_context_overflow.py`）：一次超长请求 = 主模型 3 次 + fallback 1 次；**两次超长请求后主模型熔断器 open**，后续正常请求被跳过主模型直接走 fallback（60s）。单个用户发两条长消息即可让全站流量切到备用模型。修复方向：`is_retryable` 对 `LLMContextLengthError`/`LLMUnsupportedParamError` 显式返回 False，且不计入熔断。
+
+**中-11 跨源重定向仍转发 `X-Api-Key` / `X-Auth-Token` 等自定义认证头**【实测】（五 中-4 的残余）
+跨源剥离清单固定为 `authorization, cookie, proxy-authorization`（`builtin.py:283-286`）。实测（`/tmp/audit6/tools/http_ssrf.py` 3 节，回环双端口靶机）：A → 302 → B，B 收到完整 `X-Api-Key: SECRET-APIKEY` 与 `X-Auth-Token: SECRET-XAUTH`。`X-Api-Key` 是最常见的 API 认证头之一。修复方向：跨源时改为「白名单保留」（Accept/Content-Type/User-Agent 等之外一律剥）或按键名 `/key|token|auth|secret|sign/i` 剥。
+
+**中-12 前端：切换会话后 `runIdRef` 不清，「停止」取消的是旧 run**【实测】
+`runIdRef` 只在为空时写入（`ChatView.tsx:171`），只在「本流仍持有流槽位」时清空（`:242-251`）；`openSession`（`:89-92`）与「断开」（`:339-340`）把 `abortRef` 置空后旧流的 finally 跳过清理，`send` 起始也不重置 → 下一次 run 的 id 写不进 ref。实测（`/tmp/audit6/web/chatview.test.tsx`）：A 流式中切到 B → B 发送 → 点「停止」→ 请求打到 `/api/v1/runs/run_A/cancel`，B 的 run 服务端继续跑而 UI 已显示停止。修复方向：`send` 起始与两处置空处同步 `runIdRef.current = ""`。
+
+**中-13 审批卡会被同一条流的后续事件复活；deny 决策还会渲染出一张「执行 None」的卡**【实测（服务端事件 + 前端用例）】
+服务端：deny 用 `approval.required` 事件类型携带 `{"tool_call_id", "decision": "denied"}`（`runner.py:1063`，`tool`/`arguments` 缺省）。前端：`pending` 是流级闭包变量，命中 `approval.required` 即赋值且**从不清空**（`ChatView.tsx:151, 198-202`），之后每帧 `if (pending) setApproval(pending)`（`:218`）。组合效果：① 批准后 800ms 定时器清掉的卡，在同一条流的下一帧（`tool.result`/`message.delta`）立即重现，直到流结束；再点批准/拒绝必 409。② 拒绝后事件回传，卡片以 `tool='None' args='null'` 的形态挂到流结束。实测：服务端 `approval.required` 事件数 = 2，第二条 `{'tool': None, 'decision': 'denied'}`；前端用例「批准 1s 后卡消失 → 推一帧 tool.result → `.approval` 重现：true ⚠ 需要人工审批：执行 process_refund」。修复方向：deny 改用独立事件类型（或前端按 `decision` 分支）；前端 decide 成功后 `pending = null`，`approval.required` 只对无 `decision` 的事件建卡。
+
+**中-14 输入法组合态的 Enter 把拼音半成品直接发送**【实测（jsdom）+读码】
+`ChatView.tsx:508-513` 与 `KBView.tsx:155` 的 onKeyDown 只判 `event.key === "Enter" && !shiftKey`，不看 `isComposing`/`keyCode 229`。Firefox、Safari 选词确认的回车冒泡为 `key === "Enter"`（Chrome 发的是 `Process`，不受影响）。实测：`keyDown{Enter, isComposing:true}` → `/api/v1/chat` POST 1 次、textarea 被清空。对中文用户这是高频路径。修复方向：`nativeEvent.isComposing || keyCode === 229` 直接 return。
+
+**中-15 Qdrant 后端：全新部署与「重启后换嵌入模型」的错误路径是裸异常 → 500**【实测】
+实测（`/tmp/audit6/rag/s06_qdrant.py`，qdrant local 模式）：chunks 集合尚不存在的全新部署上，`store.all_chunks()/stats()/dim_histogram()`、`POST /kb/search kb=default`、`stats`、`/kb/reembed` 全部抛裸 `ValueError: 'Collection myagent_chunks not found'`（`kb=None` 检索与 `list_documents` 正常）；进程重启后换嵌入模型入库，抛裸 `ValueError: Vector dimension error`——而「同进程内换模型」走的是可操作的 `RetrievalError`（含 kb-reembed 指引）。对照 AGENTS.md「可选依赖/后端要给可操作报错」。修复方向：集合不存在视为空库（惰性创建），维度守卫在 `add_chunks` 层统一映射为 `RetrievalError`。
+
+**中-16 全库合并 BM25 索引首建与并发入库的竞态：新文档在跨库检索里永久缺席**【实测】
+`_index_new_chunks` 对全库视图的判断 `if self._all_indexed and self._all_index is not None` 在**全库锁之外**（`service.py:136-138`）；若此刻 `_ensure_all_index` 正在首建（已读完 store 快照、仍在 `_build_all`，`:86-102`），判断为 False → 新块不入全库索引；首建完成后 `_all_indexed=True`，新块再也进不来。第五轮 中-2 的 per-KB 锁只覆盖了单 KB 视图。实测（`/tmp/audit6/rag/s03_all_index_race.py`）：store 31 块 / 单 KB 索引 31 / 全库索引 30；`search(kb=None)` 命中不到新文档，重复检索不自愈。触发条件是启动后首次跨库检索与入库并发。修复方向：全库分支整体移入 `_ALL_INDEX_KEY` 锁内判断。
+
+**中-17 文件工具的 `resolve()` 与 `open()` 之间有 TOCTOU：并发换成符号链接即可读宿主文件**【实测（概率性复现）】
+`resolve_in_sandbox` 先 `resolve()` 做包含检查（`builtin.py:408-415`），`read_file` 随后才 `is_file()`/`read_text()`（`:429-436`）——两步之间路径分量可被替换。工作区对沙箱是 rw bind 挂载，`python_execute` 里的代码可以创建指向宿主的符号链接；文件工具本身在 API 进程里解析。实测（`/tmp/audit6/core/exp_j_symlink_race.py`，线程模拟翻转方：`flip` 在「目录」与「→ /etc 的符号链接」间切换，同时直调 `read_file("flip/hostname")`）：4000 次中 **20 次返回 `/etc/hostname` 的内容**（854 次被越界拒绝、3126 次其他错误）。editor 同时直调 `python_execute` 与 `read_file` 即可读到服务用户可读的任意宿主文件（仓库 `.env`、数据库）。修复方向：`os.open` 后对 fd 做 `fstat`/`readlink("/proc/self/fd")` 复核，或逐分量 `O_NOFOLLOW` 打开。
+
+**中-18 知识库上传的 20MB 上限按压缩后字节计：高压缩比 DOCX 解压放大后 OOM**【实测】
+`/kb/ingest/file` 只检查上传字节数（`routers.py:501-503`），`_parse_docx` 把整个 `document.xml` 交给 python-docx 物化（`parsers.py` DOCX 段），`_clean(…)[:MAX_DOCUMENT_CHARS]` 的截断发生在全量解析之后。实测（`/tmp/audit6/core/exp_k_docx_bomb.py`）：压缩后 **0.28MB** 的合法最小 docx（document.xml 解压 ~240MB）→ 解析成功但耗时 17.5s、峰值内存 +211MB；按同样压缩比，20MB 上限内可造出 ~17GB 的 XML。持 `kb:write`（默认 editor）一次上传即可打爆 API 进程。修复方向：解压时按未压缩字节设上限（zip 条目 `file_size` 预检 / 流式读取 + 字节预算）。
+
+### 🟢 低
+
+- **沙箱每执行一次在宿主 `/tmp` 留下一个 `.myagent-jail-*` 目录**【实测】：引导脚本的 `trap cleanup EXIT`（`sandbox.py:190`）因末尾 `exec`（`:239`）永不执行。探针：执行前 1847 个、执行后 1848 个，目录为空但不再回收（`/tmp/audit6/tools/sbx_probe.py`）。
+- **OCR 加载失败后进入半初始化坏态**【实测】：`_det` 已置、`_rec`/`_table` 为 None（`ocr_ppocrv6.py:164-171`），下次 `_ensure_loaded` 因 `self._det is not None` 直接返回，`recognize_image` 抛 `AttributeError: 'NoneType' object has no attribute 'run'`，直到重启（`s02_ocr_partial_init.py`）。
+- **工具参数 JSON 接受 `NaN`/`Infinity`，退款金额守卫被绕过**【实测】：`parse_tool_arguments` 用非严格 `json.loads`（`utils.py:204`）；`process_refund` 的 `amount <= 0 or amount > 上限` 对 NaN 全为 False（`business.py:123`）→ `订单 … 已退款 nan 元`，订单被标记已退款（`/tmp/audit6/tools/sec_probe.py`）。演示工具，但根因在平台层。
+- **未知工具的报错把全量工具名回给低权限主体**【实测】：`"Available tools: {', '.join(self.names())}"`（`base.py:368`）不按 `hide_unauthorized` 过滤——viewer 的 schema 里只有 `get_order`，模型幻觉一个工具名后收到的错误文本却列出 `process_refund` 等全部工具（`exp_d_unknown_tool_leak.py`）。
+- **护栏 `warn` 模式在 runner 层完全静默**【实测】：`Guardrail` 对象层返回 `rule=prompt_injection`，但 `_execute` 只看 `verdict.allowed`（`runner.py:559-560`）——无事件、无日志、无 run 标注（`exp_e_guardrail_warn.py`：相关日志 0 条）。五 低-5 的「warn 放行并标注规则」只停在对象层。
+- **`/memory` 端点不校验 `memory:*` 权限**【实测（真实服务）】：`routers.py:451-466` 无 `require`；零权限 key `GET /memory` → 200（对照 `/audit` → 403），无 `memory:*` 的 viewer `DELETE /memory/x` 通过授权门、仅在查找时 404。`memory:*` 在 `permissions.py:29` 定义后全仓无检查点（三 低-13 的同类残余）。
+- **评测 run 以 `eval:<id>` 为主体抽取长期记忆且从不清理；`_session_locks` 只增不减**【实测】：`EvalRunner` 用一次性 subject（`evals/runner.py:49`），`_finalize_success` 照常抽取记忆（`runner.py:855-857`），`delete_session` 不触及 memory.db → 每次评测留下 `subject=eval:…` 的记忆行（实测 `delete_session` 后仍有 1 条）。`_session_locks` 全部是 `setdefault`、无删除点（`runner.py:341-488,1216`），会话删光后锁仍留着。
+- **fallback 模型仍带自己的重试层，「单次尝试」约定不成立 + 双层熔断**【实测】：`build_llm` 递归构造的 fallback 是又一个 `ResilientLLM`——503 时主 3 次 + fallback **3 次**（docstring：*Each fallback model gets a single attempt*）；两层熔断叠加后真实错误被 `no model available (circuit open)` 掩盖（`/tmp/audit6/llm/r2_fallback_recursion.py`）。
+- **流式解析两处兼容性缺口**【实测】：① 首帧是 role-only 空 chunk 的兼容层（常见）会在用户尚未见到任何 token 时就关闭「首块前可重试」窗口——首帧后断连只请求 1 次（对照首帧前断连 3 次，`r3_empty_first_chunk.py`）；② 末帧 `"delta": null` 的兼容层触发 `AttributeError: 'NoneType' object has no attribute 'content'`（`openai_compat.py:232-233`），已收完的流被判失败。
+- **LLM 层杂项**【实测，`/tmp/audit6/llm/r6_misc.py`】：`ModelSpec.capabilities=set()` 经 `BaseLLM.__init__` 的 `set(capabilities or {"tools"})` 变成 `{"tools"}`（`base.py:302`）；complexity 策略想要的 tier 无模型时回退到配置序第一个而 reason 仍写 `large`；`routing.{tier}_model` 绕过能力过滤（`needs_vision=True` 选到无视觉模型）；定价为 0 的模型 `known=False` → cost 策略按档位参考价、把免费模型判贵；流式 metrics 取 accumulator 的首帧 usage（逐帧累计 usage 的兼容层只记到首帧）；`OTelBridge(endpoint=…)` 在未装 OTLP exporter 时 `available=True` 但无 processor，span 静默丢弃、无告警。
+- **`/docs/oauth2-redirect` 未进运维门卫**【实测】：`GATED_PATHS` 只含四个精确路径（`ops_gate.py:15`），Swagger 的重定向页匿名 200（无敏感内容，覆盖面缺口）。
+- **降级模式（仅网络隔离）下 `setsid` 孤儿进程存活**【实测】：`isolate_fs=off`（或监狱自检失败的 auto 降级）下 `os._exit(0)` 绕过 atexit，`time.sleep(40)` 的孙进程在执行结束后仍存活；监狱模式（pidns）下无此问题（`sbx_escape.py`）。
+- **LangGraph 适配器与原生循环行为不一致**【实测，`r4_langgraph_adapter.py`】：`run(approved=…)` 参数无效（`_tools_node` 新建 ctx，需审批工具直接击穿整图，无停车/恢复）；usage 逐 chunk 累加（原生 `call_model` 已改「只取最后一次」）；fanout 单专家异常整批失败；步数耗尽静默返回空 output 而非 `LLMBudgetExceededError`。
+- **业务演示工具全局共享、无属主维度；JWT claims 类型错误落 500**【实测】：`_TICKETS/_REFUNDED/_ORDERS` 进程级（`business.py:19-60`），任何主体 `list_tickets` 看到全部工单；`frozenset(permissions)` 对非列表 claims 抛裸 `TypeError`（`auth.py:52-58`，需合法签名）。
+- **utils 边界**【实测，`r12_utils.py`】：`extract_json('[1] see {"a": 1}')` 返回 `[1]`（以编号列表开头的弱模型输出会丢掉真正的 JSON）；`split_history` 逐条丢弃时对整个 kept 窗口反复 `count_tokens`（每次全量 tiktoken，长历史下在事件循环上 O(n²)）。
+- **MCP 桥两处**【读码】：`POST /mcp/{name}/reload` 先 `unregister` 全部工具再 `refresh`（`mcp_client.py:291-297`），重连失败时异常直接落 500 且该服务器的工具在重连成功前全部消失；`mcp_http_app` 挂载点自身无认证（`mcp_server.py` docstring 写明由操作者选 principal），默认 viewer 主体、挂载方不加鉴权即匿名可调只读工具。
+- **前端低项**【实测，`/tmp/audit6/web/*.test.ts(x)`】：`EvalsView.tsx:30` 的 `Array.isArray(parsed.results ?? [])` 对缺失/null 也通过，元素形状不校验 → TypeError 进 ErrorBoundary；`RunsView.tsx:36-45` await 后不比对 `activeIdRef` 即 `setActive`（慢响应回跳旧选中）；`api.ts:268-297` SSE 解析只按 `\n\n` 分帧、只认带空格的 `data: `、缺 `event:` 行时 type 回退读已解包的 payload 得 `undefined`（服务端当前帧形态下潜伏）；`api.ts:137-138` 只取 message，422 恒显 "request validation failed"；`App.tsx:84-85`/`api.ts:126` storage 读写无 try/catch（禁存储时首帧即崩）；`markdown.ts` 只禁 `img/form/style`，`<video src|poster>`/`<audio>`/`<source>`/`<track>`/`<picture>`/`<input type=image>`/`<svg><image href>`/`<table background>` 原样放行（生产靠 CSP 兜底，Vite dev/无 CSP 托管无纵深）；外链 noopener 靠 `click` 事件（`ChatView.tsx:29-34`），中键 `auxclick` 且攻击者自带 `rel="opener"` 时不生效；缓存命中/护栏拒绝的回答只在 `message.completed.content`，直播期不显示（流结束后回读才有）；`mailto:`/`tel:` 因 host 为空被当外链开新标签。
+
+---
+
+## 三、设计层面的观察（非已复现缺陷，供决策）
+
+- **审批端点同步内联执行被批准的工具**：`POST /runs/{id}/approval` 的响应时长 = 危险工具执行时长，期间 run 不在 `_tasks`、不可取消（中-1 的根因）；前端 `api.approve` 无超时。
+- **fanout + 审批恢复丢弃兄弟报告**：并行派发中一个专家停车，恢复后其余专家的报告被写成「因审批停车中断，未完成」的占位（`loops.py:731-737`），整合在缺失输入下作答且不告知用户。
+- **召回块降为 USER 位后位于滚动摘要（SYSTEM）之前**：存在摘要时消息序列为 `system → user(召回) → system(摘要) → 历史`（`context_engineering.py:248-258`）。6a69ff7 晚于 CHANGELOG 记载的真实模型在线验证，**该交错形态未经真实端点回归**（首轮曾实测 GLM 拒收单条 system 数组）；离线无法验证，建议下次在线回归覆盖「长会话 + 知识库命中」。
+- **JWT 的 `roles`/`permissions` 声明原样采信**：`permissions=['*']` 的合法签名 token 即 admin（`auth.py:52-58`）——IdP 即授权边界，与 README「签发方是你们的身份服务」一致，但值得在部署文档里明示。
+- 第五轮「仍是建议项」的设计风险（KB 属主 ACL、记忆投毒防护、检索相关性阈值、`expected_contains` 全量命中语义、评测 dry-run）本轮复核仍为建议项，状态未变。
+
+---
+
+## 四、覆盖范围声明
+
+**主审逐行读码**：`core/runtime/runner.py`、`core/events.py`、`core/agents/loops.py`、`core/agents/spec.py`、`core/tools/base.py`、`core/types.py`、`core/context_engineering.py`、`core/guardrails.py`、`core/cache.py`、`core/llm/base.py`（120-340）、`core/memory.py`（150-360）、`security/permissions.py`、`security/auth.py`、`db/repository.py`、`db/models.py`（1-253）、`server/routers.py`、`server/app.py`（40-232）、`server/state.py`（60-255）、`server/ops_gate.py`、`server/rate_limit.py`（150-216）、`runtime/services.py`、`tools/sandbox.py`（60-602）、`tools/builtin.py`（120-470）、`core/tools/mcp_client.py`（20-303）、`core/tools/mcp_server.py`、`rag/service.py`（40-290）、`rag/ocr_ppocrv6.py`（96-180）、`rag/parsers.py`（40-203）、`evals/runner.py`、`evals/metrics.py`（20-170）、`prompts/agents.yaml`；web：`ChatView.tsx`（24-345, 500-516）、`api.ts`（120-140, 225-300）、`lib/markdown.ts`、`lib/approval.ts`、`lib/sseRecovery.ts`、`EvalsView.tsx`（15-35）、`RunsView.tsx`（28-50）。
+
+**脚本探针覆盖 + 定点读码（非逐行）**：`tools/sql.py`、`tools/business.py`（守卫与状态段）、`rag/qdrant_store.py`、`rag/store.py`、`rag/retriever.py`（BM25Index）、`core/llm/resilient.py`、`core/llm/openai_compat.py`、`core/llm/router.py`、`core/llm/pricing.py`、`observability/tracing.py`、`integrations/langgraph_adapter.py`、`config.py`（Agent/RateLimit/Auth/Tools Settings）。
+
+**未覆盖（本轮未审查，不表示无问题）**：`rag/chunking.py`、`tools/builtin.py` 其余工具（web_search/knowledge/memory 工具段 335-395、470-532）、`core/llm/embeddings.py`、`core/llm/fake.py`、`observability/metrics.py`、`logging.py`、`errors.py`（除 LLMContextLengthError 外）、`utils.py`（除 `parse_tool_arguments` 外）、`context.py`、`evals/dataset.py`、`cli.py`、`examples/*`、`datasets/*`、web 的 `KBView`/`ToolsView`/`App`/`styles.css`、Dockerfile/compose/ci.yml 的逐行核对（仅读了中-7 相关的中间件）。
+
+> 复现脚本：`/tmp/audit6/core/exp_*.py`、`/tmp/audit6/tools/*.py`、`/tmp/audit6/rag/s0*.py`、`/tmp/audit6/llm/r*.py`、`/tmp/audit6/server/mw_probe.py`（`.venv/bin/python -I` 运行）；前端用例 `/tmp/audit6/web/*.test.ts(x)`（`vitest run --config /tmp/audit6/web/vitest.config.ts --root /tmp/audit6/web`，9 条「期望行为」断言失败即对应上面 中-12/13/14 与前端低项）。本轮对仓库零改动，仅新增本节。
+
+---
+
+# 附：全库核对第五轮清单（原文存档，当日已全部修复）
 
 > **修复状态（2026-12-01 当日）**：以下全部条目已修复并逐项提交（每项一笔提交：代码 + 回归测试 + CHANGELOG 条目同笔，共 30 笔），每条末尾附修复提交 hash。设计层面风险一节为建议项，未随本批改动。
 
