@@ -864,3 +864,24 @@ async def test_knowledge_aclose_closes_the_store(tmp_path):
     await svc.aclose()
     with pytest.raises(sqlite3.ProgrammingError):
         svc.store.list_documents()
+
+
+# ───────────────────────── 在线验证追加：judge 条目不进确定性失败计数 ─────────────────────────
+
+
+def test_metric_failures_skip_judge_entries():
+    """llm_judge 条目（无 pass 键）不得计入 metric_failures——达标 judge 曾全被误计失败。
+
+    在线实测（glm-5.3-flash 评测 5 用例 judge 0.7~0.9 全达标）：metric_failures
+    却显示 llm_judge: 5。通过与否由 runner 按阈值联动 result.passed，确定性
+    失败计数只应覆盖带 "pass" 键的断言条目。
+    """
+    from myagent.evals.metrics import CaseResult, aggregate
+
+    results = [
+        CaseResult(case_id="a", passed=True, scores={"completed": {"pass": True}, "llm_judge": {"score": 0.9, "rationale": "好"}}),
+        CaseResult(case_id="b", passed=False, scores={"contains": {"pass": False}, "llm_judge": {"score": 0.4, "rationale": "偏题"}}),
+    ]
+    report = aggregate(results, dataset="d")
+    assert report["metric_failures"] == {"contains": 1}  # judge 分数不计入（达标与否看 passed 联动）
+    assert report["pass_rate"] == 0.5

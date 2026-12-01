@@ -3,6 +3,22 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式；条目中的 hash 对应 git 提交。
 同一类型内的多个批次按时间正序排列，批次用四级子标题标注。
 
+## [Unreleased]
+
+### Fixed
+
+#### 2026-12-01 真实模型在线验证（v0.3.0 tag 后，GLM glm-5.3-flash）
+
+- **评测报告的 metric_failures 不再误计 judge 条目**（在线验证实测发现）：`aggregate` 用 `entry.get("pass")` 统计确定性断言失败——llm_judge 条目是 `{"score", "rationale"}`（是否通过由 runner 按阈值联动 result.passed），没有 "pass" 键，恒被计为失败：在线实测 5 用例 judge 0.7~0.9 全达标，`metric_failures` 却显示 `llm_judge: 5`。现在只统计带 "pass" 键且为 False 的条目。回归测试：达标 judge 不进失败计数、未达标 judge 同样不计（passed 联动才是其判定通道）。
+
+### Changed
+
+- **评测数据集两用例健壮性修正**（在线验证实测发现）：①`order-status` 的 `expected_contains: ["已发货"]`——模型回答"已经发货啦～"事实正确但不含连续子串，放宽为词根"发货"（断言强度不减：答对必含）；②`refund-needs-approval` 的查询不带确认语义时，模型按 persona 要求停下来请用户确认而不发起退款调用（judge 0.9 的正确谨慎行为，11-29 首跑时它选择了直接发起——属单次波动）——查询补"商品和金额我已确认无误，直接办理"，实测停车触发稳定（approval 断言命中、预期终态 waiting_approval）。两用例重放均 PASS。
+
+### Docs
+
+- **0.3.0 真实模型在线验证记录**（GLM glm-5.3-flash / coding 端点，数据全部写入临时目录、仓库运行态零改动）：①ReAct 工具链路 PASS（get_order、流式回答、routed_model 如实、token 计数正常）；②退款审批全链路 PASS（真实发起 → 停车 `pending=process_refund` 执行前零执行 → 批准 → 恰好执行一次 → completed，第五轮高-1 修复后的恢复路径在真实模型下工作正常）；③Supervisor 多智能体 PASS（两轮 handoff 交 customer_service，get_order + create_ticket 真实调用，8 步完成）；④KB 入库 + 引用问答 PASS（PDF 入库、混合检索、页码引用、[n] 标注）；⑤customer_service 数据集评测首跑 3/5 → 数据集修正后 **4/5（80%）**，唯一失败为模型"先请确认再退款"的行为波动（重放实证修正后查询可稳定停车）+ judge 单次未出分，非平台缺陷。**已知边界实证**：定价快照未收录 `glm-5.3-flash`/`glm-4.5-flash` → `run.usage.cost` 恒 0、`max_cost_per_run` 成本预算对该型号不触发（token 计数与步数预算正常；技术债备忘"定价快照会过期"的实证，可用 `MYAGENT_MODELS.pricing` 覆盖）；`.env` 弱凭据 + 非回环监听的配置期告警实测正确触发。验证脚本在 /tmp（`online_verify/v1`–`v5`），全程未打印密钥。
+
 ## [0.3.0] - 2026-12-01
 
 ### Security

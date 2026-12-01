@@ -161,7 +161,10 @@ def aggregate(results: list[CaseResult], *, dataset: str = "", agent: str = "", 
     metric_failures: dict[str, int] = {}
     for result in results:
         for name, entry in result.scores.items():
-            if not entry.get("pass"):
+            # llm_judge 条目是 {"score", "rationale"}——无 "pass" 键（是否通过由
+            # runner 按阈值联动 result.passed），不参与确定性断言的失败计数
+            # （在线验证实测：0.7~0.9 达标的 judge 全被误计进 metric_failures）。
+            if "pass" in entry and not entry["pass"]:
                 metric_failures[name] = metric_failures.get(name, 0) + 1
     judge_scores = [
         entry["score"]
