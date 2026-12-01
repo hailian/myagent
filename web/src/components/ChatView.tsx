@@ -10,6 +10,7 @@ import {
 import { renderMarkdown } from "../lib/markdown";
 import { findParkedApproval } from "../lib/approval";
 import { eventBelongsToCurrentSession } from "../lib/sessionScope";
+import { appendDelta } from "../lib/chatStream";
 import { activateOnEnterSpace } from "../lib/a11y";
 
 interface ChatMessage {
@@ -166,16 +167,13 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
             ) {
               return;
             }
-            const { type, data, runId } = event;
+            const { type, data, runId, agent } = event;
             if (runId && !runIdRef.current) runIdRef.current = runId;
             if (type === "reasoning.delta" && data.text) {
-              const last = stream[stream.length - 1];
-              if (last && last.role === "assistant") last.reasoning = (last.reasoning || "") + data.text;
-              else stream.push({ role: "assistant", content: "", reasoning: String(data.text) });
+              // 低-4：delta 按 agent 分段（多智能体流不再把子代理输出与主管答案拼进同一段）
+              appendDelta(stream, String(data.text), agent, "reasoning");
             } else if (type === "message.delta" && data.text) {
-              const last = stream[stream.length - 1];
-              if (last && last.role === "assistant" && !last.toolName) last.content += data.text;
-              else stream.push({ role: "assistant", content: String(data.text) });
+              appendDelta(stream, String(data.text), agent);
             } else if (type === "tool.call") {
               stream.push({
                 role: "tool", content: "", toolName: String(data.tool),

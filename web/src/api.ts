@@ -237,7 +237,7 @@ export const api = {
 };
 
 export interface StreamCallbacks {
-  onEvent: (event: { type: string; runId?: string; seq?: number; data: Record<string, unknown> }) => void;
+  onEvent: (event: { type: string; runId?: string; seq?: number; agent?: string; data: Record<string, unknown> }) => void;
   signal?: AbortSignal;
 }
 
@@ -293,7 +293,14 @@ async function readSseStream(
           if (runId) progress.runId = runId;
           // lastSeq 在 onEvent 成功之后才推进（全库核对四 杂项）：先推进后投递
           // 会把投递失败的事件标记为已消费，续播时被跳过。
-          callbacks.onEvent({ type: type || data.type, runId, seq, data });
+          callbacks.onEvent({
+            type: type || data.type,
+            runId,
+            seq,
+            // 发出事件的 agent（多智能体流分段依据，第五轮 低-4）：AgentEvent dump 顶层字段
+            agent: typeof parsed.agent === "string" && parsed.agent ? parsed.agent : undefined,
+            data,
+          });
           if (seq !== undefined && Number.isFinite(seq)) progress.lastSeq = Math.max(progress.lastSeq, seq);
           if (type === "run.completed" || type === "run.failed" || type === "run.cancelled") done = true;
         }
@@ -345,7 +352,7 @@ async function recoverAfterDisconnect(
     attempt = plan.attempt;
     for (const event of dedupeReplayedEvents(payload.events || [], progress.lastSeq)) {
       progress.lastSeq = Math.max(progress.lastSeq, event.seq);
-      callbacks.onEvent({ type: event.type, runId: progress.runId, seq: event.seq, data: event.data || {} });
+      callbacks.onEvent({ type: event.type, runId: progress.runId, seq: event.seq, agent: event.agent ?? undefined, data: event.data || {} });
     }
   }
 }
