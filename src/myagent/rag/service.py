@@ -161,14 +161,18 @@ class KnowledgeService:
             # 默认 True = 第二次不填标题的入库静默替换第一份（实测两段不同内容
             # 只剩一篇「未命名文档」，第一份内容永久丢失）。
             title = f"未命名文档-{datetime.now():%Y%m%d-%H%M%S}-{new_id()[:8]}"
-        if replace_existing:
-            await self._delete_same_title(kb, title, principal=principal)
         document_id = new_id("doc")
         # page_map：解析器产出的"清洗后文本偏移 → 页码"映射。纯文本/API 直传为 None；
         # ingest_bytes（文件上传）路径取到映射后透传进来，否则 PDF 页码引用恒为空
         # （全库核对一 中-20：原实现硬编码 None，上传文件的引用全部丢页码）。
         chunks = chunk_with_metadata(text, size=chunk_size, overlap=chunk_overlap, title=title, page_map=page_map)
         vectors = await self.embedder.embed([c["text"] for c in chunks])
+        # 先嵌入、后删旧（全库核对六 中-3）：原顺序先删旧文档再嵌入——嵌入端点
+        # 瞬时不可用（LLMError）时旧文档已删、新文档未写，同标题更新变成数据丢失
+        # （实测库由 1 篇变 0 篇）。replace_existing 是默认值，控制台/CLI 的常规
+        # 更新都走这条路；失败抛错时旧文档原样保留，重试即可。
+        if replace_existing:
+            await self._delete_same_title(kb, title, principal=principal)
         stored = [
             StoredChunk(
                 id=f"{document_id}:{c['index']}",
@@ -214,8 +218,6 @@ class KnowledgeService:
         if not text.strip():
             raise RetrievalError(f"'{path.name}' contains no extractable text")
         resolved_title = title or guess_title(path, text)
-        if replace_existing:
-            await self._delete_same_title(kb, resolved_title, principal=principal)
         chunks = await _to_thread(
             functools.partial(
                 chunk_with_metadata, text, size=chunk_size, overlap=chunk_overlap, title=resolved_title, page_map=page_map
@@ -223,6 +225,9 @@ class KnowledgeService:
         )
         document_id = new_id("doc")
         vectors = await self.embedder.embed([c["text"] for c in chunks])
+        # 先嵌入、后删旧（全库核对六 中-3，与 ingest_text 同口径）：嵌入失败时旧文档原样保留
+        if replace_existing:
+            await self._delete_same_title(kb, resolved_title, principal=principal)
         stored = [
             StoredChunk(
                 id=f"{document_id}:{c['index']}",

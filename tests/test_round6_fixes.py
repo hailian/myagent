@@ -209,3 +209,39 @@ def test_ocr_ensure_loaded_download_path_does_not_deadlock(tmp_path, monkeypatch
             raise AssertionError("deadlock: _ensure_file nested lock acquisition hangs (中-2 回归)") from None
         except Exception as exc:  # noqa: BLE001 - 垃圾权重 → 加载报错（预期路径）
             assert "onnx" in str(exc).lower() or "protobuf" in str(exc).lower() or "模型" in str(exc), str(exc)
+
+
+# ───────────────────────── 中-3：replace_existing 先嵌入后删旧 ─────────────────────────
+
+
+async def test_replace_existing_keeps_old_document_when_embed_fails(tmp_path):
+    """中-3：同标题更新（replace_existing 默认 True）在嵌入失败时旧文档必须原样保留。"""
+    import pytest
+
+    from myagent.errors import LLMError
+    from myagent.rag.service import KnowledgeService
+    from myagent.rag.store import VectorStore
+    from tests.fake_embedder import FakeEmbedder
+
+    svc = KnowledgeService(VectorStore(tmp_path / "kb.db"), FakeEmbedder())
+    old = await svc.ingest_text("保修政策：整机保修 24 个月。", title="保修政策", kb="default")
+    assert len(await svc.list_documents("default")) == 1
+
+    class Outage:
+        async def embed(self, texts):
+            raise LLMError("embedding endpoint down")
+
+        async def embed_one(self, text):
+            raise LLMError("embedding endpoint down")
+
+    svc.embedder = Outage()
+    with pytest.raises(LLMError):
+        await svc.ingest_text("保修政策：整机保修 36 个月。", title="保修政策", kb="default")
+    docs = await svc.list_documents("default")
+    assert len(docs) == 1 and docs[0].id == old.id, "嵌入失败不得删除旧文档"
+
+    # 成功路径仍是"同标题替换"语义
+    svc.embedder = FakeEmbedder()
+    new = await svc.ingest_text("保修政策：整机保修 36 个月。", title="保修政策", kb="default")
+    docs = await svc.list_documents("default")
+    assert len(docs) == 1 and docs[0].id == new.id and docs[0].id != old.id
