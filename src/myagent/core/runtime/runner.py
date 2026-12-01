@@ -1032,7 +1032,13 @@ class AgentRunner:
     ) -> None:
         subject = session.subject
         ctx = self._tool_context(run, session, principal, state)
-        ctx.approved.update({c.id for m in state.messages if m.is_tool_call_request for c in m.tool_calls})
+        # 审批只放行本次人工批准的那一个调用（全库核对五 高-1）：原实现把历史全部
+        # tool_call id 一并放进 approved——id 由兼容层/解析器生成的部署（弱模型、
+        # 本地推理；本项目 DemoLLM 修复前每轮都从 call_0_0 起号）在停车→批准后，
+        # 模型下一轮复用旧 id 即可让**新的**危险调用免审批执行（实测：1 次审批、
+        # 退款执行 2 次）。历史里已执行的调用本就带结果、循环不会重跑；模型复用
+        # 旧 id 重发时按未审批停车——这正是审批门应拦截的情形（deny 后同 id 重发
+        # 原先也会被静默执行）。
         try:
             with bind(run_id=run.id, session_id=session.id, user_id=subject, agent=spec.name):
                 result = await loop.run(state, ctx, budget, subject=subject)

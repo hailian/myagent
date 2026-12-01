@@ -16,6 +16,10 @@
 
 ### Fixed
 
+#### 2026-12-01 全库核对第五轮（对应 list.md「第五轮」，条目编号即其 高/中/低-N）
+
+- **审批恢复只放行本次人工批准的调用**（高-1）：`_execute_resumed` 原先把历史**全部** tool_call id 一并放进 `ctx.approved`，而审批门只按 `call.id not in ctx.approved` 判定——tool_call id 由兼容层/解析器生成的部署（弱模型、本地推理端点；本项目 DemoLLM 修复前每轮都从 `call_0_0` 起号）在停车→批准之后，模型下一轮复用旧 id 即可让**新的**危险调用免审批执行（离线复现：1 次审批、`process_refund` 执行 2 次、run completed、`approval.required` 只有 1 条；id 每轮唯一的对照桩则正确二次停车）。现在恢复后的 ctx 不预放行任何历史 id：已执行的调用本就带结果、循环不会重跑；模型复用旧 id 重发时按未审批停车（deny 后同 id 重发原先也会被静默执行，一并堵住）。回归测试：id 复用桩下批准后必须二次停车、真实执行恰好一次。
+
 #### 2026-11-30 全库核对批次·第四轮
 
 - **SSE 实时事件 payload 归一化（README 截图实测发现的真实缺陷，第四轮补遗）**：`streamChat` 的 SSE `data:` 帧是完整 AgentEvent dump（真实载荷嵌在 `.data` 里），而 api.ts 把整个事件当 payload 透传给 `onEvent`——对话页**实时**工具卡与审批卡全部显示 "undefined"（`data.tool` 取不到）；`after_seq` 重放路径却直接返回 `event.data`，两条路径不一致、重放好的实时坏的，第四轮审查漏网（测试帧用的是扁平形状，未对齐服务端真实形状）。现归一化为内层 payload（带 `type`+`data` 外壳时解包），测试帧改用服务端真实形状并补回归用例。vitest 48→49。（对应 todo.md「全库核对第四轮」节，条目编号即其 高/中/低-N；杂项-34 为小项合并；修复状态与逐条 hash 见该节头部）
