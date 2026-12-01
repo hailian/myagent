@@ -55,6 +55,8 @@
 
 - **护栏 warn 模式留痕**（低）：五 低-5 让 `guardrail_injection_action=warn` 可配，但 runner 只看 `verdict.allowed`——warn 命中的注入尝试无事件、无日志、无 run 标注（实测相关日志 0 条），运营侧无法观测，warn 与"关闭"无异。现在 warn 命中发 `guardrail.blocked` 事件（带 `action:"warn"`、规则名与命中片段）+ WARNING 日志，放行行为不变；控制台/评测对该事件类型按未知类型忽略，持久化走既有脱敏通道。回归测试：warn 配置下 run 正常完成、事件与日志齐备。
 
+- **`/memory` 端点接线 `memory:*` 权限**（低）：`memory:*`（三 低-13 清点过的"定义后从未被检查"残余）——`GET /memory` 无 require：零权限 key 200（对照 `/audit` 403）、无 `memory:*` 的 viewer `DELETE /memory/{id}` 通过授权门、仅在查找时 404（黑盒实测）。现在读 `memory:read`、写 `memory:write`：editor 的 `memory:*` 前缀匹配不受影响，viewer/零权限 403。回归测试：黑盒三类 key 的读/删矩阵。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。

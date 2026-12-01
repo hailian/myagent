@@ -467,6 +467,9 @@ async def list_models(state: StateDep, principal: PrincipalDep):
 
 @platform_router.get("/memory")
 async def list_memory(state: StateDep, principal: PrincipalDep):
+    # memory:* 权限接线（全库核对六 低项）：权限定义后从未被检查——零权限 key
+    # 200（对照 /audit 403）、无 memory:* 的 viewer 通过授权门仅在查找时 404。
+    require(principal, "memory:read")
     if state.services.memory is None:
         return {"items": []}
     items = await state.services.memory.list_for(principal.subject)
@@ -475,6 +478,7 @@ async def list_memory(state: StateDep, principal: PrincipalDep):
 
 @platform_router.delete("/memory/{item_id}")
 async def delete_memory(item_id: str, state: StateDep, principal: PrincipalDep):
+    require(principal, "memory:write")
     if state.services.memory is None:
         raise HTTPException(404, detail="memory service disabled")
     deleted = await state.services.memory.forget(principal.subject, item_id)

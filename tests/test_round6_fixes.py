@@ -940,3 +940,38 @@ async def test_guardrail_warn_mode_emits_event_and_log(settings, caplog):
     blocked = [e for e in run.events if e.type == "guardrail.blocked"]
     assert blocked and blocked[0].data.get("action") == "warn" and blocked[0].data.get("rule") == "prompt_injection"
     assert any("guardrail warn" in r.getMessage() for r in caplog.records)
+
+
+# ───────────────────────── 低：/memory 端点接线权限 ─────────────────────────
+
+
+def test_memory_endpoints_require_memory_permission(tmp_path):
+    """低项：memory:* 定义后从未被检查——零权限 key 200、viewer 可删他人记忆。
+    修复后 viewer/零权限 403，editor（memory:*）不受影响。"""
+    from fastapi.testclient import TestClient
+
+    from myagent.config import ApiKeySpec, Settings
+    from myagent.server.app import create_app
+
+    settings = Settings(
+        environment="test",
+        data_dir=tmp_path / "data",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 't.db'}",
+        memory__enabled=True,
+        _env_file=None,
+    )
+    settings.auth.api_keys = {
+        "editor": ApiKeySpec(key="e" * 24, subject="ed", roles=["editor"]),
+        "viewer": ApiKeySpec(key="v" * 24, subject="vw", roles=["viewer"]),
+        "nobody": ApiKeySpec(key="n" * 24, subject="nb", roles=[], permissions=[]),
+    }
+    settings.cache.enabled = False
+    settings.ensure_dirs()
+    app = create_app(settings)
+    with TestClient(app) as client:
+        assert client.get("/api/v1/memory", headers={"X-API-Key": "n" * 24}).status_code == 403
+        assert client.get("/api/v1/memory", headers={"X-API-Key": "v" * 24}).status_code == 403
+        r = client.delete("/api/v1/memory/mem_x", headers={"X-API-Key": "v" * 24})
+        assert r.status_code == 403, f"viewer 不得过授权门：{r.json()}"
+        assert client.get("/api/v1/memory", headers={"X-API-Key": "e" * 24}).status_code == 200
+        assert client.delete("/api/v1/memory/mem_x", headers={"X-API-Key": "e" * 24}).status_code == 404
