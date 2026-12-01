@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from myagent.core.agents.spec import AgentSpec
 from myagent.core.events import EventType
 from myagent.core.llm.base import LLMChunk, ToolCallDelta, Usage, messages_to_openai
@@ -135,3 +137,80 @@ async def test_refresh_assets_rejects_unknown_subagents(settings, tmp_path, capl
         registry.refresh_assets()
     assert registry.get("supervisor").subagents != ["ghost_agent"]
     assert "ghost_agent" in caplog.text
+
+
+# ───────────────────────── 中-1：停车/取消窗口的普通异常与二次取消兜底 ─────────────────────────
+
+
+class _FailingUpdateStore:
+    """DB 写失败注入：waiting_approval 状态的 update_run 抛错（模拟 database is locked）。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def update_run(self, run):
+        if run.status is RunStatus.WAITING_APPROVAL:
+            raise RuntimeError("database is locked")
+        return await self._inner.update_run(run)
+
+
+class _SlowUpdateStore:
+    """update_run 慢 0.3s——制造取消处理器内的可取消窗口。"""
+
+    def __init__(self, inner, delay: float = 0.3):
+        self._inner = inner
+        self._delay = delay
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    async def update_run(self, run):
+        await asyncio.sleep(self._delay)
+        return await self._inner.update_run(run)
+
+
+async def _db_runner(settings, script):
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+
+    settings.ensure_dirs()
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    runner, _ = make_kernel(script, settings, specs=[REACT_SPEC])
+    runner.store = DatabaseStore(make_session_factory(engine))
+    return runner, engine
+
+
+async def test_parking_window_db_failure_fails_the_run(settings):
+    """停车写入窗口的普通异常（DB 锁）把 run 终态化 failed，而不是永久 running。"""
+    runner, engine = await _db_runner(settings, [turn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 1.0})])])
+    runner.store = _FailingUpdateStore(runner.store)
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款", wait=False)
+    await asyncio.sleep(0.3)
+    stored = await runner.get_run(run.id)
+    assert stored.status is RunStatus.FAILED, stored.status
+    assert stored.error and "database is locked" in stored.error
+    assert await runner.request_cancel(run.id) is False  # 已终态，槽已释放
+    await engine.dispose()
+
+
+async def test_double_cancel_during_terminal_write_still_finalizes(settings):
+    """取消处理器写终态期间再次取消：shield 保写入完成，run 终态 cancelled。"""
+    runner, engine = await _db_runner(settings, [turn(content="slow", delay=5.0)])
+    runner.store = _SlowUpdateStore(runner.store)
+    session = await runner.create_session("bob", "cs")
+    run = await runner.start_run(session.id, "你好", wait=False)
+    await asyncio.sleep(0.2)
+    assert await runner.request_cancel(run.id) is True
+    await asyncio.sleep(0.05)
+    # 第一次取消正卡在慢 update_run 上——第二次 cancel 不得把任务击落
+    assert await runner.request_cancel(run.id) is True
+    await asyncio.sleep(0.8)
+    stored = await runner.get_run(run.id)
+    assert stored.status is RunStatus.CANCELLED, stored.status
+    assert stored.finished_at is not None
+    assert await runner.request_cancel(run.id) is False
+    await engine.dispose()

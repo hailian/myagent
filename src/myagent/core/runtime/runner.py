@@ -630,42 +630,25 @@ class AgentRunner:
                 await self.store.update_run(run)
             except asyncio.CancelledError:
                 # 停车写入窗口被 request_cancel 的 task.cancel() 打断（全库核对四
-                # 中-6：原内层守卫只盖 emit 段，_persist_session/首个 update_run
-                # 悬空——CancelledError 在 except 块内不被同级处理器捕获，任务带
-                # 异常终止、DB 楔在 running）。按取消意图终态化并清理恢复快照
-                # （对齐全库核对三 高-1 的取消口径）。
-                run.status = RunStatus.CANCELLED
-                run.pending_call = None
-                run.output = "(run cancelled)"
-                run.finished_at = time.time()
-                staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while parking"})
-                run.events = self._collect_events(run, loop)
-                await self.store.update_run(run)
-                await loop.events.flush(staged)
-                await self._clear_recovery_snapshots(run.session_id)
+                # 中-6）。按取消意图终态化——终态写入自身再做二次取消兜底（全库
+                # 核对五 中-1：处理器内的 await 原先无兜底，第二次 cancel 会把任务
+                # 带异常击落、DB 楔在 running）。
+                await self._write_cancelled_terminal(run, loop, reason="cancelled while parking", clear_pending=True)
+                await self._cleanup_snapshots_best_effort(run.session_id)
                 self._drop_principal(run.id)
+                return
+            except Exception as exc:  # noqa: BLE001 - 停车写入窗口的普通异常（DB 锁/断连）也必须终态化（全库核对五 中-1）
+                await self._fail_run(run, loop, exc, budget=budget)
                 return
             return
         except RunCancelled:
-            run.status = RunStatus.CANCELLED
-            run.output = "(run cancelled)"
-            run.finished_at = time.time()
-            staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
-            run.events = self._collect_events(run, loop)
-            await self.store.update_run(run)
-            await loop.events.flush(staged)
-            await self._clear_recovery_snapshots(run.session_id)
+            await self._write_cancelled_terminal(run, loop, reason="cancelled by user")
+            await self._cleanup_snapshots_best_effort(run.session_id)
             self._drop_principal(run.id)
             return
         except asyncio.CancelledError:
-            run.status = RunStatus.CANCELLED
-            run.output = "(run cancelled)"
-            run.finished_at = time.time()
-            staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
-            run.events = self._collect_events(run, loop)
-            await self.store.update_run(run)
-            await loop.events.flush(staged)
-            await self._clear_recovery_snapshots(run.session_id)
+            await self._write_cancelled_terminal(run, loop, reason="cancelled by user")
+            await self._cleanup_snapshots_best_effort(run.session_id)
             self._drop_principal(run.id)
             return
         except Exception as exc:  # noqa: BLE001 - any loop failure fails the run visibly
@@ -705,6 +688,54 @@ class AgentRunner:
             "wall_clock_left": max(0.0, (budget.deadline or 0.0) - time.monotonic()),
         }
 
+    async def _persist_terminal(self, run: RunRecord, loop: Any, staged: Any) -> None:
+        await self.store.update_run(run)
+        await loop.events.flush(staged)
+
+    async def _persist_terminal_guarded(self, run: RunRecord, loop: Any, staged: Any) -> None:
+        """终态写入不被取消打断（全库核对五 中-1）：shield 让写入任务在取消信号下
+        继续跑，本协程吞掉取消信号重入等待直至写入完成；写入自身的真实异常只记日志。"""
+        persist = asyncio.ensure_future(self._persist_terminal(run, loop, staged))
+        while True:
+            if persist.done() and persist.cancelled():
+                logger.warning("run %s: terminal persist task was cancelled", run.id)
+                return
+            try:
+                await asyncio.shield(persist)
+                return
+            except asyncio.CancelledError:
+                logger.warning("run %s: cancel arrived during terminal write; persisting anyway", run.id)
+            except Exception:  # noqa: BLE001 - 终态化自身的存储故障只记日志（调用方已在异常处理中）
+                logger.exception("failed to persist terminal state for run %s", run.id)
+                return
+
+    async def _write_cancelled_terminal(
+        self, run: RunRecord, loop: Any, *, reason: str, clear_pending: bool = False, budget: Any = None
+    ) -> None:
+        """按取消意图写终态（全库核对五 中-1）：取消处理器自身的 await 窗口没有兜底时，
+        request_cancel 的第二次 cancel（或收口期间的存储故障）会把任务带异常击落，
+        DB 永远停在 running、并发槽泄漏、再取消返回 False。这里对 update_run/flush
+        做 (Exception, CancelledError) 双重兜底——尽力而为并留日志，终态写不进去时
+        启动收口（reconcile_orphan_runs）仍能兜底。"""
+        run.status = RunStatus.CANCELLED
+        run.output = "(run cancelled)"
+        if clear_pending:
+            run.pending_call = None
+        run.finished_at = time.time()
+        if budget is not None and not run.usage:
+            run.usage = self._terminal_usage(budget)  # 失败/取消也落 usage（全库核对四 杂项）
+        staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": reason})
+        run.events = self._collect_events(run, loop)
+        await self._persist_terminal_guarded(run, loop, staged)
+
+    async def _cleanup_snapshots_best_effort(self, session_id: str) -> None:
+        """终态化后的恢复快照清理尽力而为（全库核对五 中-1）：窗口内二次取消/存储
+        故障不再把任务带异常击落（快照残留由下一次同会话 run 的恢复入口校验兜底）。"""
+        try:
+            await self._clear_recovery_snapshots(session_id)
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001
+            logger.debug("recovery snapshot cleanup interrupted for session %s", session_id, exc_info=True)
+
     async def _fail_run(
         self, run: RunRecord, loop: Any, exc: BaseException, *, cancelled: bool = False, budget: Any = None
     ) -> None:
@@ -728,13 +759,8 @@ class AgentRunner:
         run.events = self._collect_events(run, loop)
         with contextlib.suppress(Exception):
             self._export_otel_spans(run, run.events)
-        try:
-            await self.store.update_run(run)
-            await loop.events.flush(staged)
-        except Exception:  # noqa: BLE001 - 终态化自身的存储故障只记日志（调用方已在异常处理中）
-            logger.exception("failed to persist terminal state for run %s", run.id)
-        with contextlib.suppress(Exception):
-            await self._clear_recovery_snapshots(run.session_id)
+        await self._persist_terminal_guarded(run, loop, staged)
+        await self._cleanup_snapshots_best_effort(run.session_id)
         self._drop_principal(run.id)
 
     async def _finalize_success(
@@ -1080,58 +1106,30 @@ class AgentRunner:
                 run.events = self._collect_events(run, loop)
                 await self.store.update_run(run)
             except asyncio.CancelledError:
-                # 二次停车写入窗口被取消（全库核对四 中-6）：审批认领时 DB 已置
-                # running、pending_call 已清——本段全部位于 except ApprovalRequired
-                # 处理器内，CancelledError 不被同级处理器捕获、任务带异常终止，
-                # DB 永远停在 running（并发 slot 泄漏、会话最终 429、无 API 可救）。
-                # 按取消意图终态化并清理恢复快照。
-                run.status = RunStatus.CANCELLED
-                run.pending_call = None
-                run.output = "(run cancelled)"
-                run.finished_at = time.time()
-                staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled while parking"})
-                run.events = self._collect_events(run, loop)
-                await self.store.update_run(run)
-                await loop.events.flush(staged)
-                await self._clear_recovery_snapshots(run.session_id)
+                # 二次停车写入窗口被取消（全库核对四 中-6）。按取消意图终态化——
+                # 终态写入自身再做二次取消兜底（全库核对五 中-1，首轮路径同款）。
+                await self._write_cancelled_terminal(
+                    run, loop, reason="cancelled while parking", clear_pending=True, budget=budget
+                )
+                await self._cleanup_snapshots_best_effort(run.session_id)
                 self._drop_principal(run.id)
+                return
+            except Exception as exc:  # noqa: BLE001 - 停车写入窗口的普通异常也必须终态化（全库核对五 中-1）
+                await self._fail_run(run, loop, exc, budget=budget)
                 return
             return
         except RunCancelled:
-            run.status = RunStatus.CANCELLED
-            run.finished_at = time.time()
-            run.usage = self._terminal_usage(budget)  # 失败/取消也落 usage（全库核对四 杂项）
-            staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
-            run.events = self._collect_events(run, loop)
-            await self.store.update_run(run)
-            await loop.events.flush(staged)
-            await self._clear_recovery_snapshots(run.session_id)
+            await self._write_cancelled_terminal(run, loop, reason="cancelled by user", budget=budget)
+            await self._cleanup_snapshots_best_effort(run.session_id)
             self._drop_principal(run.id)
             return
         except asyncio.CancelledError:
-            run.status = RunStatus.CANCELLED
-            run.finished_at = time.time()
-            run.usage = self._terminal_usage(budget)
-            staged = loop.events.stage(EventType.RUN_CANCELLED, {"reason": "cancelled by user"})
-            run.events = self._collect_events(run, loop)
-            await self.store.update_run(run)
-            await loop.events.flush(staged)
-            await self._clear_recovery_snapshots(run.session_id)
+            await self._write_cancelled_terminal(run, loop, reason="cancelled by user", budget=budget)
+            await self._cleanup_snapshots_best_effort(run.session_id)
             self._drop_principal(run.id)
             return
-        except Exception as exc:  # noqa: BLE001
-            run.status = RunStatus.FAILED
-            run.error = f"{exc.__class__.__name__}: {exc}"
-            run.finished_at = time.time()
-            run.usage = self._terminal_usage(budget)
-            staged = loop.events.stage(EventType.RUN_FAILED, {"error": run.error})
-            run.events = self._collect_events(run, loop)
-            with contextlib.suppress(Exception):
-                self._export_otel_spans(run, run.events)
-            await self.store.update_run(run)
-            await loop.events.flush(staged)
-            await self._clear_recovery_snapshots(run.session_id)
-            self._drop_principal(run.id)
+        except Exception as exc:  # noqa: BLE001 - 循环失败统一走 _fail_run（含终态写入兜底，全库核对五 中-1）
+            await self._fail_run(run, loop, exc, budget=budget)
             return
         try:
             await self._finalize_success(
