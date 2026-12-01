@@ -226,6 +226,11 @@ class ToolsSettings(BaseModel):
     # RLIMIT_FSIZE 只限单文件，配额检查在运行**前**——单次执行内敌意代码仍可写满
     # 磁盘；强对抗多租户需容器级隔离（配额镜像/overlay 上限）。
     sandbox_workspace_quota_mb: int = 512
+    # 会话工作区空闲保留期（全库核对六 中-6）：按空闲时长淘汰而非"最旧 N 个"——
+    # 后者可被恶意刷目录挤掉活跃会话的工作区（目录 mtime 只在增删条目时变化，
+    # 长期覆盖写文件的活跃会话反而更"旧"）。python_execute 每次执行都会在工作区
+    # 创建/删除运行脚本，活跃会话的目录 mtime 天然新鲜。0 = 不清理。
+    sandbox_workspace_retention_hours: int = 24
     http_allowed_hosts: list[str] = Field(default_factory=list)  # empty = block private nets only
     http_timeout: float = 20.0
     search_backend: Literal["auto", "none", "tavily", "static"] = "auto"

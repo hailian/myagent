@@ -587,13 +587,14 @@ def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: i
     """Run Python code in an isolated sandbox (pandas, numpy, matplotlib available).
     Files can be read/written in the workspace; print() output is returned."""
     root = sandbox_root(ctx)
-    # 顺手清理最旧的会话工作区（全库核对三 低-17）：clean_workspace 原先是死代码，
-    # 每会话一目录长期累积磁盘无界增长。仅保留最新 keep_last=50 个会话的工作区。
-    with contextlib.suppress(Exception):
-        removed = clean_workspace(root.parent)
-        if removed:
-            logger.info("cleaned %d stale sandbox workspace(s) under %s", removed, root.parent)
     settings = ctx.services.settings if ctx.services else None
+    # 顺手清理空闲超时的工作区（全库核对三 低-17 接线；全库核对六 中-6 改空闲
+    # 时长淘汰——"最旧 N 个"口径可被刷目录挤掉活跃会话的工作区）。
+    with contextlib.suppress(Exception):
+        retention = getattr(getattr(settings, "tools", None), "sandbox_workspace_retention_hours", 24) if settings else 24
+        removed = clean_workspace(root.parent, max_age_hours=float(retention or 0))
+        if removed:
+            logger.info("cleaned %d idle sandbox workspace(s) under %s", removed, root.parent)
     timeout = float(settings.tools.python_timeout) if settings else 60.0
     # duck-typed：旧 Settings 快照可能没有该字段（AGENTS 约定）
     tools_settings = getattr(settings, "tools", None) if settings else None
@@ -638,13 +639,25 @@ def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: i
     )
 
 
-def clean_workspace(root: Path, keep_last: int = 50) -> int:
-    """Delete the oldest session workspaces once there are more than ``keep_last``."""
-    if not root.exists():
+def clean_workspace(root: Path, *, max_age_hours: float = 24.0) -> int:
+    """Delete workspaces idle beyond the retention window（全库核对六 中-6）。
+
+    原实现按目录 mtime 淘汰"最旧的 N 个"——viewer 用 list_dir 刷 51 个新目录
+    即可把活跃会话的工作区挤进淘汰区（实测受害会话的产物被删除、随后读取报
+    FileNotFoundError）。改为空闲时长淘汰：目录 mtime 早于保留期才删。
+    python_execute 每次执行都会在工作区创建/删除运行脚本，活跃会话的目录
+    mtime 天然新鲜；max_age_hours<=0 表示不清理。
+    """
+    if not root.exists() or max_age_hours <= 0:
         return 0
-    dirs = sorted((d for d in root.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime)
+    cutoff = time.time() - max_age_hours * 3600
     removed = 0
-    for directory in dirs[:-keep_last] if len(dirs) > keep_last else []:
+    for directory in root.iterdir():
+        if not directory.is_dir():
+            continue
+        with contextlib.suppress(OSError):
+            if directory.stat().st_mtime >= cutoff:
+                continue
         shutil.rmtree(directory, ignore_errors=True)
         removed += 1
     return removed

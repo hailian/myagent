@@ -549,3 +549,39 @@ def test_sql_single_huge_cell_rejected_at_sqlite_layer(tmp_path):
     # 正常查询不受影响（小值 < 1MB 限制、4096 截断语义不变）
     result = sql.run_readonly_query(db, "SELECT v FROM t", max_rows=10, timeout=5.0)
     assert result["rows"] == [["x"]]
+
+
+# ───────────────────────── 中-6：工作区清理改空闲时长淘汰 ─────────────────────────
+
+
+async def test_clean_workspace_evicts_by_idle_time_not_rank(tmp_path):
+    """中-6：刷目录攻击不再挤掉活跃会话——只有空闲超过保留期的工作区被清理。"""
+    import os
+    import time
+
+    from myagent.tools import sandbox
+
+    base = tmp_path / "sandbox"
+    base.mkdir()
+    # 受害者：1 小时前写过产物（原实现按"最旧 N 个"排名会被新目录挤掉）
+    victim = base / "session_victim"
+    victim.mkdir()
+    (victim / "report.pdf").write_text("important artifact")
+    old = time.time() - 3600
+    os.utime(victim, (old, old))
+    # 攻击者：51 个新目录（原实现里它们把受害者挤出前 50）
+    for i in range(51):
+        (base / f"session_att{i}").mkdir()
+    # 真正过期的目录
+    stale = base / "session_old"
+    stale.mkdir()
+    ancient = time.time() - 48 * 3600
+    os.utime(stale, (ancient, ancient))
+
+    removed = sandbox.clean_workspace(base, max_age_hours=24)
+    assert removed == 1 and stale.exists() is False
+    assert victim.exists() and (victim / "report.pdf").exists(), "活跃（1h 前）工作区不得被挤掉"
+    assert len(list(base.iterdir())) == 52  # victim + 51 攻击目录，真正过期的 1 个被清
+
+    # 0 = 关闭清理
+    assert sandbox.clean_workspace(base, max_age_hours=0) == 0

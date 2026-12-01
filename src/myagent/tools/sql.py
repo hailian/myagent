@@ -87,10 +87,8 @@ class _QueryThread(threading.Thread):
             # 截断发生在整值物化**之后**。连接级 SQLITE_LIMIT_LENGTH 让巨值在
             # SQLite 层即报错，物化有硬上界（1MB，远超 4096 截断口径，合法单元格
             # 不受影响）。
-            try:
+            with contextlib.suppress(AttributeError, sqlite3.Error):  # 旧版 sqlite3 无 setlimit
                 conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1_000_000)
-            except (AttributeError, sqlite3.Error):  # pragma: no cover - 旧版 sqlite3 无 setlimit
-                pass
             conn.row_factory = sqlite3.Row
             cursor = conn.execute(_limit(self.sql, self.max_rows + 1))
             rows = cursor.fetchmany(self.max_rows + 1)

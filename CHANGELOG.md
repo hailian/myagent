@@ -35,6 +35,8 @@
 
 - **只读 SQL 单值物化上限**（中-5）：`fetchmany` 把整行取回后 `_jsonable` 才做 4096 字符截断——`hex(zeroblob(150MB))` 一行让 API 进程峰值内存 32→1034MB（连接未设 `SQLITE_LIMIT_LENGTH`，默认 1GB）。现在连接级 `setlimit(SQLITE_LIMIT_LENGTH, 1MB)`：巨值在 SQLite 层即报 `string or blob too big`（DataError），物化有硬上界；1MB 远超 4096 截断口径，合法单元格不受影响。回归测试：巨值查询快速报错且 RSS 增长有界、正常查询行为不变。
 
+- **工作区清理改空闲时长淘汰**（中-6）：`clean_workspace` 按目录 mtime 淘汰"最旧的 50 个"——viewer 只需 `list_dir`（`tool:invoke:read`）刷出 51 个新会话目录，即可把活跃会话的工作区挤进淘汰区（实测受害会话的 `report.pdf` 被删除、随后读取 FileNotFoundError；目录 mtime 只在增删条目时变化，长期覆盖写文件的活跃会话反而更"旧"）。改为空闲时长淘汰：目录 mtime 早于保留期（`MYAGENT_TOOLS__SANDBOX_WORKSPACE_RETENTION_HOURS`，默认 24h，0 关闭）才删——`python_execute` 每次执行都在工作区创建/删除运行脚本，活跃会话天然新鲜。回归测试：51 目录挤出攻击下受害工作区完好、过期目录被清、0 关闭路径。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
