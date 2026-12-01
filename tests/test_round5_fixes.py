@@ -585,3 +585,20 @@ def test_denied_manual_invocation_is_audited(tmp_path):
         records = client.get("/api/v1/audit", params={"action": "tool.invoke"}, headers=admin).json()["records"]
         assert len(records) == 1, records
         assert records[0]["actor"] == "vic" and records[0]["outcome"] == "denied"
+
+
+# ───────────────────────── 低-3：带国家码前缀的手机号脱敏 ─────────────────────────
+
+
+def test_redact_masks_prefixed_mobile_numbers():
+    """+86 / 0086 / 86 前缀手机号不再漏网，且保留前缀、不动无关数字。"""
+    from myagent.security.redact import redact_text
+
+    assert redact_text("手机 13812345678 请联系") == "手机 138****5678 请联系"
+    assert redact_text("+8613812345678") == "+86138****5678"
+    assert redact_text("+86 138 1234 5678") == "+86 138****5678"
+    assert redact_text("008613812345678") == "0086138****5678"
+    assert redact_text("8613812345678") == "86138****5678"
+    # 非 1[3-9] 段、夹在更长数字串里的号码不受影响
+    assert redact_text("订单 113812345678 号") == "订单 113812345678 号"
+    assert redact_text("时间戳 1700000000000") == "时间戳 1700000000000"

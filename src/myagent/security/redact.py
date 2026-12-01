@@ -19,8 +19,11 @@ _BANK_CARD_MASK = "***-****-****-****"
 _PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # mainland China ID card (18 digits, last may be X) — before the shorter numeric rules
     (re.compile(r"(?<![\dX])(\d{6})(\d{8})(\d{3}[\dX])(?![\dX])"), r"\1********\3"),
-    # mainland China mobile phone
-    (re.compile(r"(?<!\d)(1[3-9]\d)(\d{4})(\d{4})(?!\d)"), r"\1****\3"),
+    # mainland China mobile phone（全库核对五 低-3）：+86 / 0086 / 86 国家码前缀
+    # （可带空格/连字符）原先不匹配——"(?<!\d)" 使 "+86138…" 整串漏网（实测 8/8
+    # 样本明文落库，个别还碰巧过 Luhn 被错当卡号遮蔽）；分组分隔符同样容忍
+    # （"+86 138 1234 5678" 原先落到卡号正则被整段遮蔽）。
+    (re.compile(r"(?<!\d)((?:\+?86|0086)[ -]?)?(1[3-9]\d)(?:[ -]?(\d{4}))(?:[ -]?(\d{4}))(?!\d)"), r"\1\2****\4"),
     # email local part
     (re.compile(r"([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"), r"\1***\2"),
 ]
