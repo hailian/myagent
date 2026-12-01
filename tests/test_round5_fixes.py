@@ -522,7 +522,11 @@ async def test_delete_session_cancels_active_runs_and_leaves_no_rows(settings):
     run = await runner.start_run(session.id, "q", wait=False)
     await asyncio.sleep(0.2)
     assert await runner.delete_session(session.id) is True
-    await asyncio.sleep(0.5)  # 给取消处理程序落地时间
+    for _ in range(50):  # 确定性等待：取消处理程序落地（任务表清空）而非固定睡眠
+        if not runner._tasks:
+            break
+        await asyncio.sleep(0.1)
+    assert not runner._tasks
     assert await runner.get_session(session.id) is None
     # 修复前：取消终态写入经 merge 把已删行连事件写回（悬挂 run），且 run 照常 completed
     assert await runner.get_run(run.id) is None
@@ -729,3 +733,28 @@ def test_max_tokens_param_error_is_not_context_overflow():
         body=None,
     )
     assert classify_provider_error(exc2, provider="vllm", model="m").code == "llm_context_length_exceeded"
+
+
+# ───────────────────────── 低-10：fallback 模型接线 metrics ─────────────────────────
+
+
+def test_fallback_models_receive_metrics():
+    """降级链的 fallback 构造必须拿到 metrics（修复前降级调用在 /metrics 不可见）。"""
+    from myagent.config import ModelSpec, RoutingSettings
+    from myagent.core.llm.router import ModelRouter, build_llm
+
+    calls: list[tuple[str, object]] = []
+
+    def factory(spec, fallbacks, **kwargs):  # noqa: ANN001, ANN202
+        calls.append((spec.name, kwargs.get("metrics")))
+        return build_llm(spec, fallbacks, **kwargs)  # 递归构造真实降级链
+
+    specs = {
+        "main": ModelSpec(name="main", model="m1", fallbacks=["backup"]),
+        "backup": ModelSpec(name="backup", model="m2"),
+    }
+    router = ModelRouter(specs, RoutingSettings(), llm_factory=factory, metrics="METRICS-SENTINEL")
+    llm = router.llm("main")  # 触发主模型与降级链的构造
+    assert ("main", "METRICS-SENTINEL") in calls
+    fallback_llm = llm.fallbacks[0]
+    assert getattr(fallback_llm, "metrics", None) == "METRICS-SENTINEL"  # 修复前 None

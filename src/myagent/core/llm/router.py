@@ -75,7 +75,9 @@ def build_llm(
             metrics=metrics,
             on_event=on_event,
         )
-    fallbacks = [build_llm(fallback) for fallback in fallback_specs]
+    # fallback 同样接 metrics/on_event（全库核对五 低-10）：原递归不传——降级链
+    # 的调用在 /metrics 不可见（tool/LLM 指标漏统计）、circuit 事件无人订阅。
+    fallbacks = [build_llm(fallback, metrics=metrics, on_event=on_event) for fallback in fallback_specs]
     return ResilientLLM(
         inner,
         fallbacks=fallbacks,
