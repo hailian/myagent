@@ -119,3 +119,66 @@ async def test_cancel_parked_persists_terminal_event(settings):
     cancelled = next(e for e in stored.events if e.type == "run.cancelled")
     approval = next(e for e in stored.events if e.type == "approval.required")
     assert cancelled.seq > approval.seq
+
+
+# ───────────────────────── 中-1：批准执行入任务 + 删会话不复活消息行 ─────────────────────────
+
+
+async def test_delete_session_during_approval_execution(settings):
+    """中-1：批准的工具内联执行期间删会话——执行可被取消、消息行不复活。"""
+    from sqlalchemy import text
+
+    from myagent.core.tools.base import RiskLevel
+    from myagent.core.tools.base import tool as tool_decorator
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+
+    script = [
+        turn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 1.0})]),
+        turn(tool_calls=[("get_order", {"order_id": "ORD-2"})]),
+        turn(content="final"),
+    ]
+    runner, llm = make_kernel(script, settings, specs=[REACT_SPEC])
+    runner.store = store
+    calls: list[dict] = []
+
+    @tool_decorator(description="退款", risk_level=RiskLevel.DANGEROUS, name="process_refund")
+    async def slow_refund(order_id: str, amount: float) -> str:
+        calls.append({"order_id": order_id})
+        await asyncio.sleep(1.0)
+        return f"订单 {order_id} 已退款"
+
+    runner.services.registry.register(slow_refund, replace=True)
+
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款", wait=True)
+    assert run.status is RunStatus.WAITING_APPROVAL
+
+    approve_task = asyncio.create_task(runner.decide_approval(run.id, "approve"))
+    while not calls:  # 工具已开始执行（此刻 run 在 _tasks 中、可取消）
+        await asyncio.sleep(0.02)
+    deleted = await runner.delete_session(session.id)
+    assert deleted is True
+    await approve_task
+    await asyncio.sleep(0.2)
+
+    async def count(table: str) -> int:
+        # run_events 无 session_id 列，按 run_id 关联
+        if table == "run_events":
+            sql, params = "SELECT COUNT(*) FROM run_events WHERE run_id=:s", {"s": run.id}
+        else:
+            col = "id" if table == "sessions" else "session_id"
+            sql, params = f"SELECT COUNT(*) FROM {table} WHERE {col}=:s", {"s": session.id}
+        async with engine.connect() as conn:
+            return (await conn.execute(text(sql), params)).scalar()
+
+    assert await count("sessions") == 0
+    assert await count("runs") == 0
+    assert await count("messages") == 0, "已删会话的消息行不得被批准执行窗口复活"
+    assert await count("run_events") == 0
+    assert len(calls) <= 1  # 顶多执行过一次（取消打断 sleep），不会跑完后续轮次
+    assert await runner.get_run(run.id) is None
+    await engine.dispose()

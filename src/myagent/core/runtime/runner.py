@@ -496,6 +496,16 @@ class AgentRunner:
                 fresh = await self.store.get_session(session.id)
             except Exception:  # noqa: BLE001 - 存储不可用时退回原行为，由 save_session 报错
                 fresh = None
+                vanished = False
+            else:
+                vanished = fresh is None
+            if vanished:
+                # 会话已被删除（全库核对六 中-1）：批准执行窗口内 DELETE /sessions
+                # 到达时，原先退回"整表覆盖"分支把消息行原样 INSERT 回已删会话
+                # （实测留下 6 行孤儿消息）。跳过持久化：run 行不复活（update_run
+                # 条件 UPDATE 兜底），消息行也不复活。
+                logger.info("session %s vanished; skipping persist", session.id)
+                return
             if fresh is not None:
                 known = {m.id for m in fresh.messages}
                 merged = list(fresh.messages)
@@ -1017,12 +1027,37 @@ class AgentRunner:
 
         if decision == "approve":
             # Execute the pending call now (approved), then continue the loop.
+            # 批准的工具执行登记为可取消任务（全库核对六 中-1）：原先内联在本请求
+            # 协程里——执行期间 run 不在 _tasks，request_cancel 对它返回 False，
+            # DELETE /sessions 对在途审批无能为力（工具照常执行、消息行被写回已删
+            # 会话）。登记后取消/删会话与普通运行中 run 同语义。
+            ctx = self._tool_context(run, session, principal, state)
+            ctx.approved.add(pending.id)
+            if not any(m.is_tool_call_request and pending.id in {c.id for c in m.tool_calls} for m in state.messages):
+                state.add(Message(role=Role.ASSISTANT, content="", tool_calls=[pending]))
+            exec_task: asyncio.Task = asyncio.create_task(
+                loop.run_tools([pending], ctx, budget, state=state),
+                name=f"run:{run.id}:pending",
+            )
+            self._tasks[run.id] = exec_task
+            exec_task.add_done_callback(
+                lambda t, rid=run.id: self._tasks.pop(rid, None) if self._tasks.get(rid) is t else None
+            )
             try:
-                ctx = self._tool_context(run, session, principal, state)
-                ctx.approved.add(pending.id)
-                if not any(m.is_tool_call_request and pending.id in {c.id for c in m.tool_calls} for m in state.messages):
-                    state.add(Message(role=Role.ASSISTANT, content="", tool_calls=[pending]))
-                await loop.run_tools([pending], ctx, budget, state=state)
+                await exec_task
+            except asyncio.CancelledError:
+                # 批准执行窗口被取消（工具可能已执行/执行到一半）：按取消意图终态化，
+                # 已产生的结果先落会话（未删除时）；不向请求方传播取消——决策本身
+                # 已发生，端点照常返回 cancelled 状态的 run。
+                self._tasks.pop(run.id, None)
+                with contextlib.suppress(Exception):
+                    await self._persist_session(session, state)
+                await self._write_cancelled_terminal(
+                    run, loop, reason="cancelled during approval execution", budget=budget
+                )
+                await self._cleanup_snapshots_best_effort(run.session_id)
+                self._drop_principal(run.id)
+                return await self.store.get_run(run.id) or run
             except Exception as exc:
                 # 执行阶段失败：工具可能已执行（或执行到一半）——绝不能退回
                 # waiting_approval 让审批重放（危险工具会二次执行）。终态化为

@@ -17,6 +17,8 @@
 
 - **停车 run 取消的终态事件落 `run_events`**（中-8）：`_cancel_parked` 的新建 emitter 把终态帧 `stage` 后直接 `update_run(run)`——此时 `run.events` 停留在停车时点，`GET /runs/{id}/events` 重放里永远没有 `run.cancelled`（实测 status 已是 cancelled 而事件末尾仍是 `approval.required`），README 声明的断线重放通道对这条终态永远缺最后一帧；且该路径的 `update_run` 无兜底，DB 写失败时终态帧连同状态一起丢失。现在与 `_persist_terminal` 同口径：`run.events` 整表替换为 emitter 的完整序列（重放历史 + 终态帧）、写库失败只记日志不扣发终态帧。回归测试：取消停车 run 后 `run.cancelled` 在 run.events 且 seq 排在 `approval.required` 之后。
 
+- **批准执行入可取消任务、已删会话不再被复活消息行**（中-1）：approve 路径把被批准的工具**内联在 HTTP 请求协程里**执行——执行期间 run 不在 `_tasks`，`request_cancel` 对它返回 False；`DELETE /sessions` 到达时工具照常执行，恢复 run 继续调模型（实测删除后又调 2 次），收尾 `_persist_session` 退回整表覆盖分支把 6 行消息 INSERT 回已删会话。现在：①批准执行登记为 `_tasks` 任务（取消/删会话与运行中 run 同语义；取消窗口按取消意图终态化、已产生结果先落会话、端点照常返回 cancelled 状态）；②`_persist_session` 区分「会话已删」（跳过持久化）与「存储故障」（退回原行为报错）。回归测试：慢退款执行中删会话 → sessions/runs/messages/run_events 四表 0 行、退款至多执行一次。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
