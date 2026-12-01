@@ -183,6 +183,10 @@ class AgentSettings(BaseModel):
     max_steps: int = 12
     step_max_iterations: int = 5  # ReAct iterations allowed per plan step
     approval_policy: Literal["never", "dangerous", "write_and_dangerous"] = "dangerous"
+    # 审批人与发起人分离（第五轮设计风险 R3）：默认 false——单操作者部署里
+    # "自己发起、自己批准"是刻意的 HITL 模型；多租户开启后，审批端点拒绝与
+    # run 发起人相同 subject 的审批决策（403），防自批危险操作。
+    approval_require_different_subject: bool = False
     max_cost_per_run: float = 2.0
     max_seconds_per_run: float = 300.0
     output_guardrails: bool = True

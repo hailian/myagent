@@ -12,6 +12,10 @@ from myagent.core.events import EventType
 from myagent.core.llm.base import LLMChunk, ToolCallDelta, Usage, messages_to_openai
 from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.core.runtime.runner import RunStatus
+from myagent.security.permissions import Principal
+
+# 审批路由请求模型（进程内直调路由用）
+from myagent.server.routers import ApprovalRequest as _ApprovalRequest
 
 from .test_agent_kernel import REACT_SPEC, make_kernel
 
@@ -906,3 +910,75 @@ def test_glm_5_3_flash_pricing_is_known():
     usage.cost = pricing.cost(input_tokens=usage.input_tokens, output_tokens=usage.output_tokens, cached_tokens=usage.cached_tokens)
     assert abs(usage.cost - (800_000 * 0.15 + 200_000 * 0.03 + 1_000_000 * 0.50) / 1_000_000) < 1e-9
     assert lookup_pricing("glm-5.3-flash-2026xxxx") is not None  # 前缀匹配忽略日期后缀
+
+
+# ───────────────────────── 设计风险 R3：审批人与发起人分离（opt-in） ─────────────────────────
+
+
+async def _park_a_refund(state, subject: str):
+    """离线 DemoLLM 发起退款到停车（生产同路径，进程内直调——不起 SSE 流）。"""
+    principal = Principal.from_roles(subject, ["editor"])
+    session = await state.runner.create_session(subject, "customer_service")
+    run = await state.runner.start_run(
+        session.id, "帮我给订单 ORD20240001 办理退款，退订单里买的商品，金额按实付，我已确认无误", principal=principal, wait=False
+    )
+    for _ in range(100):
+        run = await state.runner.get_run(run.id)
+        if run.status.value in ("waiting_approval", "completed", "failed"):
+            break
+        await asyncio.sleep(0.2)
+    assert run.status.value == "waiting_approval", run.status
+    return run
+
+
+async def test_approval_subject_separation_is_opt_in(tmp_path):
+    """开启后发起人自批 403、跨属主审批人（admin）放行；默认关闭保持既有 HITL 行为。
+
+    权限模型注记：run 属主私有——其他 editor 在属主检查就被 404（fail-closed），
+    开启分离开关后实际的跨属主审批人是 admin（"*" 通配）。分离开关在属主检查
+    与 require(approval:decide) 之后生效。
+    """
+    from myagent.config import Settings
+    from myagent.errors import PermissionDeniedError
+    from myagent.server.routers import decide_approval as approval_route
+    from myagent.server.state import build_state, shutdown, startup
+
+    for enabled in (False, True):
+        settings = Settings(
+            environment="test",
+            data_dir=tmp_path / f"sep_{int(enabled)}",
+            database_url=f"sqlite+aiosqlite:///{tmp_path / f'sep_{int(enabled)}.db'}",
+            _env_file=None,
+        )
+        settings.agent.approval_require_different_subject = enabled
+        settings.rate_limit.enabled = False
+        settings.ensure_dirs()
+        state = build_state(settings)
+        # 知识/记忆链路换 FakeEmbedder：真实 fastembed 权重缓存在 tmp data_dir，
+        # 全新目录需联网下载——离线测试不得依赖网络（黄金法则 1）
+        from .fake_embedder import FakeEmbedder
+
+        fake = FakeEmbedder()
+        state.services.knowledge.embedder = fake
+        if state.services.memory is not None:
+            state.services.memory.embedder = fake
+        await startup(state)
+        try:
+            run = await _park_a_refund(state, "alice")
+            body = _ApprovalRequest(decision="approve")
+            alice = Principal.from_roles("alice", ["editor"])
+            root = Principal.admin("root")
+            if enabled:
+                try:
+                    await approval_route(run.id, body, state=state, principal=alice)
+                    raise AssertionError("开启后发起人自批必须被拒")
+                except PermissionDeniedError as exc:
+                    assert "APPROVAL_REQUIRE_DIFFERENT_SUBJECT" in str(exc)
+                # 跨属主审批人放行（审批链路完整执行 → 后台恢复）
+                result = await approval_route(run.id, body, state=state, principal=root)
+                assert result["run"]["status"] in ("running", "completed")
+            else:
+                result = await approval_route(run.id, body, state=state, principal=alice)
+                assert result["run"]["status"] in ("running", "completed")  # 默认关闭：自批照常
+        finally:
+            await shutdown(state)

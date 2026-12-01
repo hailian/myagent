@@ -331,6 +331,13 @@ async def decide_approval(run_id: str, body: ApprovalRequest, state: StateDep, p
     if session is None or not can_access_session(principal, session.subject):
         raise HTTPException(404, detail="run not found")  # fail-closed（全库核对三 低-21）
     require(principal, "approval:decide")
+    # 审批人与发起人分离（第五轮设计风险 R3，opt-in）：默认关闭保持单操作者
+    # HITL 模型；多租户开启后，发起人不得批准自己的危险操作。
+    if state.settings.agent.approval_require_different_subject and principal.subject == session.subject:
+        raise PermissionDeniedError(
+            "审批人与发起人必须不同（MYAGENT_AGENT__APPROVAL_REQUIRE_DIFFERENT_SUBJECT=true）",
+            details={"run_subject": session.subject, "approver": principal.subject},
+        )
     if run.status.value != "waiting_approval":
         # 对非停车 run 提交审批是调用方错误：409 而非 500（审计 P2，原实现
         # 落到 runner 的 ValueError 被兜底成 internal_error）
