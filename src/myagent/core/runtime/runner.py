@@ -704,7 +704,15 @@ class AgentRunner:
         }
 
     async def _persist_terminal(self, run: RunRecord, loop: Any, staged: Any) -> None:
-        await self.store.update_run(run)
+        # 终态事件必须送达（全库核对五 中-1 回归追加）：update_run 抛错时原先连同
+        # flush 一起跳过——SSE 订阅者收不到终态帧，只能干等 600s 空闲超时（实测：
+        # update_run 的 IntegrityError 让每个 SSE 用例各挂 10 分钟）。状态写不进库
+        # 是存储故障，但终态帧不依赖 DB，照常投递；订阅者据此收场，残留的 running
+        # 行由启动收口（reconcile_orphan_runs）兜底。
+        try:
+            await self.store.update_run(run)
+        except Exception:  # noqa: BLE001 - 存储故障：记录后仍投递终态事件
+            logger.exception("failed to persist terminal state for run %s; delivering terminal event anyway", run.id)
         await loop.events.flush(staged)
 
     async def _persist_terminal_guarded(self, run: RunRecord, loop: Any, staged: Any) -> None:

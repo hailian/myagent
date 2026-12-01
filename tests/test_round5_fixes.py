@@ -1037,3 +1037,35 @@ def test_must_cite_rejects_out_of_range_markers():
         )(),
     )
     assert proper.scores["citation"]["pass"] is True
+
+
+# ───────────────────────── 中-11 回归追加：update_run 只写携带列、已删行不复活 ─────────────────────────
+
+
+async def test_update_run_only_writes_carried_columns_and_never_resurrects(tmp_path):
+    """条件 UPDATE 的两个不变量：①不把 _run_to_row 未携带的列（trace_json，NOT NULL）
+    写成 None（实测 IntegrityError → 每个 SSE 用例挂满 600s）；②已删 run 不复活。"""
+    from sqlalchemy import text
+
+    from myagent.core.runtime.runner import RunRecord
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+
+    engine = make_engine(f"sqlite+aiosqlite:///{tmp_path / 'u.db'}")
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    run = RunRecord(id="run_x", session_id="sess_x", agent="general", input="q")
+    await store.create_run(run)
+    run.status = RunStatus.COMPLETED
+    run.output = "done"
+    run.finished_at = 1.0
+    await store.update_run(run)
+    loaded = await store.get_run("run_x")
+    assert loaded.status is RunStatus.COMPLETED and loaded.output == "done"
+    async with engine.connect() as conn:
+        trace = (await conn.execute(text("SELECT trace_json FROM runs WHERE id='run_x'"))).scalar()
+    assert trace == "[]"  # INSERT 默认值保持，未被 None 覆盖
+    await store.delete_session("sess_x")  # 级联删 run 行（无会话行时返回 False，不影响 run 的删除）
+    assert await store.get_run("run_x") is None
+    await store.update_run(run)  # 已删 run：条件 UPDATE 不命中——不复活、不抛错
+    assert await store.get_run("run_x") is None
+    await engine.dispose()

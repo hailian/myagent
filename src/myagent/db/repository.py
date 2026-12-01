@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from sqlalchemy import Integer, delete, func, select, update
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..core.events import AgentEvent, EventType
@@ -170,13 +171,25 @@ class DatabaseStore(SessionStore):
 
     async def update_run(self, run: RunRecord) -> None:
         async with self.factory() as session:
-            # 已删 run 不复活（全库核对五 中-11）：delete_session 会级联删 run 行，
-            # 而在途 run 被取消后的终态写入（session.merge）原先把已删行连同事件
-            # 原样 INSERT 回库——删除会话后库里留下 completed 的悬挂 run。跳过。
-            exists = (await session.execute(select(RunRow.id).where(RunRow.id == run.id))).scalar_one_or_none()
-            if exists is None:
+            # 已删 run 不复活（全库核对五 中-11 及其全文件回归追加）：delete_session
+            # 会级联删 run 行，在途 run 被取消后的终态写入不得把它写回。初版用
+            # "SELECT 存在检查 + merge"两步——与 DELETE 并发交错时 SELECT 读到存在、
+            # merge（UPSERT）落在删除之后，已删行照样复活（全文件跑高概率复现）。
+            # 条件 UPDATE 单语句原子：行不存在则 rowcount==0，直接跳过（事件一并
+            # 不写），从根上消除复活窗口。
+            row = _run_to_row(run)
+            # 只写 _run_to_row 实际携带的列（与原 merge 语义一致）：getattr 遍历全部列
+            # 会把构造器未设置的列（trace_json——NOT NULL、靠 INSERT 默认值）取成 None
+            # 写回，直接违反非空约束（实测 IntegrityError → 终态写不进库）。
+            row_state = sa_inspect(row)
+            values = {
+                attr.columns[0].name: row_state.dict[attr.key]
+                for attr in row_state.mapper.column_attrs
+                if attr.key in row_state.dict and attr.key != "id"
+            }
+            result = await session.execute(update(RunRow).where(RunRow.id == run.id).values(values))
+            if not result.rowcount:
                 return
-            await session.merge(_run_to_row(run))
             # 事件增量写：只插入尚未持久化的 seq（一次 run 内 update_run 会被
             # 多次调用——停车/终态各一次，逐 token 事件×全量删插是写放大，
             # 且 keep=1000 环形截断会把早期 tool.call 从内存挤掉，全量重写
