@@ -415,3 +415,30 @@ async def test_empty_ingest_title_generates_unique_titles(settings, tmp_path):
     hits_b = await svc.search("退款", kb="default")
     assert any("保修期十二个月" in h.text for h in hits_a)  # 第一份仍在库且可召回
     assert any("退款三到五个工作日" in h.text for h in hits_b)
+
+
+# ───────────────────────── 中-8：MemoryStore 并发写不再报错丢数据 ─────────────────────────
+
+
+def test_memory_store_concurrent_writes_are_serialized(tmp_path):
+    """8 线程并发 upsert+bump_hits：零异常、零丢行（修复前 17 次异常/丢 42 行）。"""
+    from myagent.core.memory import MemoryItem, MemoryStore
+
+    store = MemoryStore(tmp_path / "memory.db")
+    errors: list[str] = []
+
+    def writer(t: int) -> None:
+        for i in range(40):
+            try:
+                store.upsert(MemoryItem(id=f"m{t}-{i}", subject=f"s{t}", text=f"事实 {t}-{i}", importance=0.5))
+                store.bump_hits([f"m{t}-{i}"])
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{exc.__class__.__name__}: {exc}")
+
+    import concurrent.futures
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(writer, range(8)))
+    assert errors == [], sorted(set(errors))[:3]
+    assert store._conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 320
+    assert store._conn.execute("SELECT MIN(hits) FROM memories").fetchone()[0] == 1

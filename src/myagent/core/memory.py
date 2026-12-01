@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -86,6 +87,13 @@ class MemoryStore:
         self.path = str(path)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
+        # 写操作互斥（全库核对五 中-8）：共享连接 check_same_thread=False 且
+        # upsert/delete/bump_hits 经 to_thread 并发进入——execute 与 commit 两步
+        # 无锁时互相收掉对方的事务："cannot commit - no transaction is active" /
+        # "cannot start a transaction within a transaction"（实测 8 线程一轮 17 次
+        # 异常、丢 42/2400 行；生产路径外层 suppress(Exception) 完全静默）。
+        # knowledge.db 的同款修复（全库核对二 中-14）当时漏掉了 memory.db。
+        self._write_lock = threading.Lock()
         self._conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS memories (
@@ -104,31 +112,37 @@ class MemoryStore:
             """
         )
         self._conn.commit()
+        # WAL + busy_timeout 对齐主库与 knowledge.db（journal_mode=delete 时并行
+        # 访问即 database is locked）
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
 
     # ───────────────────────── CRUD (sync; callers wrap in to_thread) ─────────────────────────
     def upsert(self, item: MemoryItem) -> MemoryItem:
-        self._conn.execute(
-            "INSERT INTO memories (id, subject, text, kind, importance, embedding, created_at, updated_at, hits, metadata) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET text=excluded.text, kind=excluded.kind, importance=excluded.importance, "
-            "embedding=excluded.embedding, updated_at=excluded.updated_at, hits=excluded.hits, metadata=excluded.metadata",
-            (
-                item.id,
-                item.subject,
-                item.text,
-                item.kind,
-                item.importance,
-                _dump(item.embedding),
-                item.created_at,
-                item.updated_at,
-                item.hits,
-                json.dumps(item.metadata, ensure_ascii=False),
-            ),
-        )
-        self._conn.commit()
+        with self._write_lock:
+            self._conn.execute(
+                "INSERT INTO memories (id, subject, text, kind, importance, embedding, created_at, updated_at, hits, metadata) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET text=excluded.text, kind=excluded.kind, importance=excluded.importance, "
+                "embedding=excluded.embedding, updated_at=excluded.updated_at, hits=excluded.hits, metadata=excluded.metadata",
+                (
+                    item.id,
+                    item.subject,
+                    item.text,
+                    item.kind,
+                    item.importance,
+                    _dump(item.embedding),
+                    item.created_at,
+                    item.updated_at,
+                    item.hits,
+                    json.dumps(item.metadata, ensure_ascii=False),
+                ),
+            )
+            self._conn.commit()
         return item
 
     def all_for(self, subject: str) -> list[MemoryItem]:
@@ -140,16 +154,18 @@ class MemoryStore:
         return _row_to_item(row) if row else None
 
     def delete(self, item_id: str) -> bool:
-        cursor = self._conn.execute("DELETE FROM memories WHERE id = ?", (item_id,))
-        self._conn.commit()
+        with self._write_lock:
+            cursor = self._conn.execute("DELETE FROM memories WHERE id = ?", (item_id,))
+            self._conn.commit()
         return cursor.rowcount > 0
 
     def bump_hits(self, item_ids: list[str]) -> None:
         if not item_ids:
             return
         marks = ",".join("?" for _ in item_ids)
-        self._conn.execute(f"UPDATE memories SET hits = hits + 1 WHERE id IN ({marks})", item_ids)
-        self._conn.commit()
+        with self._write_lock:
+            self._conn.execute(f"UPDATE memories SET hits = hits + 1 WHERE id IN ({marks})", item_ids)
+            self._conn.commit()
 
 
 def _dump(embedding: np.ndarray | None) -> bytes | None:
