@@ -189,8 +189,11 @@ async def test_parking_window_db_failure_fails_the_run(settings):
     runner.store = _FailingUpdateStore(runner.store)
     session = await runner.create_session("alice", "cs")
     run = await runner.start_run(session.id, "退款", wait=False)
-    await asyncio.sleep(0.3)
-    stored = await runner.get_run(run.id)
+    for _ in range(50):  # 确定性等待：轮询到终态而非固定睡眠
+        stored = await runner.get_run(run.id)
+        if stored.status is not RunStatus.RUNNING:
+            break
+        await asyncio.sleep(0.1)
     assert stored.status is RunStatus.FAILED, stored.status
     assert stored.error and "database is locked" in stored.error
     assert await runner.request_cancel(run.id) is False  # 已终态，槽已释放
@@ -203,13 +206,20 @@ async def test_double_cancel_during_terminal_write_still_finalizes(settings):
     runner.store = _SlowUpdateStore(runner.store)
     session = await runner.create_session("bob", "cs")
     run = await runner.start_run(session.id, "你好", wait=False)
-    await asyncio.sleep(0.2)
+    for _ in range(50):  # 等 run 任务真正启动（任务表出现该 run）
+        if run.id in runner._tasks:
+            break
+        await asyncio.sleep(0.05)
+    await asyncio.sleep(0.15)  # 进入慢流（delay=5s 的 turn），此刻 cancel 落在流上
     assert await runner.request_cancel(run.id) is True
     await asyncio.sleep(0.05)
     # 第一次取消正卡在慢 update_run 上——第二次 cancel 不得把任务击落
     assert await runner.request_cancel(run.id) is True
-    await asyncio.sleep(0.8)
-    stored = await runner.get_run(run.id)
+    for _ in range(50):
+        stored = await runner.get_run(run.id)
+        if stored.status is not RunStatus.RUNNING:
+            break
+        await asyncio.sleep(0.1)
     assert stored.status is RunStatus.CANCELLED, stored.status
     assert stored.finished_at is not None
     assert await runner.request_cancel(run.id) is False
@@ -780,3 +790,14 @@ async def test_refresh_assets_invalidates_answer_cache(tmp_path):
         admin = {"X-API-Key": "admin-key-0123456789abcdef"}
         assert client.post("/api/v1/agents/refresh-assets", headers=admin).status_code == 200
         assert cache.stats()["entries"] == 0
+
+
+# ───────────────────────── 低-12：审计/事件默认周期清理 ─────────────────────────
+
+
+def test_audit_purge_defaults_to_daily():
+    """默认每 24h 周期清理（原默认 None = 无限增长且无提醒）；0 显式关闭。"""
+    from myagent.config import Settings
+
+    assert Settings(_env_file=None).audit.purge_interval_hours == 24
+    assert Settings(_env_file=None, audit={"purge_interval_hours": 0}).audit.purge_interval_hours == 0

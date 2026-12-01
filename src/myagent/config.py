@@ -290,8 +290,9 @@ class AuditSettings(BaseModel):
     enabled: bool = True
     retention_days: int = 90
     purge_on_startup: bool = False  # true 时启动即清理一次（生产建议配合 cron/系统定时）
-    # 设置后由 lifespan 起周期清理任务（小时）；None=不启用（仅启动一次性+手动）
-    purge_interval_hours: int | None = None
+    # 设置后由 lifespan 起周期清理任务（小时）。默认 24h（全库核对五 低-12）：
+    # 原默认 None = 审计/run_events 无限增长且无任何提醒；显式设 0（或 None）关闭
+    purge_interval_hours: int | None = 24
     purge_events: bool = True
     event_retention_days: int = 14
 

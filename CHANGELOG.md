@@ -46,6 +46,7 @@
 - **上下文溢出误判收窄**（低-9）：`_CONTEXT_OVERFLOW_MARKERS` 含裸词 `"max_tokens"`——OpenAI 推理模型对 `max_tokens` 参数的 400 报错（"Use 'max_completion_tokens' instead of 'max_tokens'"）也含该词，被误分类为 `llm_context_length_exceeded`，调用方按"该压缩了"走无意义的重试。改用 vLLM 措辞 `"maximum model length"` 精确匹配，其余标记不变。回归测试：max_tokens 参数报错 → 普通 `llm_error`；真实溢出措辞 → 溢出分类。
 - **fallback 模型接线 metrics/on_event**（低-10）：`build_llm` 的降级链递归不传 metrics——fallback 的调用在 `/metrics` 不可见（LLM 延迟/Token/成本指标漏统计）、熔断事件无人订阅。现在递归透传。回归测试：真实降级链构造后 `fallbacks[0].metrics` 为装配方传入的实例（修复前 None）。
 - **热加载后应答缓存同批失效**（低-11）：`POST /agents/refresh-assets` 只刷新 persona——应答缓存键只含 subject+agent+query，TTL 窗口（默认 1h）内继续回放旧 persona 生成的回答，热加载对已问过的问题不生效。现在 refresh 成功后调用 `cache.invalidate()` 清空两级缓存。回归测试：预置缓存条目 → refresh-assets → stats entries==0。
+- **审计/run_events 默认周期清理**（低-12）：`audit.purge_interval_hours` 原默认 None = 只在显式配置或手动触发时清理，默认部署的审计与运行事件无限增长且无任何提醒。默认改为 24h（lifespan 周期任务），显式设 0/None 关闭。回归测试：默认值断言 + 0 关闭路径。
 
 #### 2026-11-30 全库核对批次·第四轮
 
