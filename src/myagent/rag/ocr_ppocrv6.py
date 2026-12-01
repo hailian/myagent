@@ -167,13 +167,23 @@ class PPocrv6OCR:
 
         with self._lock:
             if self._det is None:
-                det_path = self._ensure_file("det.onnx")
-                rec_path = self._ensure_file("rec.onnx")
-                options = ort.SessionOptions()
-                options.intra_op_num_threads = max(1, (os.cpu_count() or 2) - 1)
-                self._det = ort.InferenceSession(str(det_path), options, providers=["CPUExecutionProvider"])
-                self._rec = ort.InferenceSession(str(rec_path), options, providers=["CPUExecutionProvider"])
-                self._table = self._load_table()
+                try:
+                    det_path = self._ensure_file("det.onnx")
+                    rec_path = self._ensure_file("rec.onnx")
+                    options = ort.SessionOptions()
+                    options.intra_op_num_threads = max(1, (os.cpu_count() or 2) - 1)
+                    self._det = ort.InferenceSession(str(det_path), options, providers=["CPUExecutionProvider"])
+                    self._rec = ort.InferenceSession(str(rec_path), options, providers=["CPUExecutionProvider"])
+                    self._table = self._load_table()
+                except BaseException:
+                    # 半初始化坏态不可残留（全库核对六 低项）：_det 已置而 _rec/_table
+                    # 为 None 时，下次调用因 `self._det is None` 不成立而跳过加载，
+                    # recognize_image 直接 AttributeError('NoneType' has no run)，
+                    # 直到重启。整体回滚让下一次调用真正重试（如换回有效权重）。
+                    self._det = None
+                    self._rec = None
+                    self._table = None
+                    raise
         return self._det, self._rec, self._table  # type: ignore[return-value]
 
     # ───────────────────────── preprocessing ─────────────────────────

@@ -49,6 +49,8 @@
 
 - **监狱临时目录不再残留**（低）：bootstrap 的 `trap cleanup EXIT` 因末尾 `exec` 永不触发（内层 sh exec 掉了本 shell）——但即使去掉 exec 也清不掉：`pivot_root` 之后 `$J` 就是新根，trap 里的 `umount/rm "$J"` 指向新根中不存在的路径，宿主 `/tmp` 的目录（tmpfs 挂载点）从来清不掉，每次执行残留一个（实测 1847→1848 只增不减）。现在监狱根目录由**父进程** mkdtemp 并经 `@JAIL@` 占位传入，进程退出、命名空间销毁、tmpfs 卸载后由父进程 rmtree（自检探针同口径）。回归测试：run_python 前后 `/tmp/.myagent-jail-*` 集合不变、正常执行不受影响。
 
+- **OCR 加载失败不残留半初始化坏态**（低）：`_ensure_loaded` 顺序赋值 `_det → _rec → _table`——rec.onnx 损坏时 `_det` 已置、其余为 None，下次调用因 `self._det is None` 不成立跳过加载，`recognize_image` 直接 `AttributeError: 'NoneType' object has no attribute 'run'`，直到重启（实测两次调用形态为 `RuntimeError` → `AttributeError`）。现在失败时整体回滚三个字段再抛出：下一次调用真正重试。回归测试：垃圾权重下两次 `_ensure_loaded` 同形失败、无 AttributeError 坏态。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。

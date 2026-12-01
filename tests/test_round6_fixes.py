@@ -833,3 +833,29 @@ def test_sandbox_jail_dir_cleaned_up(tmp_path):
     assert result["exit_code"] == 0 and result["stdout"].strip() == "ok"
     after = set(jail_dirs())
     assert after == before, f"监狱目录残留：{sorted(after - before)}"
+
+
+# ───────────────────────── 低：OCR 加载失败不残留半初始化坏态 ─────────────────────────
+
+
+def test_ocr_failed_load_resets_partial_state(tmp_path, monkeypatch):
+    """低项：rec.onnx 损坏后 _det 已置、_rec/_table 为 None——下次调用跳过加载直接
+    AttributeError 直到重启。修复后整体回滚、第二次调用重新尝试并大声失败。"""
+    from myagent.rag import ocr_ppocrv6 as ocr_mod
+
+    def fake_download(url: str, target):
+        target.write_bytes(b"garbage-not-onnx")
+
+    monkeypatch.setattr(ocr_mod, "_download", fake_download)
+    pipeline = ocr_mod.PPocrv6OCR(tmp_path)
+
+    # 第一次：det 加载成功路径不存在（det 也坏）→ RuntimeError；第二次：重新尝试（不残留坏态）
+    outcomes = []
+    for _ in range(2):
+        try:
+            pipeline._ensure_loaded()
+            outcomes.append("ok")
+        except Exception as exc:  # noqa: BLE001
+            outcomes.append(exc.__class__.__name__)
+    assert outcomes[0] == outcomes[1], f"第二次调用必须重新尝试加载而不是 AttributeError 坏态：{outcomes}"
+    assert "AttributeError" not in outcomes, "不得以 AttributeError 坏态暴露半初始化状态"
