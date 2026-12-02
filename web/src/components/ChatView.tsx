@@ -422,7 +422,22 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
           />,
         );
       } else if (message.role === "user") {
-        nodes.push(<MessageBubble key={message.id} role="user" content={message.content} />);
+        // 平台记录（取消说明等，后端写回会话的 metadata.kind）不是用户说的话：按工具卡片
+        // 渲染（第七轮 中-5）——supervisor 子代理停车被取消时父会话没有对应的调用请求，
+        // 后端改写 USER 位说明让模型可见，控制台不能把它冒充成用户气泡。
+        if (message.metadata?.kind === "cancel_note") {
+          nodes.push(
+            <MessageBubble
+              key={message.id}
+              role="tool"
+              content={message.content}
+              toolName={String(message.metadata.tool || "工具调用")}
+              toolOk={false}
+            />,
+          );
+        } else {
+          nodes.push(<MessageBubble key={message.id} role="user" content={message.content} />);
+        }
       }
     }
     return nodes;

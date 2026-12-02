@@ -29,7 +29,8 @@ from ...context import bind
 from ...core.guardrails import REFUSAL_MESSAGE
 from ...errors import ApprovalRequired, RunCancelled
 from ...security.permissions import Principal
-from ...utils import new_id
+from ...security.redact import redact_mapping
+from ...utils import json_dumps, new_id, truncate_text
 from ..agents.loops import (
     ConversationState,
     LoopBudget,
@@ -1340,6 +1341,33 @@ class AgentRunner:
             return True
         return await self._cancel_parked(run_id)
 
+    @staticmethod
+    def _closure_message(pending: ToolCall, history: list[Message]) -> Message:
+        """停车 run 取消后写回会话的闭合消息（全库核对三 补遗-22 / 全库核对七 中-5）。
+
+        历史里有对应的 ``assistant(tool_calls)`` 请求（ReAct / plan_execute：协议消息
+        镜像进父会话）时补 tool 结果，与请求配对。没有时——supervisor 顺序转交与
+        fan-out：子代理的协议消息只活在 ``sub_state``，父会话从未见过该请求——再补
+        tool 消息就只是孤儿，下一轮被 ``sanitize_for_provider`` 整条丢弃，模型看到的
+        序列是「退款请求 → 新问题」，"已取消"对模型不可见（实测：父会话
+        ``[user, tool(process_refund)]``）。此时改写 USER 位的平台记录（与召回块同款
+        降信任位 + ``metadata.kind``），模型可见、控制台可按 kind 单独渲染。
+        """
+        text = "该操作已被用户取消（cancelled by user）。不要重新执行该操作。"
+        paired = any(
+            message.role is Role.ASSISTANT and any(call.id == pending.id for call in (message.tool_calls or []))
+            for message in history
+        )
+        if paired:
+            return tool_message(pending.id, text, name=pending.name)
+        arguments = truncate_text(json_dumps(redact_mapping(pending.arguments)), 300)
+        return user_message(
+            f"[平台记录] 子代理发起的工具调用 {pending.name}({arguments}) {text}除非用户在后续消息中明确再次要求。",
+            kind="cancel_note",
+            tool=pending.name,
+            tool_call_id=pending.id,
+        )
+
     async def _cancel_parked(self, run_id: str) -> bool:
         """停车 run 取消：原子认领（waiting_approval → cancelled），与并发审批互斥。
 
@@ -1369,13 +1397,7 @@ class AgentRunner:
                 with contextlib.suppress(Exception):
                     session = await self.store.get_session(run.session_id)
                     if session is not None:
-                        session.messages.append(
-                            tool_message(
-                                pending.id,
-                                "该操作已被用户取消（cancelled by user）。不要重新执行该操作。",
-                                name=pending.name,
-                            )
-                        )
+                        session.messages.append(self._closure_message(pending, session.messages))
                         await self.store.save_session(session)
         # keep 覆盖全部历史事件（质量复查）：EventEmitter 默认 keep=1000，重放超长
         # run 的历史时会把最早的事件挤出环形缓冲——下方 `run.events = list(emitter.events)`

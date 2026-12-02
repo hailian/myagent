@@ -168,3 +168,35 @@ describe("ChatView 交互回归（第六轮）", () => {
     await waitFor(() => expect((screen.getByPlaceholderText(/输入内容/) as HTMLTextAreaElement).value).toBe(""));
   });
 });
+
+describe("ChatView 历史渲染（第七轮）", () => {
+  it("中-5：取消说明（metadata.kind=cancel_note）按工具卡片渲染，不冒充用户气泡", async () => {
+    const base = fetchStub();
+    const note = {
+      id: "m3",
+      role: "user",
+      content: "[平台记录] 子代理发起的工具调用 process_refund({...}) 该操作已被用户取消（cancelled by user）。",
+      metadata: { kind: "cancel_note", tool: "process_refund", tool_call_id: "c1" },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/v1/sessions/sess_A") {
+          const s = session("sess_A");
+          s.messages = [{ id: "m1", role: "user", content: "我要退款" }, note] as unknown[];
+          return new Response(JSON.stringify({ session: s }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return base(input, init);
+      }),
+    );
+    render(<ChatView agents={[]} />);
+    await waitFor(() => expect(item("sess_A").getAttribute("aria-current")).toBe("true"));
+    const card = (await screen.findByText(/已被用户取消/)).closest(".tool-card") as HTMLElement;
+    expect(card.classList.contains("error")).toBe(true);
+    expect(card.textContent).toContain("process_refund");
+    // 普通用户消息仍是用户气泡；平台记录不占用户气泡位
+    expect(screen.getByText("我要退款").closest(".msg.user")).toBeTruthy();
+    expect(document.querySelectorAll(".msg.user").length).toBe(1);
+  });
+});

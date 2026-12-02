@@ -602,3 +602,71 @@ async def test_upload_oversized_request_never_read_in_full(tmp_path: Path, monke
         )
         assert response.status_code == 413, response.text
         assert max(requested, default=0) <= MAX_UPLOAD_BYTES + 1, requested  # 修复后按 size 拒绝：零读取；旧码 read(-1) 全量物化
+
+
+# ───────────────────────── 中-5：supervisor 停车取消后"已取消"对模型可见 ─────────────────────────
+
+
+async def test_supervisor_parked_cancel_is_visible_to_next_run(settings):
+    """中-5：顺序转交的子代理停车后被取消——原实现父会话只剩 [user, tool(孤儿)]，下一轮被
+    sanitize_for_provider 整条丢弃，模型看到的序列是「退款请求 → 新问题」，"已取消"不可见。"""
+    import json
+
+    from myagent.core.agents.spec import AgentSpec
+    from myagent.core.llm.base import sanitize_for_provider
+    from myagent.core.types import Role
+    from tests.test_agent_kernel import REACT_SPEC, make_kernel, turn
+
+    supervisor = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=[REACT_SPEC.name], max_steps=8)
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"agent": REACT_SPEC.name, "instruction": "为订单办理退款"}, ensure_ascii=False)),  # decide → 转交
+            turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 99, "confirmed_item": "耳机"})]),  # 子代理发起退款 → 停车
+            turn(content="好的，退款已取消。"),  # 下一轮
+        ],
+        settings,
+        specs=[supervisor, REACT_SPEC],
+    )
+    session = await runner.create_session("alice", "sup")
+    run = await runner.start_run(session.id, "我要退款", wait=False)
+    for _ in range(200):
+        run = await runner.get_run(run.id)
+        if run.status.value == "waiting_approval":
+            break
+        await asyncio.sleep(0.05)
+    assert run.status.value == "waiting_approval", run.status
+    assert await runner.request_cancel(run.id) is True
+
+    stored = await runner.store.get_session(session.id)
+    assert stored is not None
+    assert [m.role for m in stored.messages if m.role is not Role.USER] == [], "父会话没有对应的 assistant(tool_calls)，不得写孤儿 tool 消息"
+    notes = [m for m in stored.messages if m.metadata.get("kind") == "cancel_note"]
+    assert len(notes) == 1 and "process_refund" in notes[0].content and "已被用户取消" in notes[0].content
+    visible = sanitize_for_provider(list(stored.messages))
+    assert any("已被用户取消" in (m.content or "") for m in visible), "取消说明必须经 sanitize 后仍对模型可见"
+
+    # 下一轮走 ReAct 代理（模型输入 = 会话历史）：取消说明必须进入模型输入
+    run2 = await runner.start_run(session.id, "259/7 等于几", wait=True, agent=REACT_SPEC.name)
+    assert run2.status.value == "completed", run2.error
+    last_call = llm.calls[-1]
+    assert any("已被用户取消" in str(m.get("content", "")) for m in last_call), "下一轮模型输入必须带取消说明"
+
+
+async def test_closure_message_pairs_when_request_is_in_history():
+    """中-5 对照：ReAct / plan_execute 路径的请求已镜像进父会话——仍补 tool 结果配对（补遗-22 不回退）。"""
+    from myagent.core.runtime.runner import AgentRunner
+    from myagent.core.types import Message, Role, ToolCall, user_message
+
+    call = ToolCall(id="call_1", name="process_refund", arguments={"order_id": "ORD1", "amount": 99, "api_key": "sk-abcdefghijklmnopqrstuvwxyz123456"})
+    history = [user_message("退款"), Message(role=Role.ASSISTANT, content="", tool_calls=[call])]
+    closure = AgentRunner._closure_message(call, history)
+    assert closure.role is Role.TOOL and closure.tool_call_id == "call_1"
+
+    orphan_history = [user_message("退款")]
+    note = AgentRunner._closure_message(call, orphan_history)
+    assert note.role is Role.USER and note.metadata["kind"] == "cancel_note"
+    assert "process_refund" in note.content and "已被用户取消" in note.content
+    assert "sk-abcdef" not in note.content and "***" in note.content, "参数按审计口径脱敏（密钥按字段名掩码）后再入会话"
+    # 历史里有别的 tool_call 的请求不算配对
+    other = ToolCall(id="call_other", name="get_order", arguments={})
+    assert AgentRunner._closure_message(call, [user_message("x"), Message(role=Role.ASSISTANT, content="", tool_calls=[other])]).role is Role.USER
