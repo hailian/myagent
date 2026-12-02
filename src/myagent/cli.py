@@ -26,10 +26,10 @@ ASCII_BANNER = r"""
 """
 
 
-def _build_state(settings: Settings):
+def _build_state(settings: Settings, *, with_db: bool = False):
     from .server.state import build_state
 
-    return build_state(settings, with_db=False)
+    return build_state(settings, with_db=with_db)
 
 
 async def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
@@ -257,7 +257,17 @@ async def cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
     from .security.permissions import Principal
     from .utils import resolve_asset
 
-    state = _build_state(settings)
+    # with_db=True（全库核对七 低项）：CLI eval 原先走无库状态——EvalRunner 的
+    # save_eval_results 分支（hasattr 检查）静默跳过，报告里有 eval_id 但 stdout 不打印，
+    # eval-compare 对它永远"评测 ID 不存在"，README 列出的 CLI eval-compare 只对 API
+    # 发起的评测成立。带库状态与 API 端点同口径落库，评测 ID 打印给对比用。
+    state = _build_state(settings, with_db=True)
+    if state.engine is not None:
+        # 建表：服务端由 lifespan 的 startup 负责，CLI 没有这一环——fresh 数据库上
+        # 首次 CLI eval 原样会以 "no such table: sessions" 失败
+        from .db import init_db
+
+        await init_db(state.engine)
     dataset = EvalDataset.load(resolve_asset(args.dataset))
     judge = LLMJudge(state.services.router.llm()) if args.judge and not settings.offline else None
     evaluator = EvalRunner(state.runner, judge=judge, principal=Principal.from_roles("cli", ["editor"]))
@@ -271,6 +281,7 @@ async def cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
         mark = "✓" if result["passed"] else "✗"
         failed = failed_metric_names(result["scores"])  # judge 条目无 pass 键，不计为失败项
         print(f"  {mark} {result['case_id']}" + (f"  失败项: {', '.join(failed)}" if failed else ""))
+    print(f"评测 ID: {report['eval_id']}（趋势对比：myagent eval-compare <基线> <本次>）")
     if args.output:
         Path(args.output).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"报告已写入 {args.output}")

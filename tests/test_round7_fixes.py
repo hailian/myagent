@@ -1148,6 +1148,7 @@ async def test_cli_eval_does_not_count_judge_as_failed_metric(tmp_path: Path, mo
     report = {
         "dataset": "smoke",
         "agent": "general",
+        "eval_id": "eval_fake",
         "passed": 1,
         "cases": 2,
         "pass_rate": 0.5,
@@ -1168,9 +1169,9 @@ async def test_cli_eval_does_not_count_judge_as_failed_metric(tmp_path: Path, mo
         return None
 
     stub = SimpleNamespace(
-        services=SimpleNamespace(router=SimpleNamespace(llm=lambda *_a, **_k: None), aclose=aclose), runner=None
+        services=SimpleNamespace(router=SimpleNamespace(llm=lambda *_a, **_k: None), aclose=aclose), runner=None, engine=None  # cmd_eval 还会查 state.engine
     )
-    monkeypatch.setattr(cli, "_build_state", lambda _settings: stub)
+    monkeypatch.setattr(cli, "_build_state", lambda _settings, **_kw: stub)  # cmd_eval 现传 with_db=
     code = await cli.cmd_eval(
         argparse.Namespace(dataset="datasets/smoke.json", judge=False, agent="general", tags=None, output=None), make_settings(tmp_path)
     )
@@ -1340,3 +1341,58 @@ async def test_ingest_text_chunks_off_the_event_loop(tmp_path: Path, monkeypatch
         assert seen and all(ident != loop_thread for ident in seen), "分块必须在事件循环线程之外执行"
     finally:
         store.close()
+
+
+# ───────────────────────── 低：CLI eval 落库并打印评测 ID ─────────────────────────
+
+
+async def test_cli_eval_persists_and_prints_eval_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    """低：CLI eval 原先走无库状态——EvalRunner 的 save_eval_results 分支静默跳过，报告里有
+    eval_id 但 stdout 不打印，eval-compare 对它永远"评测 ID 不存在"。"""
+    from myagent import cli
+    from myagent.evals.runner import EvalRunner
+
+    settings = make_settings(tmp_path)
+    # 数据集放仓库自带 smoke（resolve_asset 按 CWD 找；测试里用绝对路径注入）
+    state = cli._build_state(settings, with_db=True)  # noqa: SLF001
+    try:
+        from tests.fake_embedder import FakeEmbedder
+
+        state.services.knowledge.embedder = FakeEmbedder()
+
+        original_run = EvalRunner.run
+
+        async def fast_run(self, dataset, **kwargs):  # noqa: ANN001, ANN202
+            # 复用真实 runner 但只跑一个用例：不改动数据集文件的离线加速
+            from myagent.evals.dataset import EvalDataset
+
+            small = EvalDataset(cases=dataset.cases[:1], name=dataset.name)
+            return await original_run(self, small, **kwargs)
+
+        monkeypatch.setattr(EvalRunner, "run", fast_run)
+        code = await cli.cmd_eval(
+            argparse.Namespace(dataset=str(Path(__file__).resolve().parents[1] / "datasets" / "smoke.json"), judge=False, agent=None, tags=None, output=None),
+            settings,
+        )
+    finally:
+        engine = state.engine
+        await state.services.aclose()
+    assert code == 0
+    out = capsys.readouterr().out
+    eval_id = next((line.split(":", 1)[1].split("（")[0].strip() for line in out.splitlines() if line.startswith("评测 ID:")), None)
+    assert eval_id, f"stdout 必须打印评测 ID：\n{out[-400:]}"
+
+    # 落库可查：eval-compare 用同一 ID 两次不再"评测 ID 不存在"
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    rows = await store.get_eval_results(eval_id)
+    listed = await store.list_eval_runs()
+    await engine.dispose()
+    assert rows and rows[0]["case_id"], "评测结果必须落库"
+    assert any(row["eval_id"] == eval_id for row in listed), "GET /evals 列表必须可见"
+    code2 = await cli.cmd_eval_compare(argparse.Namespace(current=eval_id, baseline=eval_id), settings)
+    out2 = capsys.readouterr().out
+    assert code2 == 0 and "评测 ID 不存在" not in out2, out2[-400:]
