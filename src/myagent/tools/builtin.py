@@ -33,6 +33,7 @@ import httpcore2
 import httpx2
 from pydantic import BaseModel
 
+from .. import __version__
 from ..core.tools.base import RiskLevel, ToolAnnotations, ToolContext, ToolResult, tool
 from ..utils import truncate_text
 
@@ -256,7 +257,7 @@ async def http_request(
     if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"):
         raise ValueError(f"unsupported method '{method}'")
     payload = body if isinstance(body, str | None) or body is None else json.dumps(body, ensure_ascii=False)
-    request_headers = {"User-Agent": "myagent/0.1"}
+    request_headers = {"User-Agent": f"myagent/{__version__}"}  # 包版本单一来源（第七轮 低项：原硬编码 myagent/0.1）
     if headers:
         request_headers.update(headers)
     if payload is not None:

@@ -186,7 +186,7 @@ function requestFormWithProgress<T>(
 }
 
 export const api = {
-  health: () => request<{ status: string; offline: boolean }>("/health"), // 服务端有意不返回 agents（拓扑不进公开健康检查）
+  health: () => request<{ status: string; offline: boolean; version?: string }>("/health"), // 服务端有意不返回 agents（拓扑不进公开健康检查）
   sessions: () => request<{ sessions: SessionInfo[] }>("/api/v1/sessions"),
   createSession: (agent: string, title: string) =>
     request<{ session: SessionInfo }>("/api/v1/sessions", { method: "POST", body: JSON.stringify({ agent, title }) }),

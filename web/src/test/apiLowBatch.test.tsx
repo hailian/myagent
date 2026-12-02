@@ -7,7 +7,7 @@
  * fetch 全部打桩，无网络。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import { App } from "../App";
 import { api, readApiKey, streamChat } from "../api";
 
@@ -172,4 +172,28 @@ describe("禁存储（禁 Cookie / 沙箱 iframe）", () => {
     expect(screen.getByPlaceholderText(/X-API-Key/)).toBeInTheDocument();
     expect(document.querySelector(".banner-error")).toBeNull();
   });
+});
+
+// ───────────────────────── App 页脚版本（第七轮 低项） ─────────────────────────
+it("页脚渲染 /health 返回的包版本（原硬编码 v0.2.0）", async () => {
+  (Element.prototype as unknown as { scrollIntoView: unknown }).scrollIntoView = () => undefined;
+  vi.stubGlobal("localStorage", deniedStorage());
+  vi.stubGlobal("sessionStorage", deniedStorage());
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      // 按路由分发：ChatView 对会话详情做 session.messages.map，单一响应形状会让它崩
+      if (url === "/health") return json({ status: "ok", offline: true, version: "9.9.9-test" });
+      if (url === "/api/v1/sessions") return json({ sessions: [] });
+      if (url.startsWith("/api/v1/sessions/"))
+        return json({ session: { id: url.split("/").pop(), agent: "general", title: "", messages: [] } });
+      if (url.startsWith("/api/v1/runs")) return json({ runs: [] });
+      if (url === "/api/v1/agents") return json({ agents: [] });
+      if (url === "/api/v1/tools") return json({ tools: [], models: [] });
+      return json({});
+    }),
+  );
+  render(<App />);
+  await waitFor(() => expect(document.querySelector(".sidebar-footer")?.textContent).toBe("myagent v9.9.9-test"));
 });

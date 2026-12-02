@@ -81,6 +81,7 @@ export function App() {
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [offline, setOffline] = useState(true);
+  const [version, setVersion] = useState("");
   const [apiKey, setApiKey] = useState(readApiKey());
   const [rememberKey, setRememberKey] = useState(() => {
     try {
@@ -104,7 +105,10 @@ export function App() {
   }, [dark]);
 
   useEffect(() => {
-    api.health().then((h) => setOffline(h.offline)).catch(() => setError("无法连接后端"));
+    api.health().then((h) => {
+      setOffline(h.offline);
+      setVersion(h.version || "");  // 页脚版本单一来源（全库核对七 低项：曾硬编码 v0.2.0）
+    }).catch(() => setError("无法连接后端"));
   }, []);
 
   // 填入/更换 API key 后立即重新拉取平台信息（原实现只拉一次，401 被吞掉，
@@ -165,7 +169,7 @@ export function App() {
             </nav>
           </div>
         ))}
-        <div className="sidebar-footer">myagent v0.2.0</div>
+        <div className="sidebar-footer">myagent{version ? ` v${version}` : ""}</div>
       </aside>
       <div className="main">
         <header className="topbar">

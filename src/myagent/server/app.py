@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .. import __version__
 from ..config import Settings
 from ..errors import AppError
 from ..observability.tracing import OTelBridge
@@ -73,7 +74,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await purge_task
         await shutdown(state)
 
-    from .. import __version__
 
     app = FastAPI(
         title=settings.app_name,
@@ -192,6 +192,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "app": settings.app_name,
             "environment": settings.environment,
             "offline": settings.offline,
+            "version": __version__,  # 控制台页脚单一来源（全库核对七 低项：页脚曾硬编码 v0.2.0）
         }
 
     @app.get("/metrics", tags=["ops"])
