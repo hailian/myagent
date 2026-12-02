@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
+from ..context import charge_run_budget
 from ..utils import estimate_tokens, truncate_text
 from .types import Message, Role
 
@@ -320,4 +321,6 @@ class LLMSummarizer:
             Message(role=Role.USER, content="\n\n".join(transcript) or "(empty)"),
         ]
         response = await self.llm.chat(prompt, self._params)
+        # 计入 run 预算（全库核对七 中-9）：摘要原先直接 llm.chat，Token/成本不进 run.usage
+        charge_run_budget(response, self.llm, what="summarize", prompt_text=prompt[-1].content)
         return truncate_text(response.content.strip(), self.max_chars)

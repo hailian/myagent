@@ -17,6 +17,7 @@ from typing import Any
 
 import numpy as np
 
+from ..context import charge_run_budget
 from ..utils import truncate_text
 
 logger = logging.getLogger(__name__)
@@ -300,6 +301,8 @@ class LLMReranker:
         ]
         try:
             response = await self.llm.chat(messages)
+            # 计入 run 预算（全库核对七 中-9）：重排原先不记账
+            charge_run_budget(response, self.llm, what="rerank", prompt_text=messages[-1].content)
             data = extract_json(response.content)
             order = data.get("order") if isinstance(data, dict) else None
             if not isinstance(order, list):

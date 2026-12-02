@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-from ...context import bind
+from ...context import bind, bind_budget
 from ...core.guardrails import REFUSAL_MESSAGE
 from ...errors import ApprovalRequired, RunCancelled
 from ...security.permissions import Principal
@@ -642,6 +642,24 @@ class AgentRunner:
             max_cost=self.services.settings.agent.max_cost_per_run if self.services.settings else 2.0,
             deadline=time.monotonic() + self.max_seconds_per_run,
         )
+        # 预算绑进上下文（全库核对七 中-9）：循环外的辅助模型调用（滚动摘要/记忆抽取/重排）
+        # 经 charge_run_budget 计入同一预算
+        with bind_budget(budget):
+            await self._execute_bound(run, session, loop, spec, principal, content, state, budget, extract_memory=extract_memory)
+
+    async def _execute_bound(
+        self,
+        run: RunRecord,
+        session: SessionRecord,
+        loop: Any,
+        spec: AgentSpec,
+        principal: Principal,
+        content: str,
+        state: ConversationState,
+        budget: LoopBudget,
+        *,
+        extract_memory: bool = True,
+    ) -> None:
         ctx = self._tool_context(run, session, principal, state)
         subject = session.subject
         guardrail = self.services.guardrail
@@ -972,9 +990,16 @@ class AgentRunner:
             # Auto-extract durable facts from this exchange (never blocks the answer).
             # extract_memory=False 供评测路径（eval:<id> 主体的记忆无清理通道，低项）
             if self.memory is not None and extract_memory:
+                usage_before = budget.usage.model_dump()
                 with contextlib.suppress(Exception):
                     await self.memory.extract_and_store(subject, content, final_content)
                     await loop.events.emit(EventType.MEMORY_SAVED, {"extracted": True})
+                if budget.usage.model_dump() != usage_before:
+                    # 记忆抽取的模型用量已计入预算（全库核对七 中-9）：终态帧此刻已交付，
+                    # 补写持久化记录——/runs 面板与评测成本断言以记录为准
+                    run.usage = {**run.usage, **budget.usage.model_dump()}
+                    with contextlib.suppress(Exception):
+                        await self.store.update_run(run)
             if cache is not None and final_content and budget.tool_calls == 0:
                 # 动作型回答不落缓存（全库核对三 中-8）：发生过工具调用的 run，其
                 # 回答常含副作用陈述（"工单 T2000 已创建"）——缓存命中会跳过工具
@@ -1229,6 +1254,20 @@ class AgentRunner:
         return await self.store.get_run(run.id) or run
 
     async def _execute_resumed(
+        self,
+        run: RunRecord,
+        session: SessionRecord,
+        loop: Any,
+        spec: AgentSpec,
+        principal: Principal,
+        state: ConversationState,
+        budget: LoopBudget,
+    ) -> None:
+        # 预算绑进上下文（全库核对七 中-9，与 _execute 同款）：恢复后的摘要/重排/记忆抽取同样计费
+        with bind_budget(budget):
+            await self._execute_resumed_bound(run, session, loop, spec, principal, state, budget)
+
+    async def _execute_resumed_bound(
         self,
         run: RunRecord,
         session: SessionRecord,

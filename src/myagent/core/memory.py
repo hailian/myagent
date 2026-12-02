@@ -23,6 +23,7 @@ from typing import Any
 
 import numpy as np
 
+from ..context import charge_run_budget
 from ..utils import estimate_tokens, new_id, truncate_by_tokens
 from .llm.base import ChatParams
 from .llm.embeddings import Embedder
@@ -322,6 +323,8 @@ class MemoryService:
             Message(role=Role.USER, content=f"用户: {user_message}\n\nassistant: {assistant_message}"),
         ]
         response = await self.extract_llm.chat(prompt, ChatParams(temperature=0.0, max_tokens=300))
+        # 计入 run 预算（全库核对七 中-9）：抽取原先不记账
+        charge_run_budget(response, self.extract_llm, what="memory_extract", prompt_text=prompt[-1].content)
         saved: list[MemoryItem] = []
         for line in response.content.splitlines():
             cleaned = line.strip()

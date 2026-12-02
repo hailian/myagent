@@ -11,10 +11,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from myagent.config import Settings
+from myagent.core.llm.pricing import Pricing
 from myagent.core.tools.base import ToolContext, ToolRegistry, ToolResult, tool
 from myagent.errors import ToolPermissionDeniedError
 from myagent.security.permissions import Principal
@@ -914,3 +916,119 @@ def test_cli_reports_unwritable_dir_without_traceback(tmp_path: Path, monkeypatc
     code = cli.main(["--env", str(tmp_path / "none.env"), "serve"])
     err = capsys.readouterr().err
     assert code == 2 and err.startswith("[fatal] 目录不可写") and "Traceback" not in err
+
+
+# ───────────────────────── 中-9：辅助模型调用计入 run 预算 ─────────────────────────
+
+_EXPENSIVE = Pricing(input_per_1m=100, output_per_1m=100)  # 51k tokens ≈ $5.1
+
+
+async def test_summary_llm_cost_counts_against_run_budget(settings):
+    """中-9（审计 exp4b 口径）：滚动摘要直接 llm.chat、不经 LoopBudget——原实现摘要 $5.1 + 预算 $0.5
+    → run completed、记账 $0.03。现在计入预算并立即 check：预算被摘要打穿即 failed，用量如实入账。"""
+    from myagent.core.context_engineering import ContextBuilder, LLMSummarizer
+    from myagent.core.llm.fake import ScriptedLLM, turn
+    from myagent.core.types import Usage, assistant_message, user_message
+    from tests.test_agent_kernel import REACT_SPEC, make_kernel
+
+    settings.agent.max_cost_per_run = 0.5
+    llm = ScriptedLLM(
+        [turn("摘要：用户此前询问了订单", usage=Usage(input_tokens=50_000, output_tokens=1_000)), turn("最终回答", usage=Usage(input_tokens=300, output_tokens=20))],
+        pricing=_EXPENSIVE,
+    )
+    runner, _ = make_kernel([], settings, specs=[REACT_SPEC], pricing=_EXPENSIVE)
+    runner.services.router = SimpleNamespace(llm=lambda *_a, **_k: llm, select=lambda *_a, **_k: SimpleNamespace(llm=llm, model="scripted", spec_name="default", tier="medium", reason="stub", estimated_cost=0.0))
+    runner.services.context_builder = ContextBuilder(max_input_tokens=8_000, keep_last=2, summarizer=LLMSummarizer(llm))
+    session = await runner.create_session("alice", "cs")
+    stored = await runner.store.get_session(session.id)
+    for question, answer in (("问题1", "回答1" * 400), ("问题2", "回答2" * 400), ("问题3", "回答3" * 400)):
+        stored.messages.extend([user_message(question), assistant_message(answer)])
+    await runner.store.save_session(stored)
+
+    run = await runner.start_run(session.id, "问题4", wait=True)
+    assert run.status.value == "failed", f"摘要把预算打穿必须 failed，实际 {run.status.value}"
+    assert "cost budget" in (run.error or "")
+    assert run.usage.get("cost", 0) >= 5.0, f"摘要用量必须入账：{run.usage}"
+
+
+async def test_memory_extraction_cost_is_persisted_on_the_run(settings):
+    """中-9：记忆抽取的模型用量计入 run.usage（终态帧已交付，补写持久化记录）。"""
+    from myagent.core.llm.fake import ScriptedLLM, turn
+    from myagent.core.memory import MemoryService, MemoryStore
+    from myagent.core.types import Usage
+    from tests.fake_embedder import FakeEmbedder
+    from tests.test_agent_kernel import REACT_SPEC, make_kernel
+
+    extract_llm = ScriptedLLM([turn("preference | 0.9 | 用户偏好中文", usage=Usage(input_tokens=10_000, output_tokens=100))], pricing=_EXPENSIVE)
+    store = MemoryStore(settings.data_dir / "memory.db")
+    memory = MemoryService(store, FakeEmbedder(32), llm=None, extract_tier_llm=extract_llm, auto_extract=True)
+    runner, _ = make_kernel([turn("回答")], settings, specs=[REACT_SPEC], memory=memory, pricing=_EXPENSIVE)
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "你好", wait=True)
+    try:
+        assert run.status.value == "completed", run.error
+        assert run.usage.get("cost", 0) >= 1.0, f"抽取用量（≈$1.01）必须入账：{run.usage}"
+        assert run.usage.get("input_tokens", 0) >= 10_000
+    finally:
+        store.close()
+
+
+async def test_rerank_charges_bound_budget_only_inside_run():
+    """中-9：LLM 重排计入绑定的 run 预算；无绑定（直调工具等）为 no-op。"""
+    from myagent.context import bind_budget
+    from myagent.core.agents.loops import LoopBudget
+    from myagent.core.llm.fake import ScriptedLLM, turn
+    from myagent.core.types import Usage
+    from myagent.rag.retriever import LLMReranker, RetrievedChunk
+
+    def chunk(index: int) -> RetrievedChunk:
+        return RetrievedChunk(chunk_id=f"c{index}", document_id="d1", kb="default", title="t", source="s.pdf", text=f"片段 {index}")
+
+    llm = ScriptedLLM([turn('{"order": [2, 1]}', usage=Usage(input_tokens=1_000, output_tokens=10))], pricing=_EXPENSIVE)
+    budget = LoopBudget(max_cost=5.0)
+    with bind_budget(budget):
+        reranked = await LLMReranker(llm).rerank("查询", [chunk(1), chunk(2)])
+    assert [c.chunk_id for c in reranked] == ["c2", "c1"]
+    assert budget.usage.input_tokens == 1_000 and budget.usage.cost > 0
+
+    unbound = ScriptedLLM([turn('{"order": [1, 2]}', usage=Usage(input_tokens=1_000, output_tokens=10))], pricing=_EXPENSIVE)
+    assert len(await LLMReranker(unbound).rerank("查询", [chunk(1), chunk(2)])) == 2  # 无绑定不报错
+
+
+async def test_rerank_over_budget_stops_the_run(settings, tmp_path: Path):
+    """中-9（真实链路）：use_knowledge 代理在模型调用前做知识召回，召回里的 LLM 重排把预算打穿 →
+    run 即 failed（主模型一次都没被调用，不再继续花钱）；重排用量如实入账。"""
+    from myagent.core.agents.spec import AgentSpec
+    from myagent.core.llm.fake import ScriptedLLM, turn
+    from myagent.core.types import Usage
+    from myagent.rag.retriever import LLMReranker
+    from myagent.rag.service import KnowledgeService
+    from myagent.rag.store import VectorStore
+    from myagent.tools import builtin
+    from tests.fake_embedder import FakeEmbedder
+    from tests.test_agent_kernel import make_kernel
+
+    settings.agent.max_cost_per_run = 1.0
+    rerank_llm = ScriptedLLM([turn('{"order": [2, 1]}', usage=Usage(input_tokens=50_000, output_tokens=1_000))], pricing=_EXPENSIVE)
+    vector_store = VectorStore(tmp_path / "k.db")
+    knowledge = KnowledgeService(vector_store, FakeEmbedder(32), reranker=LLMReranker(rerank_llm))
+    await knowledge.ingest_text("保修期为十二个月", kb="support", title="A", principal=ADMIN)
+    await knowledge.ingest_text("退货需在 7 天内申请", kb="support", title="B", principal=ADMIN)
+    spec = AgentSpec(name="kb", mode="react", system_prompt="问答", use_memory=False, use_knowledge=True, max_steps=3)
+    llm = ScriptedLLM(
+        [turn(tool_calls=[("knowledge_search", {"query": "保修期多久"})]), turn("不应到达", usage=Usage(input_tokens=10, output_tokens=1))],
+        pricing=_EXPENSIVE,
+    )
+    runner, _ = make_kernel([], settings, specs=[spec], knowledge=knowledge, extra_tools=(builtin.knowledge_search,), pricing=_EXPENSIVE)
+    runner.services.router = SimpleNamespace(
+        llm=lambda *_a, **_k: llm,
+        select=lambda *_a, **_k: SimpleNamespace(llm=llm, model="scripted", spec_name="default", tier="medium", reason="stub", estimated_cost=0.0),
+    )
+    try:
+        session = await runner.create_session("alice", "kb")
+        run = await runner.start_run(session.id, "保修期多久", wait=True)
+        assert run.status.value == "failed" and "cost budget" in (run.error or ""), run.error
+        assert run.usage.get("cost", 0) >= 5.0, f"重排用量必须入账：{run.usage}"
+        assert len(llm.calls) == 0, "预算被召回重排打穿：主模型一次都不得调用"
+    finally:
+        vector_store.close()
