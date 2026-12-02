@@ -18,6 +18,10 @@ export function RunsView() {
       const wanted = activeIdRef.current ?? runs[0]?.id;
       if (wanted) {
         const { run } = await api.run(wanted);
+        // 轮询路径与 open 同款守卫（六 低项复查补全）：等待期间用户已切到别的 run，
+        // 晚到的旧响应不得把选中跳回去——首版只守了点击路径，这里仍直接 setActive，
+        // 窗口期内批准/取消按钮作用于旧 run（下一次轮询才自愈）。
+        if ((activeIdRef.current ?? wanted) !== wanted) return;
         setActive(run);
       } else {
         setActive(null);
@@ -42,6 +46,7 @@ export function RunsView() {
       if (activeIdRef.current !== id) return;
       setActive(run);
     } catch (err) {
+      if (activeIdRef.current !== id) return; // 已离开的 run 的失败不再打扰
       setError(String(err));
     }
   };

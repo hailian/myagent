@@ -31,7 +31,16 @@ function loadLastReport(): EvalReport | null {
       typeof parsed.pass_rate === "number" &&
       Array.isArray(parsed.results) &&
       parsed.results.every(
-        (r) => r && typeof r === "object" && typeof r.case_id === "string" && typeof r.passed === "boolean",
+        (r) =>
+          r &&
+          typeof r === "object" &&
+          typeof r.case_id === "string" &&
+          typeof r.passed === "boolean" &&
+          // 渲染期直接 Object.entries(scores) / tool_calls.join（复查补全：首版只查了
+          // case_id/passed，注释声称的两项并没拦住）
+          typeof r.scores === "object" &&
+          r.scores !== null &&
+          Array.isArray(r.tool_calls),
       );
     if (!ok && raw) {
       try {
@@ -47,8 +56,14 @@ function loadLastReport(): EvalReport | null {
 }
 
 function saveLastReport(report: EvalReport | null) {
-  if (report) localStorage.setItem(LAST_REPORT_KEY, JSON.stringify(report));
-  else localStorage.removeItem(LAST_REPORT_KEY);
+  // 禁存储（SecurityError / 配额）时持久化只是 best-effort：抛出去会被 runEval 的
+  // catch 当成评测失败弹错误条（复查补全，与 api.ts readApiKey 同款防御）
+  try {
+    if (report) localStorage.setItem(LAST_REPORT_KEY, JSON.stringify(report));
+    else localStorage.removeItem(LAST_REPORT_KEY);
+  } catch {
+    /* storage 不可用：报告仅保内存态 */
+  }
 }
 
 export function EvalsView() {
@@ -100,7 +115,7 @@ export function EvalsView() {
         results: results.map((r) => ({
           ...r,
           tool_calls: [],
-          scores: r.scores as EvalReport["results"][number]["scores"],
+          scores: (r.scores ?? {}) as EvalReport["results"][number]["scores"],
         })),
       });
     } catch (err) {
