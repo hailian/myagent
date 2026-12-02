@@ -91,8 +91,6 @@ def redact_mapping(data: Any, *, max_length: int = 2000, _depth: int = 0) -> Any
         return data
     return redact_mapping(str(data), max_length=max_length)
 
-
-def looks_secret(value: str) -> bool:
     if value.startswith(("sk-", "sk-ant-", "Bearer ")):
         return True
     return len(value) >= 32 and bool(re.fullmatch(r"[A-Za-z0-9_\-]{32,}", value))

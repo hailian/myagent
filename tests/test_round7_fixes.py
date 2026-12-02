@@ -1465,7 +1465,7 @@ def test_jwt_subject_over_128_is_rejected_at_auth(tmp_path: Path):
     from myagent.errors import AuthenticationError
     from myagent.security.auth import Authenticator
 
-    settings = Settings(_env_file=None, environment="test", auth={"jwt_secret": "round7-jwt-secret-0123456789"})
+    settings = Settings(_env_file=None, environment="test", auth={"jwt_secret": "round7-jwt-secret-0123456789-abcdef"})
     token = pyjwt.encode(
         {"sub": "x" * 200, "roles": ["editor"], "exp": 4102444800}, settings.auth.jwt_secret, algorithm=settings.auth.jwt_algorithm
     )
@@ -1530,3 +1530,32 @@ async def test_eval_tool_calls_persist_and_replay(tmp_path: Path):
     rows = await store.get_eval_results("eval_r7")
     assert rows[0]["tool_calls"] == ["get_order"], rows[0]
     await engine.dispose()
+
+
+# ───────────────────────── 低：死代码清理（防回潮守卫）─────────────────────────
+
+
+def test_dead_symbols_stay_removed():
+    """低：清单列出的零生产调用方符号不得回潮（连同各自的单测一起删除）。"""
+    import myagent.errors as errors_module
+    import myagent.observability as obs
+    import myagent.security.auth as auth_module
+    import myagent.security.redact as redact_module
+    import myagent.utils as utils_module
+
+    for name in ("GraphInterrupted", "WorkflowError", "PlanError", "EvalError", "MemoryStoreError"):
+        assert not hasattr(errors_module, name), name
+    for name in ("TraceRecorder", "Span"):
+        assert not hasattr(obs, name) and not hasattr(obs.tracing, name), name
+    assert not hasattr(obs, "NullMetrics") and not hasattr(obs.metrics, "NullMetrics")
+    for name in ("safe_json_loads", "clamp"):
+        assert not hasattr(utils_module, name), name
+    assert not hasattr(redact_module, "looks_secret")
+    assert not hasattr(auth_module.Authenticator, "issue_jwt")
+    from myagent.db.repository import DatabaseStore
+    from myagent.rag.service import KnowledgeService
+    from myagent.rag.store import VectorStore
+
+    assert not hasattr(DatabaseStore, "feedback_stats")
+    assert not hasattr(KnowledgeService, "list_chunks")
+    assert not hasattr(VectorStore, "rename_document")

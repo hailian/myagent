@@ -415,12 +415,6 @@ class DatabaseStore(SessionStore):
             session.add(FeedbackRow(run_id=run_id, rating=rating, comment=comment, subject=subject, session_id=session_id))
             await session.commit()
 
-    async def feedback_stats(self) -> dict[str, Any]:
-        async with self.factory() as session:
-            total = (await session.execute(select(func.count(FeedbackRow.id)))).scalar_one()
-            positive = (await session.execute(select(func.count(FeedbackRow.id)).where(FeedbackRow.rating > 0))).scalar_one()
-        return {"total": total, "positive": positive, "negative": total - positive, "ratio": positive / total if total else 0.0}
-
     # ───────────────────────── eval persistence ─────────────────────────
     async def save_eval_results(self, eval_id: str, dataset: str, agent: str, results: list[dict[str, Any]]) -> None:
         async with self.factory() as session:

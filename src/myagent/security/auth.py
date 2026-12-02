@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import time
 from typing import Any
 
 import jwt
@@ -101,16 +100,3 @@ class Authenticator:
                 raise AuthenticationError("bearer tokens are not accepted (JWT auth is not configured)")
             return principal
         raise AuthenticationError("missing credentials: send 'X-API-Key' or 'Authorization: Bearer <jwt>'")
-
-    def issue_jwt(self, subject: str, roles: list[str] | None = None, *, ttl: int | None = None, **claims: Any) -> str:
-        if not self.settings.jwt_secret:
-            raise AuthenticationError("set MYAGENT_AUTH__JWT_SECRET to issue JWTs")
-        now = int(time.time())
-        payload = {
-            "sub": subject,
-            "roles": roles or ["viewer"],
-            "iat": now,
-            "exp": now + (ttl or self.settings.jwt_ttl_seconds),
-            **claims,
-        }
-        return jwt.encode(payload, self.settings.jwt_secret, algorithm=self.settings.jwt_algorithm)

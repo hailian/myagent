@@ -1558,15 +1558,19 @@ def test_jwt_claims_type_errors_are_auth_errors():
     auth = Authenticator(
         AuthSettings(enabled=True, api_keys={"k": ApiKeySpec(key="x" * 20, subject="u")}, jwt_secret="s" * 32)
     )
+    import jwt as pyjwt
+
     for bad in ({"roles": [["admin"]]}, {"permissions": [{"k": 1}]}):
-        token = auth.issue_jwt("alice", **bad)
+        token = pyjwt.encode(
+            {"sub": "alice", "roles": ["viewer"], "exp": 4102444800, **bad}, "s" * 32, algorithm="HS256"
+        )
         holder = SimpleNamespace(get=lambda k, d=None, t=token: f"Bearer {t}" if k.lower() == "authorization" else d)
         principal = auth.authenticate(holder)  # 修复前 frozenset(dict) 抛裸 TypeError → 500
         assert not principal.is_admin, f"畸形 claims 不得产生提权：{bad}"
         assert "admin" not in principal.roles
 
     # roles 为单个字符串：收敛为单元素角色（合法 IdP 形态）
-    token = auth.issue_jwt("alice", **{"roles": "editor"})
+    token = pyjwt.encode({"sub": "alice", "roles": "editor", "exp": 4102444800}, "s" * 32, algorithm="HS256")
     holder = SimpleNamespace(get=lambda k, d=None, t=token: f"Bearer {t}" if k.lower() == "authorization" else d)
     assert auth.authenticate(holder).roles == frozenset({"editor"})
 

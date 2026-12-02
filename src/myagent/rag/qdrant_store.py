@@ -154,19 +154,6 @@ class QdrantVectorStore:
         )
         return existed
 
-    def rename_document(self, document_id: str, title: str) -> bool:
-        from qdrant_client.models import FieldCondition, Filter, MatchValue
-
-        document = self.get_document(document_id)
-        if document is None:
-            return False
-        self._client.set_payload(
-            _COLLECTION_DOCS,
-            payload={"title": title},
-            points_selector=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=document_id))]),
-        )
-        return True
-
     # ───────────────────────── chunks ─────────────────────────
     def add_chunks(self, chunks: list[StoredChunk]) -> int:
         from qdrant_client.models import PointStruct

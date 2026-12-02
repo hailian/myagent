@@ -63,14 +63,6 @@ def test_parse_tool_arguments():
     assert utils.parse_tool_arguments('"just a string"') is None  # 合法 JSON 但不是对象
 
 
-def test_safe_json_loads_never_raises():
-    assert utils.safe_json_loads(None) == {}
-    assert utils.safe_json_loads("") == {}
-    assert utils.safe_json_loads('{"a": 1}') == {"a": 1}
-    assert utils.safe_json_loads("[1, 2]") == {}  # 非 dict 视为失败
-    assert utils.safe_json_loads("{garbage}") == {}
-
-
 def test_json_dumps_unicode_and_default_str():
     assert "名称" in utils.json_dumps({"名称": "值"})
     assert "2026-" in utils.json_dumps({"at": datetime(2026, 1, 2, 3, 4)})  # default=str 不抛 TypeError
@@ -114,10 +106,7 @@ def test_estimate_tokens_prefers_tiktoken(monkeypatch: pytest.MonkeyPatch):
 
 
 # ───────────────────────── 杂项 ─────────────────────────
-def test_clamp_and_ids():
-    assert utils.clamp(5.0, 0.0, 3.0) == 3.0
-    assert utils.clamp(-1.0, 0.0, 3.0) == 0.0
-    assert utils.clamp(1.5, 0.0, 3.0) == 1.5
+def test_ids_are_prefixed_and_unique():
     assert utils.new_id("run").startswith("run_")
     assert utils.new_id() != utils.new_id()
     assert isinstance(utils.now(), float)

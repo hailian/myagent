@@ -167,21 +167,6 @@ class SandboxIsolationError(ToolError):
 
 
 # ───────────────────────────── Agent / workflow ─────────────────────────────
-class PlanError(AppError):
-    code = "plan_error"
-    status_code = 502
-    retryable = True
-
-
-class WorkflowError(AppError):
-    code = "workflow_error"
-    status_code = 422
-
-
-class MemoryStoreError(AppError):
-    code = "memory_error"
-
-
 class RetrievalError(AppError):
     code = "retrieval_error"
 
@@ -206,10 +191,6 @@ class EmbeddingError(AppError):
     retryable = True
 
 
-class EvalError(AppError):
-    code = "eval_error"
-
-
 # ───────────────────────────── Internal control-flow signals ─────────────────────────────
 class RunCancelled(Exception):
     """Cooperative cancellation of a run (client disconnect or explicit cancel)."""
@@ -223,6 +204,4 @@ class ApprovalRequired(Exception):
         self.tool_call = tool_call
         self.reason = reason
 
-
-class GraphInterrupted(Exception):
     """Execution of a workflow graph was suspended (e.g. for approval)."""

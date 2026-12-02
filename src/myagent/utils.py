@@ -240,24 +240,9 @@ def json_dumps(obj: Any, *, indent: int | None = None) -> str:
     return json.dumps(obj, ensure_ascii=False, indent=indent, default=str)
 
 
-def safe_json_loads(raw: str | None) -> dict[str, Any]:
-    """Parse a JSON object, returning ``{}`` instead of raising."""
-    if not raw:
-        return {}
-    try:
-        value = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
 async def run_sync(fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     """Run a blocking function off the event loop while preserving contextvars."""
     return await asyncio.to_thread(fn, *args, **kwargs)
-
-
-def clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(high, value))
 
 
 # 随包分发的运行时资产（wheel 经 hatch force-include 落在 myagent/assets/，

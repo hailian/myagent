@@ -139,12 +139,6 @@ class VectorStore:
             self._conn.commit()
         return cursor2.rowcount > 0 or cursor.rowcount > 0
 
-    def rename_document(self, document_id: str, title: str) -> bool:
-        with self._write_lock:
-            cursor = self._conn.execute("UPDATE documents SET title = ? WHERE id = ?", (title, document_id))
-            self._conn.commit()
-        return cursor.rowcount > 0
-
     @staticmethod
     def _doc_from_row(row: tuple) -> Document:
         return Document(

@@ -39,6 +39,14 @@ FAQ_MD = """# 常见问题
 会员积分有效期为 12 个月。
 """
 
+async def _chunks(service, kb_name):  # noqa: ANN001, ANN202
+    """list_chunks 已随第七轮死代码清理移除；测试用 store.all_chunks 直读（线程池离载）。"""
+    from myagent.rag.store import _to_thread
+
+    return await _to_thread(service.store.all_chunks, kb_name)
+
+
+
 
 @pytest.fixture
 def embedder() -> FakeEmbedder:
@@ -48,13 +56,6 @@ def embedder() -> FakeEmbedder:
 async def _to_thread(fn, *args):  # test-local mirror of service._to_thread
 
     return await asyncio.to_thread(fn, *args)
-
-
-async def test_list_chunks_helper(kb: KnowledgeService):
-    """list_chunks 通过 store 暴露（reembed 测试依赖）。"""
-    await kb.ingest_text("块内容", title="t", kb="chunks")
-    chunks = await kb.list_chunks("chunks")
-    assert len(chunks) == 1
 
 
 @pytest.fixture
@@ -224,7 +225,7 @@ async def test_reembed_mismatched_upgrades_old_vectors(kb: KnowledgeService, tmp
     import numpy as np
 
     await kb.ingest_text("旧模型时代的政策文本：7 天无理由退货", title="旧块", kb="migrate")
-    chunks = await kb.list_chunks("migrate")
+    chunks = await _chunks(kb, "migrate")
     assert chunks, "预期入库产生块"
     good_id = chunks[0].id
     good_vec = chunks[0].embedding
@@ -239,7 +240,7 @@ async def test_reembed_mismatched_upgrades_old_vectors(kb: KnowledgeService, tmp
     )
     # 用一个独立文档承载 stale 块（避免主键冲突）
     await kb.ingest_text("另一段旧文本", title="旧维度文档", kb="migrate")
-    stale_chunks = await kb.list_chunks("migrate")
+    stale_chunks = await _chunks(kb, "migrate")
     stale_id = next(c.id for c in stale_chunks if c.id != good_id)
     await _to_thread(kb.store.update_embedding, stale_id, np.zeros((128,), dtype=np.float32))
     _ = stale
@@ -247,7 +248,7 @@ async def test_reembed_mismatched_upgrades_old_vectors(kb: KnowledgeService, tmp
     report = await kb.reembed_mismatched(kb="migrate")
     assert report["current_dim"] == 192
     assert report["re_embedded"] >= 1
-    fixed = await kb.list_chunks("migrate")
+    fixed = await _chunks(kb, "migrate")
     stale_after = next(c for c in fixed if c.id == stale_id)
     assert stale_after.embedding is not None and int(stale_after.embedding.shape[0]) == report["current_dim"]
     assert stale_after.text == "另一段旧文本"
@@ -290,7 +291,7 @@ async def test_dim_mismatched_chunk_reachable_via_bm25_leg(kb: KnowledgeService)
 
     # 短文本 → 单块；其中一块（唯一的块）被改成异维度 = 向量腿必然丢弃它
     await kb.ingest_text("XX3000 型号网关的默认管理地址是 192.168.1.254，端口 8443。", title="网关手册", kb="gk")
-    chunk = (await kb.list_chunks("gk"))[0]
+    chunk = (await _chunks(kb, "gk"))[0]
     kb.store.update_embedding(chunk.id, np.zeros((128,), dtype=np.float32))  # sync SQLite store
 
     hits = await kb.search("8443", kb="gk", top_k=5)
@@ -604,7 +605,7 @@ async def test_ingest_text_threads_page_map(kb: KnowledgeService):
     boundary = len(first) + 1
     page_map = [(0, boundary, 1), (boundary, len(text), 2)]
     await kb.ingest_text(text, title="网关手册", kb="pm", page_map=page_map)
-    chunks = await kb.list_chunks("pm")
+    chunks = await _chunks(kb, "pm")
     assert chunks, "应产生多个分块"
     pages = {c.page for c in chunks}
     assert 1 in pages and 2 in pages, f"两页都应被映射（修复前恒 None）：{pages}"
@@ -695,19 +696,19 @@ async def test_qdrant_reembed_refills_all_kbs(tmp_path):
     old_kb = KnowledgeService(store, FakeEmbedder(128))
     await old_kb.ingest_text("退货政策：7 天无理由退货", title="policy", kb="kb1")
     await old_kb.ingest_text("路由器固件升级指引", title="router", kb="kb2")
-    kb1_ids = {c.id for c in await old_kb.list_chunks("kb1")}
-    kb2_texts = {c.id: c.text for c in await old_kb.list_chunks("kb2")}
+    kb1_ids = {c.id for c in await _chunks(old_kb, "kb1")}
+    kb2_texts = {c.id: c.text for c in await _chunks(old_kb, "kb2")}
     # 换嵌入模型（128→64）：所有块维度失配，只对 kb1 发起 reembed
     new_kb = KnowledgeService(store, FakeEmbedder(64))
     report = await new_kb.reembed_mismatched(kb="kb1")
     assert report["re_embedded"] >= len(kb1_ids), "kb1 的失配块必须重嵌"
     # 关键断言：未选中的 kb2 块与向量必须完整存活（新维度）
-    kb2_after = await new_kb.list_chunks("kb2")
+    kb2_after = await _chunks(new_kb, "kb2")
     assert {c.id for c in kb2_after} == set(kb2_texts), "kb2 块丢失"
     assert all(c.embedding is not None and int(c.embedding.shape[0]) == 64 for c in kb2_after), "kb2 向量缺失或维度未迁移"
     assert {c.text for c in kb2_after} == set(kb2_texts.values()), "kb2 文本漂移"
     # kb1 全部块回填且新维度可检索
-    kb1_after = await new_kb.list_chunks("kb1")
+    kb1_after = await _chunks(new_kb, "kb1")
     assert {c.id for c in kb1_after} == kb1_ids
     assert all(c.embedding is not None for c in kb1_after)
     hits = await new_kb.search("无理由退货", top_k=3)

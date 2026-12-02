@@ -135,19 +135,3 @@ def _labels(labels: tuple[tuple[str, str], ...], extra: dict[str, str] | None = 
         return ""
     body = ",".join(f'{_LABEL_RE.sub("_", k)}="{_escape(str(v))}"' for k, v in sorted(merged.items()))
     return f"{{{body}}}"
-
-
-class NullMetrics(Metrics):
-    """Drop-in no-op for deployments with observability disabled."""
-
-    def incr(self, name: str, labels: dict[str, str] | None = None, value: float = 1.0) -> None:
-        pass
-
-    def set_gauge(self, name: str, value: float, labels: dict[str, str] | None = None) -> None:
-        pass
-
-    def observe(self, name: str, labels: dict[str, str] | None, value: float) -> None:
-        pass
-
-
-__all__ = ["Metrics", "NullMetrics"]

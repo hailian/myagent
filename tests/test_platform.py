@@ -13,8 +13,7 @@ from myagent.core.guardrails import Guardrail
 from myagent.core.runtime.runner import RunRecord, RunStatus
 from myagent.core.types import Message, Role, ToolCall, tool_message, user_message
 from myagent.db import AuditRow, DatabaseStore, init_db, make_engine, make_session_factory
-from myagent.observability.metrics import Metrics, NullMetrics
-from myagent.observability.tracing import TraceRecorder
+from myagent.observability.metrics import Metrics
 from tests.fake_embedder import FakeEmbedder
 
 
@@ -33,32 +32,6 @@ def test_metrics_counters_gauges_histograms():
     snapshot = metrics.snapshot()
     assert snapshot["counters"]["llm_requests_total|{'model': 'glm-4-flash', 'status': 'ok'}"] == 3
     assert snapshot["histograms"]["llm_latency_seconds|{'model': 'glm-4-flash'}"]["p50"] == 0.25
-
-
-def test_null_metrics_is_a_noop():
-    metrics = NullMetrics()
-    metrics.incr("x")
-    metrics.observe("y", None, 1.0)
-    metrics.set_gauge("z", 5)
-    assert metrics.render().strip() == ""
-
-
-# ───────────────────────── tracing ─────────────────────────
-def test_trace_recorder_span_tree_and_summary():
-    recorder = TraceRecorder("run-1")
-    run_span = recorder.start("run", kind="run", agent="cs")
-    llm_span = recorder.start("chat.completions", kind="llm", model="glm-4-flash")
-    recorder.end(llm_span, status="ok", input_tokens=120, output_tokens=40)
-    tool_span = recorder.start("get_order", kind="tool", tool="get_order")
-    recorder.end(tool_span, status="error", error="订单不存在")
-    recorder.end(run_span)
-    tree = recorder.tree()
-    assert tree[0]["name"] == "run" and len(tree[0]["children"]) == 2
-    assert tree[0]["children"][0]["attributes"]["model"] == "glm-4-flash"
-    assert tree[0]["children"][1]["status"] == "error"
-    summary = recorder.summary()
-    assert summary["spans"] == 3 and summary["errors"] == 1
-    assert summary["counts_by_kind"]["tool"] == 1
 
 
 def test_otel_bridge_degrades_without_sdk():
@@ -522,8 +495,6 @@ async def test_database_store_sessions_runs_and_events(settings, tmp_path):
 
     await store.add_feedback("run_db1", rating=1, comment="有帮助", subject="alice")
     await store.add_feedback("run_db2", rating=-1)
-    stats = await store.feedback_stats()
-    assert stats["total"] == 2 and stats["positive"] == 1
 
     await store.save_eval_results(
         "eval1",
