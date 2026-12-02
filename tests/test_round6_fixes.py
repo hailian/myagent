@@ -1147,3 +1147,50 @@ async def test_null_delta_frame_is_skipped():
     assert "".join(accumulator.content_parts) == "hello"
     assert accumulator.finish_reason == "stop"
     await llm.aclose()
+
+
+# ───────────────────────── 低：LLM 层杂项（capabilities/定价/OTel/usage） ─────────────────────────
+
+
+def test_capabilities_empty_set_respected():
+    """低项：capabilities=set() 不再被 `or {"tools"}` 静默变成支持工具。"""
+    from myagent.core.llm.base import BaseLLM
+
+    class _Minimal(BaseLLM):
+        async def stream(self, messages, params=None):
+            yield LLMChunk()
+            return
+
+    llm = _Minimal(model="m", capabilities=set())
+    assert llm.capabilities == set() and not llm.supports_tools
+    llm2 = _Minimal(model="m")  # 缺省仍是 {"tools"}
+    assert llm2.supports_tools
+
+
+async def test_usage_last_frame_wins_in_accumulator():
+    """低项：逐帧累计回报 usage 的兼容层不再只记首帧（10/3 被记成 10/1）。"""
+    from myagent.core.llm.base import LLMChunk
+    from myagent.core.types import Usage
+
+    acc = StreamAccumulator()
+    acc.add(LLMChunk(delta_content="he", usage=Usage(input_tokens=10, output_tokens=1)))
+    acc.add(LLMChunk(delta_content="llo", usage=Usage(input_tokens=10, output_tokens=3)))
+    assert acc.usage.output_tokens == 3, "累计型兼容层的最后一份 usage 才是全量"
+
+
+def test_otel_bridge_without_exporter_stays_unavailable(caplog):
+    """低项：配置 otlp_endpoint 但未装 OTLP exporter——不再 available=True 静默丢 span。"""
+    import logging
+
+    from myagent.observability.tracing import OTelBridge
+
+    with caplog.at_level(logging.WARNING, logger="myagent.observability.tracing"):
+        bridge = OTelBridge(endpoint="http://collector:4318/v1/traces")
+    try:
+        import opentelemetry.exporter.otlp.proto.http.trace_exporter  # noqa: F401
+
+        pytest.skip("已安装 otlp exporter，无法模拟缺失场景")
+    except ImportError:
+        pass
+    assert bridge.available is False, "无 exporter 时必须保持不可用"
+    assert any("otlp" in r.getMessage().lower() for r in caplog.records)

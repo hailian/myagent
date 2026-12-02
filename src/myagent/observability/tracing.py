@@ -9,9 +9,12 @@ the OTel bridge mirrors them to a collector when configured.
 
 from __future__ import annotations
 
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -137,16 +140,28 @@ class OTelBridge:
 
             resource = Resource.create({"service.name": service_name})
             provider = TracerProvider(resource=resource)
+            exporter_added = False
             if exporter is not None:  # 测试/自定义导出目的地
                 provider.add_span_processor(SimpleSpanProcessor(exporter))
+                exporter_added = True
             elif endpoint:
                 try:
                     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
                     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
                     provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint)))
+                    exporter_added = True
                 except ImportError:
-                    pass
+                    # 配置了 endpoint 但未装 exporter（全库核对六 低项）：原先照样
+                    # available=True——tracer 无 processor，span 静默丢弃且无告警。
+                    logger.warning(
+                        "OTEL otlp_endpoint 已配置但 opentelemetry-exporter-otlp 未安装"
+                        "（pip install 'myagent[otel]'）——span 不会导出，OTel 桥保持不可用"
+                    )
+            if not exporter_added:
+                self._tracer = None
+                self._available = False
+                return
             self._tracer = provider.get_tracer("myagent")  # 不动全局 provider（测试可并行构造）
             self._available = True
         except ImportError:

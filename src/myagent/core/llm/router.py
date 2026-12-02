@@ -196,7 +196,10 @@ class ModelRouter:
 
     def _estimated_cost(self, spec: ModelSpec, hint: RouteHint) -> float:
         input_tokens = hint.input_tokens or estimate_tokens(hint.text)
-        if spec.pricing and spec.pricing.known:
+        if spec.pricing is not None:
+            # 显式定价优先（全库核对六 低项）：known 只反映"快照命中"——用户自定义
+            # 定价（如免费模型全 0）原先被挡在档位参考价之后，cost 策略把免费模型
+            # 判贵（实测 estimated_cost=0.002050 vs 付费小档 0.000307）。
             return spec.pricing.cost(input_tokens=input_tokens, output_tokens=hint.expected_output_tokens)
         price_in, price_out = _TIER_REFERENCE_PRICE[spec.tier]
         return (input_tokens * price_in + hint.expected_output_tokens * price_out) / 1_000_000
@@ -204,7 +207,13 @@ class ModelRouter:
     def _tier_model(self, tier: str, capable: list[ModelSpec]) -> ModelSpec | None:
         configured = getattr(self.routing, f"{tier}_model", None)
         if configured:
-            return self.spec(configured)
+            spec = self.spec(configured)
+            # 配置的 {tier}_model 同样受能力过滤约束（全库核对六 低项）：原先直接
+            # 返回——needs_vision 的请求被路由到配置的无视觉模型（实测）。配置不
+            # 在 capable 里时回退档位内候选（或无候选时的 capable 首个，由调用方兜底）。
+            if spec in capable:
+                return spec
+            return next((s for s in capable if s.tier == tier), None)
         return next((spec for spec in capable if spec.tier == tier), None)
 
     def complexity_tier(self, hint: RouteHint) -> tuple[str, str]:
@@ -258,8 +267,14 @@ class ModelRouter:
             reason = f"tier '{tier}' requested"
         elif self.routing.policy == "complexity":
             wanted, why = self.complexity_tier(hint)
-            chosen = self._tier_model(wanted, capable) or capable[0]
-            reason = f"complexity routing → {wanted} ({why})"
+            chosen = self._tier_model(wanted, capable)
+            if chosen is not None:
+                reason = f"complexity routing → {wanted} ({why})"
+            else:
+                # 目标档位无可用模型：回退首个候选并如实说明（全库核对六 低项——
+                # 原 reason 仍写目标档位，误导追踪/评测的归因）。
+                chosen = capable[0]
+                reason = f"complexity routing → {wanted} 无可用模型，回退首选（{why}）"
         elif hint.prefer_quality or self.routing.policy == "quality":
             # An explicit quality request wins over an explicit cost request.
             chosen = max(capable, key=lambda spec: (_TIER_RANK[spec.tier], -self._estimated_cost(spec, hint)))

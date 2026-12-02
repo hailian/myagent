@@ -125,7 +125,10 @@ class StreamAccumulator:
                 slot["arguments"].append(delta.arguments)
         if chunk.finish_reason:
             self.finish_reason = chunk.finish_reason
-        if chunk.usage and not self.usage:
+        if chunk.usage:
+            # 只取最后一次（全库核对六 低项，与 loops.call_model 同口径）：逐帧
+            # 累计回报 usage 的兼容层（Ollama/vLLM）首帧是部分值——"首帧即锁定"
+            # 让 metrics/缓存的 usage 永远偏小（实测 10/3 → 记成 10/1）。
             self.usage = chunk.usage
         if chunk.model:
             self.model = chunk.model
@@ -299,7 +302,9 @@ class BaseLLM(ABC):
         self.pricing = pricing
         self.context_window = context_window
         self.max_output_tokens = max_output_tokens
-        self.capabilities = set(capabilities or {"tools"})
+        # 显式空集尊重为"无能力"（全库核对六 低项）：原 `capabilities or {"tools"}`
+        # 把 capabilities=set() 静默变成 {"tools"}——不支持工具的模型照发工具。
+        self.capabilities = set(capabilities) if capabilities is not None else {"tools"}
         self.default_params = default_params or ChatParams()
 
     @property
