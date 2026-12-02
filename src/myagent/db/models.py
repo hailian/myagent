@@ -141,6 +141,9 @@ class EvalResultRow(Base):
     output: Mapped[str] = mapped_column(Text, default="")
     latency_ms: Mapped[float] = mapped_column(Float, default=0.0)
     cost_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    # 逐用例工具清单（全库核对七 低项）：历史报告的工具列原先恒空——行里根本没存
+    # （GET /evals/{id} 不返回 tool_calls）。SQLite 由轻量列迁移自动补列。
+    tool_calls_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[float] = mapped_column(Float, default=_now)
 
 

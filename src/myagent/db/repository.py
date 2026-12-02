@@ -436,6 +436,8 @@ class DatabaseStore(SessionStore):
                         output=result.get("output", "")[:8000],
                         latency_ms=float(result.get("latency_ms", 0.0)),
                         cost_usd=float(result.get("cost_usd", 0.0)),
+                        # 逐用例工具清单（全库核对七 低项）：历史报告的工具列原先恒空
+                        tool_calls_json=json.dumps(result.get("tool_calls", []), ensure_ascii=False),
                     )
                 )
             await session.commit()
@@ -456,6 +458,7 @@ class DatabaseStore(SessionStore):
                 "output": row.output[:2000],
                 "latency_ms": row.latency_ms,
                 "cost_usd": row.cost_usd,
+                "tool_calls": json.loads(row.tool_calls_json or "[]"),
             }
             for row in rows
         ]

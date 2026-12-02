@@ -1507,3 +1507,26 @@ async def test_reconciled_orphan_run_gets_a_terminal_event(tmp_path: Path):
     # 幂等：再跑一遍不再收口任何 run
     assert await store.reconcile_orphan_runs() == 0
     await engine.dispose()
+
+
+# ───────────────────────── 低：评测逐用例 tool_calls 落库（历史报告工具列）─────────────────────────
+
+
+async def test_eval_tool_calls_persist_and_replay(tmp_path: Path):
+    """低：save_eval_results 原先不存工具清单——GET /evals/{id} 不返回 tool_calls，历史报告工具列恒空。"""
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+
+    settings = make_settings(tmp_path)
+    settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'eval.db'}"
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    await store.save_eval_results(
+        "eval_r7",
+        "smoke",
+        "general",
+        [{"case_id": "c1", "passed": True, "scores": {}, "output": "ok", "latency_ms": 1.0, "cost_usd": 0.0, "tool_calls": ["get_order"]}],
+    )
+    rows = await store.get_eval_results("eval_r7")
+    assert rows[0]["tool_calls"] == ["get_order"], rows[0]
+    await engine.dispose()

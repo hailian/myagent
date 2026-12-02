@@ -114,7 +114,8 @@ export function EvalsView() {
         metric_failures: {},
         results: results.map((r) => ({
           ...r,
-          tool_calls: [],
+          // 服务端逐用例持久化了 tool_calls（全库核对七 低项）：历史报告工具列不再恒空
+          tool_calls: Array.isArray(r.tool_calls) ? r.tool_calls : [],
           scores: (r.scores ?? {}) as EvalReport["results"][number]["scores"],
         })),
       });
@@ -157,14 +158,18 @@ export function EvalsView() {
       <section className="panel" style={{ borderRight: "1px solid var(--border)" }}>
         <h2>评测历史</h2>
         <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
-          <select
+          {/* 自定义数据集可自由输入（全库核对七 低项：select 写死两项，自定义数据集无法在控制台选） */}
+          <input
+            list="dataset-options"
             value={dataset}
             onChange={(event) => setDataset(event.target.value)}
+            placeholder="数据集名（可自定义）"
             style={{ background: "var(--panel-2)", color: "var(--text)", border: "1px solid var(--border)", borderRadius: 8, padding: "6px 10px" }}
-          >
+          />
+          <datalist id="dataset-options">
             <option value="smoke">smoke（离线冒烟）</option>
             <option value="customer_service">customer_service（客服回归）</option>
-          </select>
+          </datalist>
           <label style={{ fontSize: 12, color: "var(--muted)", display: "flex", alignItems: "center", gap: 4 }}>
             <input type="checkbox" checked={judge} onChange={(event) => setJudge(event.target.checked)} />
             LLM 评审

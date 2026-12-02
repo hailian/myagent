@@ -197,7 +197,9 @@ export function KBView() {
             </tr>
           </thead>
           <tbody>
-            {documents.map((doc) => (
+            {/* 与标题计数同口径：只渲染选中知识库的文档（全库核对七 低项——原渲染全部 KB，
+                标题却写（kb：N 篇），表格行数与计数对不上且未选中 KB 时看似全部归属当前 KB） */}
+            {visible.map((doc) => (
               <tr key={doc.id}>
                 <td>
                   <b>{doc.title}</b>

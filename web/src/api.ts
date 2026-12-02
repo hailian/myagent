@@ -201,7 +201,7 @@ export const api = {
   agents: () => request<{ agents: AgentInfo[] }>("/api/v1/agents"),
   evals: () => request<{ runs: Record<string, unknown>[] }>("/api/v1/evals"),
   evalResults: (evalId: string) =>
-    request<{ results: { case_id: string; passed: boolean; scores: Record<string, unknown>; output: string; latency_ms: number; cost_usd: number }[] }>(
+    request<{ results: { case_id: string; passed: boolean; scores: Record<string, unknown>; output: string; latency_ms: number; cost_usd: number; tool_calls?: string[] }[] }>(
       `/api/v1/evals/${evalId}`,
     ),
   evalCompare: (current: string, baseline: string) =>
