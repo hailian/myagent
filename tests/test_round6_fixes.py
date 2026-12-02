@@ -29,7 +29,7 @@ from .test_agent_kernel import REACT_SPEC, get_order, make_kernel
 
 def test_workspace_name_sanitized(settings):
     """高-1：路径别名落哈希目录（'x/..' 原先 resolve 后恰为沙箱根）；常见 subject 维持原布局。"""
-    from myagent.runtime.services import AppServices, _safe_workspace_name
+    from myagent.runtime.services import AppServices
 
     services = SimpleNamespace(settings=settings)
     root = settings.sandbox_dir.resolve()
@@ -42,6 +42,8 @@ def test_workspace_name_sanitized(settings):
 
     # 兼容（质量复查）：初版字符白名单把邮箱式/租户式 subject 也哈希了——升级后
     # 既有直调工作区的文件会"消失"。现按路径段校验，这些布局保持不变。
+    from myagent.runtime.services import _safe_workspace_name
+
     assert _safe_workspace_name("subject-alice@example.com") == "subject-alice@example.com"
     assert _safe_workspace_name("subject-tenant/user") == "subject-tenant/user"
     assert _safe_workspace_name("sess_abc-123") == "sess_abc-123"
@@ -95,8 +97,38 @@ async def test_start_run_supervisor_without_subagents_leaves_no_rows(settings):
         raise AssertionError("start_run should have raised ValueError")
     except ValueError as exc:
         assert "sub-agent" in str(exc)
-    # 不留用户消息；修复前 run 行已落库且 request_cancel 返回 False（孤儿 running）
+    # 不留用户消息、不留 run 行；修复前 run 行已落库且 request_cancel 返回 False（孤儿 running）
     assert (await runner.get_session(session.id)).messages == []
+    assert await runner.store.list_runs(session.id) == [], "空子代理配置错误不得留下 run 行"
+
+
+async def test_chat_rejects_supervisor_without_subagents(tmp_path):
+    """高-2（真实 uvicorn）：空子代理的 supervisor 走 /chat 必须 422 快速失败——不开流、
+    不建会话、不留 run 行/用户消息（修复前 200 开流后 0 事件、run 永久 running）。"""
+    from tests.test_api import EDITOR_KEY, _live_server, make_settings
+
+    async with _live_server(make_settings(tmp_path)) as (http, state):
+        state.services.agents.register(
+            AgentSpec(name="supervisor", mode="supervisor", system_prompt="主管", subagents=[]), replace=True
+        )
+        headers = {"X-API-Key": EDITOR_KEY}
+        # 新会话路径：不开流（修复前是 200 text/event-stream 然后只有 keepalive）
+        async with http.stream("POST", "/api/v1/chat", json={"content": "你好", "agent": "supervisor"}, headers=headers) as resp:
+            assert resp.status_code == 422, resp.status_code
+            body = await resp.aread()
+        assert "supervisor" in body.decode("utf-8", "replace")
+        # 已有会话路径：不追加用户消息、不留 run 行
+        sid = (await http.post("/api/v1/sessions", json={"agent": "general"}, headers=headers)).json()["session"]["id"]
+        async with http.stream(
+            "POST", "/api/v1/chat", json={"content": "你好", "agent": "supervisor", "session_id": sid}, headers=headers
+        ) as resp:
+            assert resp.status_code == 422
+            await resp.aread()
+        assert (await http.get(f"/api/v1/sessions/{sid}", headers=headers)).json()["session"]["messages"] == []
+        assert (await http.get(f"/api/v1/runs?session_id={sid}", headers=headers)).json()["runs"] == []
+        # 对照：正常配置的 supervisor 不受影响（开流 200）
+        async with http.stream("POST", "/api/v1/chat", json={"content": "你好"}, headers=headers) as resp:
+            assert resp.status_code == 200 and resp.headers["content-type"].startswith("text/event-stream")
 
 
 def test_apply_assets_rejects_empty_supervisor_subagents(settings, tmp_path, caplog):
@@ -140,6 +172,37 @@ async def test_cancel_parked_persists_terminal_event(settings):
 
 
 # ───────────────────────── 中-1：批准执行入任务 + 删会话不复活消息行 ─────────────────────────
+
+
+async def test_python_execute_cleanup_keeps_active_workspaces(settings, tmp_path):
+    """中-6（真实路径）：任意一次 python_execute 触发的清理不得删掉活跃会话的工作区
+    （修复前"最旧 N 个"口径下，51 个新目录即把 1 小时前写过产物的会话挤出保留集）。"""
+    import time as _time
+
+    from myagent.core.tools.base import ToolContext
+    from myagent.tools import sandbox
+    from tests.test_agent_kernel import _ContainerStub
+
+    base = tmp_path / "sandbox"
+    base.mkdir()
+    settings.tools.sandbox_dir = base
+    victim = base / "session_victim"
+    victim.mkdir()
+    (victim / "report.pdf").write_text("important artifact")
+    old = _time.time() - 3600
+    os.utime(victim, (old, old))  # 目录 mtime = 最后一次增删条目（覆盖写文件不刷新）
+    for i in range(51):  # 攻击者/正常新会话
+        (base / f"session_att{i}").mkdir()
+    stale = base / "session_stale"
+    stale.mkdir()
+    ancient = _time.time() - 72 * 3600
+    os.utime(stale, (ancient, ancient))
+
+    ctx = ToolContext(session_id="session_other", user_id="other", services=_ContainerStub(settings))
+    result = await sandbox.python_execute.run({"code": "print('ok')"}, ctx)
+    assert result.success, result.output
+    assert (victim / "report.pdf").exists(), "活跃（1h 前写过产物）的工作区不得被清理"
+    assert not stale.exists(), "空闲超过保留期的工作区应被清理"
 
 
 async def test_delete_session_during_approval_execution(settings):
@@ -562,24 +625,31 @@ def _make_docx(document_xml: str) -> bytes:
     return buf.getvalue()
 
 
-def test_docx_decompression_bomb_rejected(tmp_path, monkeypatch):
-    """中-18：解压后超过上限的 DOCX 在 python-docx 物化**之前**被拒（领域异常）。"""
+def test_docx_decompression_bomb_rejected(tmp_path):
+    """中-18：解压后超过默认上限（64MB）的 DOCX 在 python-docx 物化**之前**被拒（领域异常）。
+
+    用真实阈值而非收紧常量：炸弹是结构合法的 docx（5500+ 段、68MB XML、压缩后 ~80KB，
+    压缩比 850×），修复前会原样进入 python-docx 全量物化；测试前置断言压缩后体积
+    远低于上传上限，证明上传侧的 size 限制拦不住它。"""
+    import zipfile
+
     from myagent.errors import RetrievalError
     from myagent.rag import parsers
 
-    payload = _make_docx('<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
-                         + ("<w:p><w:r><w:t>" + "甲" * 4000 + "</w:t></w:r></w:p>") * 100
-                         + "</w:document>")
+    payload = _make_docx('<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+                         + ("<w:p><w:r><w:t>" + "甲" * 4000 + "</w:t></w:r></w:p>") * 5700
+                         + "</w:body></w:document>")
     path = tmp_path / "bomb.docx"
     path.write_bytes(payload)
-    assert path.stat().st_size < 100_000, "测试前置：压缩后必须远小于上传上限"
+    assert path.stat().st_size < 200_000, "测试前置：压缩后必须远小于上传上限"
+    with zipfile.ZipFile(path) as archive:  # 直接读中央目录，不依赖修复后才有的私有函数
+        assert sum(info.file_size for info in archive.infolist()) > 64 * 1024 * 1024, "测试前置：解压后必须真的超过默认上限"
 
-    monkeypatch.setattr(parsers, "_MAX_DOCX_UNCOMPRESSED", 1024)  # 收紧上限模拟炸弹
     with pytest.raises(RetrievalError) as exc_info:
         parsers._parse_docx(path)
-    assert "拆分" in str(exc_info.value)
+    assert "拆分" in str(exc_info.value) and "64MB" in str(exc_info.value)
 
-    # 正常小文件不受影响（默认上限）
+    # 正常小文件不受影响
     small = tmp_path / "ok.docx"
     small.write_bytes(_make_docx('<?xml version="1.0"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
                                  "<w:body><w:p><w:r><w:t>正常说明书内容</w:t></w:r></w:p></w:body></w:document>"))
@@ -603,7 +673,9 @@ def test_sandbox_output_bounded_before_materialization(tmp_path):
     t0 = time.monotonic()
     result = sandbox.run_python(code, ws, timeout=60)
     wall = time.monotonic() - t0
-    assert len(result["stdout"]) <= sandbox._MAX_PIPE_BYTES + 100_000, len(result["stdout"])
+    # 上界用字面量而非私有常量：修复前代码没有该常量，断言要落在行为上（读侧截断 +
+    # 子进程被停），而不是 ImportError
+    assert len(result["stdout"]) <= 5 * 1024 * 1024, len(result["stdout"])
     assert wall < 45, f"run_python took {wall:.1f}s"
     assert "capture limit" in result["stderr"] or result["exit_code"] != 0
     # 正常输出不受影响
@@ -1105,6 +1177,42 @@ async def test_eval_runs_skip_memory_extraction_and_locks_recycled(settings, tmp
     assert s1.id not in runner._session_locks, "删除会话后锁应回收"
 
 
+async def test_eval_runner_leaves_no_memory_behind(settings, tmp_path):
+    """低项（真实路径）：EvalRunner 跑一个用例后，memory.db 里不得多出任何 eval:* 主体的
+    记忆（修复前每个用例都会以一次性 eval:<id> 主体抽取并残留，且该会话随后被删除、
+    记忆再无清理通道）。断言按全表主体扫描——不能从存活会话推导主体，因为 eval 会话
+    跑完即删。"""
+    from myagent.core.llm.fake import ScriptedLLM
+    from myagent.core.memory import MemoryService, MemoryStore
+    from myagent.evals.dataset import EvalDataset
+    from myagent.evals.runner import EvalRunner
+    from tests.fake_embedder import FakeEmbedder
+
+    store = MemoryStore(settings.data_dir / "memory.db")
+    extract_llm = ScriptedLLM([turn(content="preference | 0.9 | 用户偏好周末收货"), turn(content="preference | 0.9 | 用户偏好周末收货")])
+    memory = MemoryService(store, FakeEmbedder(), llm=None, extract_tier_llm=extract_llm)
+    runner, _ = make_kernel([turn(content="好的。")], settings, specs=[REACT_SPEC])
+    runner.services.memory = memory
+    runner.memory = memory
+    # 对照组：直接走抽取路径必须能落一条——证明夹具里的抽取器是活的，
+    # 否则下面"零残留"的断言是空转（复查时发现首版正是如此）。
+    control = await memory.extract_and_store("control-subject", "我周末在家，周末收货", "好的。")
+    assert len(control) == 1 and len(await memory.list_for("control-subject")) == 1
+
+    dataset_path = tmp_path / "ds.json"
+    dataset_path.write_text(
+        '{"name": "n", "cases": [{"id": "c1", "query": "我周末在家，周末收货", "agent": "cs"}]}', encoding="utf-8"
+    )
+    evaluator = EvalRunner(runner, principal=Principal.from_roles("evaluator", ["editor"]))
+    report = await evaluator.run(EvalDataset.load(dataset_path))
+    assert report["results"][0]["case_id"] == "c1"
+
+    subjects = [row[0] for row in store._conn.execute("SELECT DISTINCT subject FROM memories ORDER BY subject").fetchall()]
+    assert subjects == ["control-subject"], f"评测残留了长期记忆主体：{subjects}"
+    assert await memory.list_for(f"eval:{report['eval_id']}") == []
+    assert await memory.list_for("evaluator") == []
+
+
 # ───────────────────────── 低：fallback 单次尝试约定恢复 ─────────────────────────
 
 
@@ -1246,10 +1354,9 @@ async def test_empty_first_frame_model_name_is_preserved():
         b'data: {"id":"c","object":"chat.completion.chunk","model":"only-on-first-frame",'
         b'"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n'
     )
-    content = (
-        b'data: {"id":"c","object":"chat.completion.chunk","model":"only-on-first-frame",'
-        b'"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
-    )
+    # 第二帧**不带** model：部分兼容实现只在首帧给 model——夹具若每帧都带，首帧被丢
+    # 也能从后帧拿到，测试就成了空转（复查时发现首版正是如此）。
+    content = b'data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
     done = b"data: [DONE]\n\n"
     transport = _ScriptedStreamTransport([name_only, content, done], abort=False)
     provider = OpenAICompatLLM(model="m", api_key="k", base_url="http://mock/v1", http_client=httpx2.AsyncClient(transport=transport))
@@ -1536,20 +1643,36 @@ def _langgraph_available() -> bool:
     return importlib.util.find_spec("langgraph") is not None
 
 
-@pytest.mark.skipif(not _langgraph_available(), reason="未安装 langgraph（langgraph extra）")
-async def test_langgraph_adapter_matches_native_semantics(tmp_path):
-    """低项：①run(approved=…) 透传（审批门不再击穿整图）；②usage 只取最后一次
-    （不按 chunk 数成倍计入）；③fanout 单专家失败降级；④步数耗尽抛预算错误。"""
+def _langgraph_services(tmp_path, llm, registry):
     from types import SimpleNamespace
 
     from myagent.config import AgentSettings
     from myagent.core.agents.loops import LoopServices
     from myagent.core.context_engineering import ContextBuilder
+
+    class RouterStub:
+        def select(self, hint=None, tier=None, model=None):
+            return SimpleNamespace(llm=llm, model="scripted", tier="medium", reason="stub", estimated_cost=0.0)
+
+    return LoopServices(
+        router=RouterStub(),  # type: ignore[arg-type]
+        registry=registry,
+        context_builder=ContextBuilder(max_input_tokens=8000),
+        settings=SimpleNamespace(agent=AgentSettings()),
+        container=SimpleNamespace(workspace_for=lambda s: tmp_path / "ws"),
+    )
+
+
+@pytest.mark.skipif(not _langgraph_available(), reason="未安装 langgraph（langgraph extra）")
+async def test_langgraph_adapter_matches_native_semantics(tmp_path):
+    """低项：①run(approved=…) 真正透传（审批门不再击穿整图、未批准降级为失败结果）；
+    ②usage 只取最后一次；③fanout 单专家失败降级；④步数耗尽抛预算错误。"""
+    from myagent.core.llm.base import LLMChunk, Usage
     from myagent.core.llm.fake import ScriptedLLM
     from myagent.core.tools.base import RiskLevel, ToolRegistry, tool
     from myagent.errors import LLMBudgetExceededError
-    from myagent.integrations.langgraph_adapter import LangGraphReActAgent
-    from myagent.security.permissions import Principal
+    from myagent.integrations import langgraph_adapter as adapter
+    from myagent.integrations.langgraph_adapter import LangGraphReActAgent, LangGraphSupervisorAgent
 
     @tool(risk_level=RiskLevel.DANGEROUS, name="dangerous_echo")
     def dangerous_echo(text: str) -> str:
@@ -1557,46 +1680,57 @@ async def test_langgraph_adapter_matches_native_semantics(tmp_path):
 
     registry = ToolRegistry(approval_policy="dangerous")
     registry.register(dangerous_echo)
-    llm = ScriptedLLM([
-        turn(tool_calls=[("dangerous_echo", {"text": "hi"})]),
-        turn(content="done"),
-        turn(tool_calls=[("dangerous_echo", {"text": "x"})]),
-        turn(content="done"),
-    ])
-
-    class RouterStub:
-        def __init__(self, llm):
-            self.llm_instance = llm
-
-        def select(self, hint=None, tier=None, model=None):
-            return SimpleNamespace(llm=self.llm_instance, model="scripted", tier="medium", reason="stub", estimated_cost=0.0)
-
-    services = LoopServices(
-        router=RouterStub(llm),  # type: ignore[arg-type]
-        registry=registry,
-        context_builder=ContextBuilder(max_input_tokens=8000),
-        settings=SimpleNamespace(agent=AgentSettings()),
-        container=SimpleNamespace(workspace_for=lambda s: tmp_path / "ws"),
-    )
-    spec = AgentSpec(name="lx", mode="react", max_steps=4)
     editor = Principal.from_roles("lg", ["editor"])
+    script = [turn(tool_calls=[("dangerous_echo", {"text": "hi"})]), turn(content="done")]
 
-    # ① approved 透传：危险工具带 approved 正常执行（修复前 ApprovalRequired 击穿整图）
-    agent = LangGraphReActAgent(services, spec, principal=editor)
-    result = await agent.run("danger", approved={llm.tool_call_ids[0]} if hasattr(llm, "tool_call_ids") else None)
-    # ScriptedLLM 的 call id 形态未知——直接断言两种合法结局：执行成功或被降级为失败结果，
-    # 但不得出现 ApprovalRequired 异常击穿（修复前整图抛错）。
-    assert result["output"] != "", result
+    # ① approved 透传：危险工具真实执行；未批准 → 失败结果回传而非异常击穿
+    approved_agent = LangGraphReActAgent(_langgraph_services(tmp_path, ScriptedLLM(list(script)), registry), AgentSpec(name="a", max_steps=4), principal=editor)
+    result = await approved_agent.run("danger", approved={"call_0_0"})
+    assert result["tool_trace"][0]["success"] is True and result["tool_trace"][0]["output"] == "echo:hi"
+    unapproved = LangGraphReActAgent(_langgraph_services(tmp_path, ScriptedLLM(list(script)), registry), AgentSpec(name="b", max_steps=4), principal=editor)
+    result = await unapproved.run("danger")  # 未带 approved
+    assert result["tool_trace"][0]["success"] is False and "approval required" in result["tool_trace"][0]["output"]
+
+    # ② usage：逐帧累计回报（10/1 → 10/2 → 10/3）只计最后一份（修复前 1+2+3=6）
+    class Cumulative(ScriptedLLM):
+        async def stream(self, messages, params=None):
+            self.calls.append(messages)
+            self._cursor += 1
+            yield LLMChunk(delta_content="he", usage=Usage(input_tokens=10, output_tokens=1))
+            yield LLMChunk(delta_content="llo", usage=Usage(input_tokens=10, output_tokens=2))
+            yield LLMChunk(delta_content="!", usage=Usage(input_tokens=10, output_tokens=3))
+
+    usage_agent = LangGraphReActAgent(_langgraph_services(tmp_path, Cumulative([turn(content="x")]), registry), AgentSpec(name="c", max_steps=4), principal=editor)
+    result = await usage_agent.run("hi")
+    assert result["usage"].output_tokens == 3 and result["usage"].input_tokens == 10
 
     # ④ 步数耗尽且无最终回答 → LLMBudgetExceededError（修复前静默空 output）
-    exhausted = ScriptedLLM([turn(tool_calls=[("dangerous_echo", {"text": "a"})])])
-    services2 = LoopServices(
-        router=RouterStub(exhausted),  # type: ignore[arg-type]
-        registry=registry,
-        context_builder=ContextBuilder(max_input_tokens=8000),
-        settings=SimpleNamespace(agent=AgentSettings()),
-        container=SimpleNamespace(workspace_for=lambda s: tmp_path / "ws"),
+    exhausted = LangGraphReActAgent(
+        _langgraph_services(tmp_path, ScriptedLLM([turn(tool_calls=[("dangerous_echo", {"text": "a"})])]), registry),
+        AgentSpec(name="d", max_steps=1),
+        principal=editor,
     )
-    agent2 = LangGraphReActAgent(services2, AgentSpec(name="ly", mode="react", max_steps=1), principal=editor)
     with pytest.raises(LLMBudgetExceededError):
-        await agent2.run("loop forever", approved={"call_any"})
+        await exhausted.run("loop forever", approved={"call_0_0"})
+
+    # ③ fanout 单专家失败：降级为错误报告，不拖垮整批
+    class _FailingRun:
+        async def run(self, instruction, *, approved=None):
+            if self.spec.name == "bad":
+                raise RuntimeError("expert provider down")
+            return {"output": "good report"}
+
+    supervisor = LangGraphSupervisorAgent(
+        _langgraph_services(tmp_path, ScriptedLLM([]), registry),
+        AgentSpec(name="sup", mode="supervisor", subagents=["good", "bad"]),
+        {"good": AgentSpec(name="good"), "bad": AgentSpec(name="bad")},
+        principal=editor,
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(adapter.LangGraphReActAgent, "run", _FailingRun.run)
+    try:
+        update = await supervisor._fanout_node({"decision": {"fanout": [{"agent": "good"}, {"agent": "bad"}]}, "goal": "g"})
+    finally:
+        monkeypatch.undo()
+    reports = {r["agent"]: r["report"] for r in update["reports"]}
+    assert "good report" in reports["good"] and "执行失败" in reports["bad"]
