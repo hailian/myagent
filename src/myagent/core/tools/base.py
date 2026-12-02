@@ -9,6 +9,8 @@ run, which keeps authorization out of individual tools.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import inspect
 import logging
 import threading
@@ -196,6 +198,7 @@ class FunctionTool(BaseTool):
         annotations: ToolAnnotations | None = None,
         category: str = "custom",
         approval: bool | None = None,
+        executor: Any | None = None,
     ) -> None:
         self.fn = fn
         self.name = name or fn.__name__
@@ -213,6 +216,10 @@ class FunctionTool(BaseTool):
         self.category = category
         self.source = "custom" if category == "custom" else "builtin"
         self._is_async = inspect.iscoroutinefunction(fn) or callable(fn) and inspect.iscoroutinefunction(fn.__call__)
+        # 专用执行器（全库核对七 中-6）：任何带 ``submit`` 的 ThreadPoolExecutor 同类对象。
+        # 长时间占用线程的同步工具（python_execute 的进程等待）原先与全部同步工具共用
+        # asyncio 默认线程池 min(32, cpu+4)——默认池打满即饿死 calculator/嵌入/向量库/记忆。
+        self._executor = executor
 
     async def run(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         try:
@@ -232,7 +239,13 @@ class FunctionTool(BaseTool):
         cancel_event = threading.Event()
         token = _CANCEL_EVENT.set(cancel_event)
         try:
-            future = asyncio.to_thread(self.fn, **kwargs)
+            if self._executor is not None:
+                # run_in_executor 不复制上下文（to_thread 复制）：显式带上，取消信号才进得了线程
+                future = asyncio.get_running_loop().run_in_executor(
+                    self._executor, contextvars.copy_context().run, functools.partial(self.fn, **kwargs)
+                )
+            else:
+                future = asyncio.to_thread(self.fn, **kwargs)
             try:
                 return await future
             except asyncio.CancelledError:
@@ -254,6 +267,7 @@ def tool(
     annotations: ToolAnnotations | None = None,
     category: str = "custom",
     approval: bool | None = None,
+    executor: Any | None = None,
 ) -> Any:
     """Decorator turning a typed function into a :class:`FunctionTool`."""
 
@@ -268,6 +282,7 @@ def tool(
             annotations=annotations,
             category=category,
             approval=approval,
+            executor=executor,
         )
 
     return wrap(fn) if fn is not None else wrap

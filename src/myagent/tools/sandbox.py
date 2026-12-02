@@ -31,6 +31,7 @@ and keep network egress disabled there.
 from __future__ import annotations
 
 import codecs
+import concurrent.futures
 import contextlib
 import logging
 import os
@@ -61,6 +62,46 @@ from .builtin import sandbox_root
 logger = logging.getLogger(__name__)
 
 _MAX_OUTPUT_CHARS = 20_000
+
+
+# python_execute 专用有界线程池（全库核对七 中-6）：run_python 在调用线程里同步等待子进程，
+# 原先经 FunctionTool.execute → asyncio.to_thread 跑在 asyncio 默认线程池 min(32, cpu+4)——
+# N 个并发沙箱（4 核机器 8 个）打满默认池，calculator/业务工具/嵌入/向量库/记忆的全部
+# to_thread 排队（实测 calculator("1+1") 1.2ms → 4.2s）。独立线程池把"等沙箱"与"跑同步工具"
+# 隔开；池大小即并发沙箱上限，超出的在池内排队，不影响其他工具。duck-typed ``submit``
+# 供 loop.run_in_executor 使用，首次提交时才建池（导入期无配置可读）。
+_SANDBOX_MAX_WORKERS: int | None = None  # 由 configure_sandbox_executor 在组装期设置；None/<=0 = 默认
+
+
+def configure_sandbox_executor(max_workers: int | None) -> None:
+    """设置专用线程池大小（``build_tool_registry`` 调用）。池在首次提交时才创建并读取此值；
+    池已存在则不改（ThreadPoolExecutor 不支持缩放）并告警——改动需重启进程生效。"""
+    global _SANDBOX_MAX_WORKERS
+    _SANDBOX_MAX_WORKERS = max_workers
+    pool = _SANDBOX_EXECUTOR._pool  # noqa: SLF001
+    if pool is not None and pool._max_workers != (max_workers if max_workers and max_workers > 0 else _default_max_workers()):  # noqa: SLF001
+        logger.warning("sandbox_max_workers=%s ignored: the sandbox executor already exists (restart to apply)", max_workers)
+
+
+def _default_max_workers() -> int:
+    return max(2, min(8, (os.cpu_count() or 2) * 2))
+
+
+class _SandboxExecutor:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
+
+    def submit(self, fn, /, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        with self._lock:
+            if self._pool is None:
+                size = _SANDBOX_MAX_WORKERS if _SANDBOX_MAX_WORKERS and _SANDBOX_MAX_WORKERS > 0 else _default_max_workers()
+                self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=size, thread_name_prefix="myagent-sandbox")
+                logger.info("python_execute dedicated executor started (max_workers=%d)", size)
+            return self._pool.submit(fn, *args, **kwargs)
+
+
+_SANDBOX_EXECUTOR = _SandboxExecutor()
 _ARTIFACT_EXTENSIONS = {".png", ".jpg", ".jpeg", ".svg", ".csv", ".xlsx", ".json", ".html", ".txt", ".pdf", ".md"}
 
 # Note: RLIMIT_NPROC is deliberately NOT set — it counts all processes of the
@@ -808,6 +849,7 @@ def _workspace_usage_bytes(cwd: Path) -> int:
     category="code",
     timeout_s=90,
     annotations=ToolAnnotations(open_world_hint=False),
+    executor=_SANDBOX_EXECUTOR,  # 专用有界线程池（中-6）：不与 calculator/嵌入等同步工具抢默认池
 )
 def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: ignore[assignment]
     """Run Python code in an isolated sandbox (pandas, numpy, matplotlib available).

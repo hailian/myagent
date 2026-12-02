@@ -767,3 +767,113 @@ async def test_cancel_run_stops_running_sandbox(settings):
     await asyncio.sleep(1.0)
     assert (workspace / "beat").read_text() == beat, "取消后沙箱仍在推进"
     assert not (workspace / "finished").exists()
+
+
+# ───────────────────────── 中-6：python_execute 专用有界执行器 ─────────────────────────
+
+
+async def test_sandbox_does_not_starve_default_thread_pool(settings):
+    """中-6（审计 exp5 口径）：默认线程池打满的并发沙箱不得拖慢 calculator。
+    原实现 run_python 的同步等待跑在 asyncio 默认线程池 min(32, cpu+4) 里——这么多沙箱即占满，
+    calculator("1+1") 1.2ms → 4.2s。"""
+    import time
+    from types import SimpleNamespace
+
+    from myagent.core.tools.base import ToolContext, ToolRegistry
+    from myagent.tools import builtin
+
+    settings.ensure_dirs()
+
+    def workspace_for(session_id: str) -> Path:
+        path = settings.sandbox_dir / session_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    ctx = ToolContext(principal=ADMIN, user_id="alice", services=SimpleNamespace(settings=settings, workspace_for=workspace_for))
+    registry = ToolRegistry(approval_policy="dangerous")
+    registry.register_all([sandbox.python_execute, builtin.calculator])
+
+    async def calc_latency() -> float:
+        started = time.perf_counter()
+        result = await registry.invoke("calculator", {"expression": "1+1"}, ctx)
+        assert result.success, result.output
+        return time.perf_counter() - started
+
+    workers = min(32, (os.cpu_count() or 1) + 4)  # asyncio 默认线程池大小——旧码下这么多沙箱即占满
+    baseline = await calc_latency()
+    # 沙箱等到"放行文件"出现才退出（上限 10s）：旧码下 calculator 会一直排在这些线程后面直到沙箱超时
+    release = settings.sandbox_dir / "subject-alice" / "release"
+    release.parent.mkdir(parents=True, exist_ok=True)
+    gate_code = (
+        "import time, pathlib\n"
+        "p = pathlib.Path('release')\n"
+        "for _ in range(200):\n"
+        "    if p.exists():\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
+    )
+    tasks = [asyncio.create_task(registry.invoke("python_execute", {"code": gate_code}, ctx)) for _ in range(workers)]
+    await asyncio.sleep(1.0)  # 确保沙箱已占满各自线程
+    try:
+        latency = await asyncio.wait_for(calc_latency(), timeout=8)
+    finally:
+        release.write_text("go")
+        await asyncio.gather(*tasks)
+    assert latency < 1.0, f"calculator 被沙箱线程排队：{latency:.2f}s（基线 {baseline * 1000:.1f}ms）"
+
+
+async def test_sandbox_executor_size_follows_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """中-6：池大小取 MYAGENT_TOOLS__SANDBOX_MAX_WORKERS（build_tool_registry 组装期给定），超出的沙箱在池内排队。"""
+    from types import SimpleNamespace
+
+    from myagent.server.state import build_tool_registry
+
+    settings = make_settings(tmp_path, tools={"sandbox_max_workers": 2, "enabled": ["python_execute"]})
+    settings.ensure_dirs()
+    monkeypatch.setattr(sandbox._SANDBOX_EXECUTOR, "_pool", None)  # 让池按本次配置重建
+    registry = build_tool_registry(settings)  # 组装期配置
+    assert registry.names() == ["python_execute"]
+
+    def workspace_for(_session_id: str) -> Path:
+        return settings.sandbox_dir
+
+    ctx = ToolContext(principal=ADMIN, user_id="alice", services=SimpleNamespace(settings=settings, workspace_for=workspace_for))
+    running = {"now": 0, "peak": 0}
+
+    original = sandbox.run_python
+
+    def counting_run_python(code, cwd, **kwargs):  # noqa: ANN001, ANN202
+        running["now"] += 1
+        running["peak"] = max(running["peak"], running["now"])
+        try:
+            return original(code, cwd, **kwargs)
+        finally:
+            running["now"] -= 1
+
+    monkeypatch.setattr(sandbox, "run_python", counting_run_python)
+    await asyncio.gather(*(registry.invoke("python_execute", {"code": "import time; time.sleep(0.8)"}, ctx) for _ in range(5)))
+    assert running["peak"] == 2, f"并发沙箱上限应为 2，实测峰值 {running['peak']}"
+    pool = sandbox._SANDBOX_EXECUTOR._pool  # noqa: SLF001
+    assert pool is not None and pool._max_workers == 2  # noqa: SLF001
+
+
+async def test_function_tool_with_executor_keeps_cancel_signal():
+    """中-6：专用执行器走 run_in_executor（不复制上下文）——取消信号仍必须到达工作线程。"""
+    import concurrent.futures
+
+    from myagent.core.tools.base import current_cancel_event
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    seen: list = []
+
+    @tool(risk_level="safe", executor=pool)
+    def probe() -> ToolResult:  # type: ignore[misc]
+        """probe."""
+        seen.append(current_cancel_event())
+        return ToolResult.ok("ok")
+
+    try:
+        result = await probe.run({}, ToolContext(principal=ADMIN))
+    finally:
+        pool.shutdown(wait=False)
+    assert result.success and seen and seen[0] is not None, "run_in_executor 路径丢了 contextvar 取消信号"

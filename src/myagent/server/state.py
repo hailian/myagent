@@ -34,6 +34,8 @@ def build_tool_registry(settings: Settings, metrics: Any | None = None) -> ToolR
     # 注册的工具）；enabled 是内置/业务工具的允许清单（None/[] = 全部）。
     enabled = set(settings.tools.enabled or [])
     disabled = set(settings.tools.disabled)
+    # 并发沙箱上限（全库核对七 中-6）：专用线程池大小在组装期给定（池在首次提交时创建）
+    sandbox.configure_sandbox_executor(getattr(settings.tools, "sandbox_max_workers", None))
     registry = ToolRegistry(approval_policy=settings.agent.approval_policy, metrics=metrics, disabled=disabled)
     web_search = builtin.web_search_tool(_search_backend(settings))
     tools: list[Any] = [

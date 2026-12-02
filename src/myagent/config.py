@@ -247,6 +247,10 @@ class ToolsSettings(BaseModel):
     # 长期覆盖写文件的活跃会话反而更"旧"）。python_execute 每次执行都会在工作区
     # 创建/删除运行脚本，活跃会话的目录 mtime 天然新鲜。0 = 不清理。
     sandbox_workspace_retention_hours: int = 24
+    # 并发 python_execute 上限 = 专用线程池大小（全库核对七 中-6）：原先沙箱的同步等待跑在
+    # asyncio 默认线程池里，打满即饿死 calculator/嵌入/向量库等全部同步工具（实测
+    # calculator 1.2ms → 4.2s）。None = 默认 max(2, min(8, cpu×2))；超出的沙箱在池内排队。
+    sandbox_max_workers: int | None = None
     http_allowed_hosts: list[str] = Field(default_factory=list)  # empty = block private nets only
     http_timeout: float = 20.0
     search_backend: Literal["auto", "none", "tavily", "static"] = "auto"
