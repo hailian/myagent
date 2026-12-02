@@ -1156,6 +1156,8 @@ def test_capabilities_empty_set_respected():
     """低项：capabilities=set() 不再被 `or {"tools"}` 静默变成支持工具。"""
     from myagent.core.llm.base import BaseLLM
 
+    from myagent.core.llm.base import LLMChunk
+
     class _Minimal(BaseLLM):
         async def stream(self, messages, params=None):
             yield LLMChunk()
@@ -1194,3 +1196,58 @@ def test_otel_bridge_without_exporter_stays_unavailable(caplog):
         pass
     assert bridge.available is False, "无 exporter 时必须保持不可用"
     assert any("otlp" in r.getMessage().lower() for r in caplog.records)
+
+
+# ───────────────────────── 低：降级模式（无 pidns）下 setsid 孤儿补杀 ─────────────────────────
+
+
+def test_net_only_mode_kills_setsid_orphans(tmp_path):
+    """低项：isolate_fs=off（无 pidns）下 os._exit 绕过 atexit——setsid 孤儿原样
+    存活（实测 sleep(40) 进程执行结束后仍在）。修复后父进程快照后代并补杀。"""
+    import contextlib
+    import os
+    import signal
+    import time
+    from pathlib import Path as _P
+
+    from myagent.tools import sandbox
+
+    if sandbox._unshare_path() is None:  # noqa: SLF001
+        import pytest
+
+        pytest.skip("unshare 不可用")
+
+    MARK = "audit6-orphan-marker-xyz"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    def marker_pids() -> list[int]:
+        hits = []
+        for entry in _P("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
+            except OSError:
+                continue
+            if MARK in raw:
+                hits.append(int(entry.name))
+        return hits
+
+    for pid in marker_pids():  # 清理此前失败运行残留的孤儿（sleep 40s）
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    assert marker_pids() == []
+
+    code = (
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', \"import os, time; os.setsid(); time.sleep(40)  # {MARK}\"], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)\n"
+        "print('spawned', flush=True)\n"
+        "import os\n"
+        "os._exit(0)\n"
+    )
+    result = sandbox.run_python(code, ws, timeout=20, isolate_fs="off")
+    assert result["exit_code"] == 0
+    time.sleep(1.0)
+    assert marker_pids() == [], f"setsid 孤儿应被补杀：{marker_pids()}"

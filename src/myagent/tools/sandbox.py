@@ -154,6 +154,46 @@ def _kill_tree(process: subprocess.Popen) -> None:
         os.killpg(process.pid, signal.SIGKILL)
 
 
+_PR_SET_CHILD_SUBREAPER = 36
+
+
+def _set_child_subreaper() -> None:
+    """本进程登记为 child subreaper（全库核对六 低项）：降级模式（无 pidns）下
+    setsid 孤儿在主进程退出后被收养给最近的 subreaper——登记后它们成为本进程的
+    子进程，收尾按 ppid 扫描即可确定性补杀，不依赖轮询采样的运气。"""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    except Exception:  # noqa: BLE001 - 尽力而为；不可用时退回轮询采样 + killpg
+        pass
+
+
+def _reparented_children() -> list[int]:
+    """被收养到本进程名下的子进程（原 setsid 孤儿），排除给定的主进程 pid。"""
+    mine = os.getpid()
+    out: list[int] = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as fh:
+                stat = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        close = stat.rfind(")")
+        if close < 0:
+            continue
+        try:
+            ppid = int(stat[close + 2 :].split()[1])
+        except (IndexError, ValueError):
+            continue
+        if ppid == mine:
+            out.append(int(entry))
+    return out
+
+
 # 沙箱输出读侧上限（全库核对六 中-4）：单流累计超过即杀进程收场。
 # 截断语义在 python_execute 的 truncate_text 保持不变——这里只保证**物化前**有界。
 _MAX_PIPE_BYTES = 4 * 1024 * 1024
@@ -471,6 +511,7 @@ def run_python(
         # 监狱根目录由父进程创建（全库核对六 低项）：命名空间内 mktemp + trap 清理
         # 从来清不掉宿主挂载点（pivot 后 "$J" 即新根）——进程退出、命名空间销毁、
         # tmpfs 卸载之后由父进程 rmtree。
+        _set_child_subreaper()
         jail_dir = Path(tempfile.mkdtemp(prefix=".myagent-jail-"))
         prefix, jailed, degraded = _isolation_prefix(isolate_net, isolate_fs, cwd, script, jail_dir)
         for message in degraded:
@@ -507,11 +548,19 @@ def run_python(
         ]
         for reader_thread in readers:
             reader_thread.start()
+        # 子进程退出后由 atexit 清理 setsid 孤儿；os._exit(0) 会绕过 atexit——且
+        # 降级模式（无 pidns，如 isolate_fs=off 或监狱自检失败）下孤儿与宿主同处
+        # 一个 pidns，会真的存活（实测 40s 的 sleep 进程在执行结束后仍在）。退出
+        # 前快照后代 pid，收尾时补杀（监狱模式 pidns 隔离，宿主扫描天然为空集）。
+        preexisting = _descendant_pids(process.pid)
         # 三种收场：正常退出 / 读侧溢出 / 墙钟到期——溢出时子进程多半阻塞在
         # write 上（读端已停止），必须主动杀而不能等它退出（实测干等满 timeout）。
         deadline = time.monotonic() + timeout + 5
         timed_out = False
+        seen_descendants: set[int] = set()
         while True:
+            # 轮询期间累积观察到的后代（孤儿可能在快照点之后才诞生）
+            seen_descendants.update(_descendant_pids(process.pid))
             if process.poll() is not None:
                 break
             if overflow.is_set():
@@ -529,6 +578,19 @@ def run_python(
                 err_parts.append(f"\n[myagent] execution timed out after {timeout}s")
                 break
             time.sleep(0.05)
+        # 快照/轮询观察到的后代若还活着（setsid 脱离进程组、killpg 杀不到），补杀。
+        # 观察窗口（50ms 轮询）之后新起的进程仍可能漏网，因此配合 subreaper 收养：
+        # 孤儿在主进程退出后被收养为本进程子进程，按 ppid 扫描确定性补杀并收割。
+        for pid in seen_descendants | set(preexisting):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        for pid in _reparented_children():
+            if pid == process.pid:
+                continue
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
         # setsid 孙进程仍持有管道（继承 fd）：关闭本端读端并放弃读取，保证有界返回
         for stream in (process.stdout, process.stderr):
             with contextlib.suppress(Exception):
