@@ -38,6 +38,8 @@ export function RunsView() {
     try {
       activeIdRef.current = id;
       const { run } = await api.run(id);
+      // 六 低项：慢 A 晚于 B 到达时不得回跳旧选中（期间批准/取消按钮作用于 A）
+      if (activeIdRef.current !== id) return;
       setActive(run);
     } catch (err) {
       setError(String(err));

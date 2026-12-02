@@ -22,12 +22,24 @@ function loadLastReport(): EvalReport | null {
     // 形状校验（全库核对四 杂项）：损坏/旧版数据原先直接流入渲染——
     // report.total_cost_usd.toFixed / eval_id.slice 对 undefined 抛 TypeError，
     // 评测页进 ErrorBoundary 且"重试"后再崩，只能手动清存储。
+    // 元素形状也校验（六 低项）：`results ?? []` 对缺失/null 放行、元素缺
+    // scores/tool_calls 时渲染期 TypeError → ErrorBoundary 且"重试"再崩。
     const ok =
       parsed &&
       typeof parsed.eval_id === "string" &&
       typeof parsed.total_cost_usd === "number" &&
       typeof parsed.pass_rate === "number" &&
-      Array.isArray(parsed.results ?? []);
+      Array.isArray(parsed.results) &&
+      parsed.results.every(
+        (r) => r && typeof r === "object" && typeof r.case_id === "string" && typeof r.passed === "boolean",
+      );
+    if (!ok && raw) {
+      try {
+        localStorage.removeItem(LAST_REPORT_KEY); // 损坏数据清掉，"重试"不再反复崩
+      } catch {
+        /* storage 不可用 */
+      }
+    }
     return ok ? parsed : null;
   } catch {
     return null;

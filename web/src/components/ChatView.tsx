@@ -10,7 +10,7 @@ import {
 import { renderMarkdown } from "../lib/markdown";
 import { findParkedApproval } from "../lib/approval";
 import { eventBelongsToCurrentSession } from "../lib/sessionScope";
-import { appendDelta } from "../lib/chatStream";
+import { appendDelta, completeDelta } from "../lib/chatStream";
 import { activateOnEnterSpace } from "../lib/a11y";
 
 interface ChatMessage {
@@ -209,9 +209,17 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
                 runId: String(runId), toolCallId: String(data.tool_call_id),
                 tool: String(data.tool), args: JSON.stringify(data.arguments, null, 1),
               };
-            } else if (type === "message.completed" && data.citations) {
-              const last = stream[stream.length - 1];
-              if (last && last.role === "assistant") last.citations = data.citations as Citation[];
+            } else if (type === "message.completed") {
+              const streamed = stream.some((b) => b.role === "assistant" && b.content);
+              if (!streamed && data.content) {
+                // 缓存命中/护栏拒绝的回答只有 message.completed.content、没有 delta
+                // （六 低项）：直播期气泡原先一直空白，要等流结束回读才有内容。
+                const filled = completeDelta(stream, String(data.content), agent);
+                if (filled && data.citations) filled.citations = data.citations as Citation[];
+              } else if (data.citations) {
+                const last = stream[stream.length - 1];
+                if (last && last.role === "assistant") last.citations = data.citations as Citation[];
+              }
             } else if (type === "handoff") {
               stream.push({ role: "assistant", content: `—— 转交专家 ${data.to} ——`, agentTag: "handoff" });
             } else if (type === "run.failed") {
@@ -322,7 +330,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
     const title = prompt("新的会话标题：");
     if (!title || !title.trim()) return;
     await api.renameSession(id, title.trim()).catch((err) => setError(String(err)));
-    refreshSessions();
+    refreshSessions().catch(() => undefined); // fire-and-forget 也收口（六 低项）
     if (activeIdRef.current === id) openSession(id);
   };
 

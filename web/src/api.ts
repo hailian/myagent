@@ -123,7 +123,13 @@ export interface EvalReport {
 /** 读取 API key：默认存 sessionStorage（关标签页即清除，全库核对一 中-24），
  * 勾选"记住"才落 localStorage。两处都读以兼容旧数据。 */
 export function readApiKey(): string {
-  return sessionStorage.getItem("myagent.apiKey") || localStorage.getItem("myagent.apiKey") || "";
+  // storage 访问防御（六 低项）：禁 Cookie/沙箱 iframe 下 getItem 直接抛
+  // SecurityError，首帧白屏。theme.ts 已是同款防御。
+  try {
+    return sessionStorage.getItem("myagent.apiKey") || localStorage.getItem("myagent.apiKey") || "";
+  } catch {
+    return "";
+  }
 }
 
 const headers = (): HeadersInit => {
@@ -135,7 +141,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, { ...init, headers: { ...headers(), ...(init?.headers || {}) } });
   if (!response.ok) {
     const body = await response.json().catch(() => ({ error: { message: response.statusText } }));
-    throw new Error(body?.error?.message || `HTTP ${response.status}`);
+    let message = body?.error?.message || `HTTP ${response.status}`;
+    const details = body?.error?.details;
+    if (Array.isArray(details) && details.length) {
+      // 422 只回 "request validation failed"（六 低项）：附前两条校验明细便于自修
+      const summary = details
+        .slice(0, 2)
+        .map((d) => `${Array.isArray(d.loc) ? d.loc.join(".") : d.loc}: ${d.msg}`)
+        .join("; ");
+      if (summary) message = `${message} (${summary})`;
+    }
+    throw new Error(message);
   }
   return response.json() as Promise<T>;
 }
@@ -264,46 +280,57 @@ async function readSseStream(
       const { value, done: finished } = await reader.read();
       if (finished) break;
       buffer += decoder.decode(value, { stream: true });
-      let index: number;
-      while ((index = buffer.indexOf("\n\n")) >= 0) {
-        const block = buffer.slice(0, index);
-        buffer = buffer.slice(index + 2);
+      // 分帧容忍 CRLF（六 低项）：仅按 \n\n 分帧时 CRLF 流整条零事件（表现为
+      // "连接被服务端提前关闭"）。`\r?\n\r?\n` 双向兼容。
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? "";
+      for (const block of frames) {
         let type = "";
         let runId: string | undefined;
         let seq: number | undefined;
         const dataLines: string[] = [];
-        for (const line of block.split("\n")) {
+        for (const line of block.split(/\r?\n/)) {
           if (line.startsWith("event: ")) type = line.slice(7);
           else if (line.startsWith("id: ")) {
             const parts = line.slice(4).split(":");
             runId = parts[0];
             seq = Number(parts[1]);
           } else if (line.startsWith("data: ")) dataLines.push(line.slice(6));
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5)); // 无空格变体
         }
-        if (dataLines.length) {
-          const parsed = JSON.parse(dataLines.join("\n"));
-          // SSE data 帧是完整 AgentEvent dump（真实载荷嵌在 .data 里）——归一化为
-          // 内层 payload，与 after_seq 重放路径（直接返回 event.data）对齐。
-          // 原实现把整个事件当 payload 透传：对话页实时工具卡/审批卡的
-          // data.tool 全部 undefined（重放路径却是好的，两条路径不一致）。
-          const data =
-            parsed && typeof parsed === "object" && "type" in parsed && "data" in parsed
-              ? (parsed.data as Record<string, unknown>)
-              : parsed;
-          if (runId) progress.runId = runId;
-          // lastSeq 在 onEvent 成功之后才推进（全库核对四 杂项）：先推进后投递
-          // 会把投递失败的事件标记为已消费，续播时被跳过。
-          callbacks.onEvent({
-            type: type || data.type,
-            runId,
-            seq,
-            // 发出事件的 agent（多智能体流分段依据，第五轮 低-4）：AgentEvent dump 顶层字段
-            agent: typeof parsed.agent === "string" && parsed.agent ? parsed.agent : undefined,
-            data,
-          });
-          if (seq !== undefined && Number.isFinite(seq)) progress.lastSeq = Math.max(progress.lastSeq, seq);
-          if (type === "run.completed" || type === "run.failed" || type === "run.cancelled") done = true;
+        // runId/seq 先登记再解析 payload（六 低项）：首帧损坏时续播才有锚点
+        if (runId) progress.runId = runId;
+        if (!dataLines.length) continue;
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+        } catch {
+          continue; // 畸形帧跳过（续播仍可经 after_seq 补齐）
         }
+        // SSE data 帧是完整 AgentEvent dump（真实载荷嵌在 .data 里）——归一化为
+        // 内层 payload，与 after_seq 重放路径（直接返回 event.data）对齐。
+        // 原实现把整个事件当 payload 透传：对话页实时工具卡/审批卡的
+        // data.tool 全部 undefined（重放路径却是好的，两条路径不一致）。
+        const data =
+          parsed && typeof parsed === "object" && "type" in parsed && "data" in parsed
+            ? (parsed.data as Record<string, unknown>)
+            : parsed;
+        // 顶层 type 缺失时回退 parsed.type 而不是已解包 payload 的（六 低项）：
+        // 无 event: 行时 type 为空，回退读 data.type 得 undefined。
+        const topType = typeof parsed.type === "string" ? parsed.type : undefined;
+        // lastSeq 在 onEvent 成功之后才推进（全库核对四 杂项）：先推进后投递
+        // 会把投递失败的事件标记为已消费，续播时被跳过。
+        callbacks.onEvent({
+          type: type || topType || (typeof data.type === "string" ? (data.type as string) : ""),
+          runId,
+          seq,
+          // 发出事件的 agent（多智能体流分段依据，第五轮 低-4）：AgentEvent dump 顶层字段
+          agent: typeof parsed.agent === "string" && parsed.agent ? parsed.agent : undefined,
+          data,
+        });
+        if (seq !== undefined && Number.isFinite(seq)) progress.lastSeq = Math.max(progress.lastSeq, seq);
+        const effectiveType = type || topType || "";
+        if (effectiveType === "run.completed" || effectiveType === "run.failed" || effectiveType === "run.cancelled") done = true;
       }
     }
   } finally {

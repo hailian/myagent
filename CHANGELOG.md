@@ -69,6 +69,8 @@
 
 - **MCP reload 先重连后摘旧**（低）：`POST /mcp/{name}/reload` 原先先 `unregister` 全部旧工具再 `refresh`——远端暂时不可达时异常直接落 500，且该服务器的工具在重连成功前从注册表**全部消失**（schema 不可见、在途 run 的引用失效）。现在重连成功后才摘旧换新，失败时注册表原样、异常交由路由映射。回归测试：`command=false` 的必败连接下 reload 抛错后旧工具仍在注册表。
 
+- **前端低项批**（低，一并提交；vitest 58→61）：①`EvalsView` 的 localStorage 形状校验被 `results ?? []` 架空——缺失/null 放行、元素缺 `scores/case_id` 渲染期 TypeError → ErrorBoundary 且"重试"再崩；现在校验元素形状，损坏即清存储。②`RunsView` 的 open 不比对 `activeIdRef`——慢响应晚到把面板回跳旧选中（期间批准/取消按钮作用于错误 run）。③api.ts SSE 解析四处规范偏差：仅按 `\n\n` 分帧（CRLF 流整条零事件）、不认无空格 `data:`、`type` 缺失时回退读已解包 payload 得 undefined、JSON.parse 在 runId 登记前抛（首帧损坏即无法续播）——分帧改 `\r?\n\r?\n`、progress 先登记、畸形帧跳过、type 三级回退。④422 恒显 "request validation failed"——错误信息附前两条校验明细。⑤storage 读写无 try/catch（禁 Cookie/沙箱 iframe 首帧 SecurityError 白屏）——`readApiKey`/`rememberKey` 初始化/`saveKey` 全部防御。⑥markdown 消毒仅禁 img/form/style——`<video src|poster>`/`<audio>`/`<source>`/`<track>`/`<picture>`/`<input type=image>`/`<svg><image href>`/`<table background>` 原样放行（生产靠 CSP 兜底，Vite dev/无 CSP 托管无纵深）；扩 FORBID_TAGS/FORBID_ATTR。⑦缓存命中/护栏拒绝的回答只有 `message.completed.content`——直播期气泡一直空白要等流结束回读；新增 `completeDelta`（仅在本 run 尚无已流出回答时补全，防正常流重复）。⑧`renameSession` 的 fire-and-forget `refreshSessions()` 无 catch。回归测试：markdown 外连向量断言（evil.example 零残留）、completeDelta 三态；RunsView/EvalsView/api.ts 为代码级修复（行为口径与第六轮审查实测一致），组件级由既有 61 用例守住回归面。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。

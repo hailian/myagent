@@ -82,7 +82,13 @@ export function App() {
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [offline, setOffline] = useState(true);
   const [apiKey, setApiKey] = useState(readApiKey());
-  const [rememberKey, setRememberKey] = useState(() => localStorage.getItem("myagent.apiKey") !== null);
+  const [rememberKey, setRememberKey] = useState(() => {
+    try {
+      return localStorage.getItem("myagent.apiKey") !== null;
+    } catch {
+      return false; // storage 不可用（禁 Cookie/沙箱 iframe）首帧不崩（六 低项）
+    }
+  });
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [error, setError] = useState("");
   // 低-29：初始主题与 main.tsx 用同一来源（显式选择优先，否则跟随系统偏好），
@@ -115,9 +121,13 @@ export function App() {
 
   const saveKey = (value: string, remember: boolean) => {
     // 默认 sessionStorage（关标签页即清除）；勾选"记住"才落 localStorage（全库核对一 中-24）
-    sessionStorage.removeItem("myagent.apiKey");
-    localStorage.removeItem("myagent.apiKey");
-    (remember ? localStorage : sessionStorage).setItem("myagent.apiKey", value);
+    try {
+      sessionStorage.removeItem("myagent.apiKey");
+      localStorage.removeItem("myagent.apiKey");
+      (remember ? localStorage : sessionStorage).setItem("myagent.apiKey", value);
+    } catch {
+      // storage 不可用时仅保内存态（六 低项）
+    }
     setRememberKey(remember);
     setApiKey(value);
   };

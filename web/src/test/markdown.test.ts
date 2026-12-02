@@ -35,3 +35,21 @@ describe("renderMarkdown 安全加固", () => {
     expect(html).toContain("正文");
   });
 });
+
+// ───────────────────────── 六 低项：外连向量扩展禁项 ─────────────────────────
+
+describe("renderMarkdown 外连向量扩展（六 低项）", () => {
+  it("video/audio/source/track/input/svg/table background 全部剔除", () => {
+    const html = renderMarkdown(
+      [
+        '<video src="https://evil.example/v.mp4" poster="https://evil.example/p.jpg"></video>',
+        '<audio src="https://evil.example/a.mp3"></audio>',
+        "<video><source src=\\\"https://evil.example/s.mp4\\\"></video>",
+        '<input type="image" src="https://evil.example/i.png">',
+        '<svg><image href="https://evil.example/x.png"></image></svg>',
+        '<table background="https://evil.example/bg.png"><tr><td>x</td></tr></table>',
+      ].join("\n"),
+    );
+    expect(html).not.toContain("evil.example");
+  });
+});

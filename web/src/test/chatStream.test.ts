@@ -48,3 +48,37 @@ describe("appendDelta 按事件 agent 分段（第五轮低-4）", () => {
     expect(stream[0].content).toBe("");
   });
 });
+
+// ───────────────────────── 六 低项：completeDelta（缓存命中直播补全） ─────────────────────────
+
+import { completeDelta } from "../lib/chatStream";
+
+describe("completeDelta（六 低项）", () => {
+  it("缓存命中（流内只有 user）→ 新起回答气泡", () => {
+    const stream: StreamBubble[] = [{ role: "user", content: "q" }];
+    const filled = completeDelta(stream, "缓存答案", "kb_qa");
+    expect(filled?.content).toBe("缓存答案");
+    expect(stream[1].role).toBe("assistant");
+    expect(stream[1].agentTag).toBe("kb_qa");
+  });
+
+  it("末尾空气泡且 agent 一致 → 就地补全", () => {
+    const stream: StreamBubble[] = [
+      { role: "user", content: "q" },
+      { role: "assistant", content: "", agentTag: "kb_qa" },
+    ];
+    const filled = completeDelta(stream, "回答", "kb_qa");
+    expect(filled?.content).toBe("回答");
+    expect(stream.length).toBe(2);
+  });
+
+  it("无匹配气泡时新起（工具卡后到达的 completed）", () => {
+    const stream: StreamBubble[] = [
+      { role: "user", content: "q" },
+      { role: "tool", content: "r", toolName: "t" },
+    ];
+    const bubble = completeDelta(stream, "拒绝语", undefined);
+    expect(bubble?.content).toBe("拒绝语");
+    expect(stream[2].role).toBe("assistant");
+  });
+});

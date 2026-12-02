@@ -38,3 +38,23 @@ export function appendDelta(
   stream.push(bubble);
   return stream;
 }
+
+/**
+ * 补全式回答（全库核对六 低项）：缓存命中/护栏拒绝的回答没有 delta 流、只有
+ * `message.completed.content`——直播期气泡原先一直空白。仅在"本 run 尚无已流出的
+ * 回答"时由调用方使用；正常流的 completed 不走这里（防重复）。
+ */
+export function completeDelta(
+  stream: StreamBubble[],
+  content: string,
+  agent: string | null | undefined,
+): StreamBubble | null {
+  const last = stream[stream.length - 1];
+  if (last && last.role === "assistant" && !last.content && (last.agentTag ?? "") === (agent ?? "")) {
+    last.content = content;
+    return last;
+  }
+  const bubble: StreamBubble = { role: "assistant", content, agentTag: agent ?? undefined };
+  stream.push(bubble);
+  return bubble;
+}
