@@ -184,6 +184,26 @@ async def cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
     return 1 if rejected else 0
 
 
+async def cmd_memory_reembed(args: argparse.Namespace, settings: Settings) -> int:
+    """Re-embed memories whose vectors come from a different embedding model（切换模型后的迁移）."""
+    state = _build_state(settings)
+    memory = state.services.memory
+    if memory is None:
+        print("记忆服务已关闭（MYAGENT_MEMORY__ENABLED=false）")
+        await state.services.aclose()
+        return 1
+    try:
+        report = await memory.reembed_mismatched()
+    except EmbeddingError as exc:
+        print(f"✗ 重嵌入失败：{exc}")
+        await state.services.aclose()
+        return 1
+    print(f"当前 embedding 维度: {report['current_dim']}")
+    print(f"记忆总数 {report['total']}，维度不匹配 {report['mismatched']}，已重嵌入 {report['reembedded']}")
+    await state.services.aclose()
+    return 0
+
+
 async def cmd_reembed(args: argparse.Namespace, settings: Settings) -> int:
     """Re-embed chunks whose vectors come from a different embedding model."""
     from .security.permissions import Principal
@@ -415,6 +435,8 @@ def build_parser() -> argparse.ArgumentParser:
     reembed = sub.add_parser("kb-reembed", help="按当前 embedding 模型重嵌入维度不匹配的知识块")
     reembed.add_argument("--kb", default="all", help="仅处理指定知识库（默认全部）")
     reembed.set_defaults(func=cmd_reembed)
+    memory_reembed = sub.add_parser("memory-reembed", help="按当前 embedding 模型重嵌入维度不匹配的记忆条目")
+    memory_reembed.set_defaults(func=cmd_memory_reembed)
 
     mcp = sub.add_parser("mcp", help="MCP 集成")
     # 子命令组统一绑入口（cmd_mcp 按 mcp_command 分发）——原实现漏绑，

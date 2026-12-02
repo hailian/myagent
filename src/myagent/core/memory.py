@@ -14,6 +14,7 @@ merge, i.e. the newer wording wins).
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -28,6 +29,8 @@ from ..utils import estimate_tokens, new_id, truncate_by_tokens
 from .llm.base import ChatParams
 from .llm.embeddings import Embedder
 from .types import Message, Role
+
+logger = logging.getLogger(__name__)
 
 _EXTRACTION_PROMPT = """Extract durable, reusable facts about the user from this exchange.
 
@@ -150,6 +153,14 @@ class MemoryStore:
         rows = self._conn.execute("SELECT * FROM memories WHERE subject = ?", (subject,)).fetchall()
         return [_row_to_item(row) for row in rows]
 
+    def all_items(self, subject: str | None = None) -> list[MemoryItem]:
+        """全部记忆（可按属主过滤）——维度迁移（reembed_mismatched）用。"""
+        if subject is None:
+            rows = self._conn.execute("SELECT * FROM memories").fetchall()
+        else:
+            rows = self._conn.execute("SELECT * FROM memories WHERE subject = ?", (subject,)).fetchall()
+        return [_row_to_item(row) for row in rows]
+
     def get(self, item_id: str) -> MemoryItem | None:
         row = self._conn.execute("SELECT * FROM memories WHERE id = ?", (item_id,)).fetchone()
         return _row_to_item(row) if row else None
@@ -218,6 +229,36 @@ class MemoryService:
         self.merge_threshold = merge_threshold
         self.auto_extract = auto_extract
         self.extract_min_importance = extract_min_importance
+        # 维度漂移告警只发一次（全库核对七 低项）：每次召回逐条 WARNING 会刷屏
+        self._dim_warned = False
+        self.dim_mismatch_count = 0
+
+    async def reembed_mismatched(self, subject: str | None = None) -> dict[str, Any]:
+        """按当前 embedding 模型重嵌入维度不匹配的记忆（切换 embedding 模型后的迁移）。
+
+        与知识库的 kb-reembed 对应：记忆条目保留原文，直接按原文重嵌入即可。
+        """
+        items = await _call_threaded(self.store.all_items, subject)
+        probe = np.asarray(await self.embedder.embed_one("dimension probe"))
+        dim = int(probe.shape[0])
+        mismatched = [item for item in items if item.embedding is None or item.embedding.shape[0] != dim]
+        for item in mismatched:
+            item.embedding = np.asarray(await self.embedder.embed_one(item.text), dtype=np.float32)
+            await _call_threaded(self.store.upsert, item)
+        self._dim_warned = False
+        return {"current_dim": dim, "total": len(items), "mismatched": len(mismatched), "reembedded": len(mismatched)}
+
+    def _note_dim_mismatch(self, count: int, dim: int) -> None:
+        self.dim_mismatch_count += count
+        if self._dim_warned:
+            return
+        self._dim_warned = True
+        logger.warning(
+            "记忆库有 %d 条记忆的向量维度与当前 embedding 模型（%d 维）不一致（切换过 embedding 模型？）："
+            "这些记忆暂不参与召回与去重合并；运行 `myagent memory-reembed`（或 POST /api/v1/memory/reembed）按原文重嵌入",
+            count,
+            dim,
+        )
 
     # ───────────────────────── writes ─────────────────────────
     async def remember(
@@ -281,9 +322,15 @@ class MemoryService:
         query_vec = await self.embedder.embed_one(query) if query.strip() else None
         now = time.time()
         scored: list[tuple[float, MemoryItem, float]] = []
+        mismatched = 0
         for item in items:
             similarity = 0.0
             if query_vec is not None and item.embedding is not None:
+                if item.embedding.shape[0] != query_vec.shape[0]:
+                    # 维度漂移（全库核对七 低项）：原实现直接 np.dot → ValueError: shapes (8,) and
+                    # (4,) not aligned，recall/remember 整体失效；现在跳过这些条目并在下方告警一次
+                    mismatched += 1
+                    continue
                 denom = float(np.linalg.norm(query_vec) * np.linalg.norm(item.embedding))
                 similarity = float(np.dot(query_vec, item.embedding) / denom) if denom else 0.0
             elif query_vec is None:
@@ -293,6 +340,8 @@ class MemoryService:
             score = similarity * (0.65 + 0.35 * item.importance) + 0.1 * recency
             if similarity >= floor:
                 scored.append((score, item, similarity))
+        if mismatched and query_vec is not None:
+            self._note_dim_mismatch(mismatched, int(query_vec.shape[0]))
         scored.sort(key=lambda entry: entry[0], reverse=True)
         picked = [(item, similarity) for _score, item, similarity in scored[:top_k]]
         if record_hits and picked:

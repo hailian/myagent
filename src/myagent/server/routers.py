@@ -510,6 +510,17 @@ async def list_memory(state: StateDep, principal: PrincipalDep):
     return {"items": [item.to_dict() for item in items]}
 
 
+@platform_router.post("/memory/reembed")
+async def memory_reembed(state: StateDep, principal: PrincipalDep):
+    """按当前 embedding 模型重嵌入维度不匹配的记忆（切换模型后的迁移，与 /kb/reembed 对应）。"""
+    require(principal, "memory:write")
+    if state.services.memory is None:
+        raise HTTPException(404, detail="memory service disabled")
+    report = await state.services.memory.reembed_mismatched()
+    await state.store.audit(actor=principal.subject, action="memory.reembed", outcome="ok", detail=report)
+    return {"report": report}
+
+
 @platform_router.delete("/memory/{item_id}")
 async def delete_memory(item_id: str, state: StateDep, principal: PrincipalDep):
     require(principal, "memory:write")

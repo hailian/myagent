@@ -132,7 +132,7 @@ src/myagent/
 ├── server/                # FastAPI 组装 + 路由（SSE chat）
 ├── tools/                 # 内置工具（HTTP/文件/沙箱/SQL）+ 业务工具
 ├── integrations/          # LangGraph 适配层
-└── cli.py                 # chat/serve/ingest/eval/eval-compare/audit-purge/kb-reembed/mcp/demo
+└── cli.py                 # chat/serve/ingest/eval/eval-compare/audit-purge/kb-reembed/memory-reembed/mcp/demo
 ```
 
 **请求路径**（一次对话）：

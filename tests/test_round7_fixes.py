@@ -1185,3 +1185,88 @@ async def test_cli_eval_does_not_count_judge_as_failed_metric(tmp_path: Path, mo
 
     assert failed_metric_names({"accuracy": {"pass": True}, "llm_judge": {"score": 0.9, "rationale": "好"}}) == []
     assert failed_metric_names({"accuracy": {"pass": False}, "llm_judge": {"score": 0.2}}) == ["accuracy"]
+
+
+# ───────────────────────── 低：记忆库 embedding 维度变化 ─────────────────────────
+
+
+def _memory(path: Path, dim: int, **kwargs) -> tuple:
+    from myagent.core.memory import MemoryService, MemoryStore
+    from tests.fake_embedder import FakeEmbedder
+
+    store = MemoryStore(path)
+    service = MemoryService(store, FakeEmbedder(dim), llm=None, auto_extract=False, **kwargs)
+    return store, service
+
+
+async def test_memory_survives_embedding_dimension_change(tmp_path: Path, caplog):
+    """低：切换 embedding 模型后 recall/remember 原实现 np.dot 直接 ValueError（shapes (8,) and (4,) not
+    aligned），记忆整体失效。现在：维度不一致的条目跳过 + 告警一次，新记忆照常写入。"""
+    db = tmp_path / "memory.db"
+    old_store, old = _memory(db, 4)
+    await old.remember("alice", "用户要求始终用中文回复")
+    old_store.close()
+
+    new_store, new = _memory(db, 8)
+    try:
+        with caplog.at_level(logging.WARNING, logger="myagent.core.memory"):
+            assert await new.recall("alice", "回复语言") == []  # 旧向量不可比：跳过而非抛错
+            item = await new.remember("alice", "用户偏好简洁回答")  # 去重合并不再炸
+            await new.recall("alice", "回答风格")
+        warnings = [record.getMessage() for record in caplog.records if "维度" in record.getMessage()]
+        assert len(warnings) == 1 and "memory-reembed" in warnings[0], warnings  # 多次召回只告警一次
+        assert item.embedding is not None and item.embedding.shape[0] == 8
+        assert new.dim_mismatch_count >= 2
+    finally:
+        new_store.close()
+
+
+async def test_memory_reembed_migrates_old_vectors(tmp_path: Path):
+    """低：与 kb-reembed 对应的迁移——按原文重嵌入后旧记忆重新可召回，报告计数如实。"""
+    db = tmp_path / "memory.db"
+    old_store, old = _memory(db, 4)
+    await old.remember("alice", "用户要求始终用中文回复", importance=0.9)
+    old_store.close()
+    new_store, new = _memory(db, 8)
+    try:
+        await new.remember("alice", "用户偏好简洁回答")
+        report = await new.reembed_mismatched()
+        assert report == {"current_dim": 8, "total": 2, "mismatched": 1, "reembedded": 1}, report
+        hits = await new.recall("alice", "回复语言", threshold=0.0)
+        assert any("中文" in item.text for item, _score in hits), hits
+        assert all(item.embedding.shape[0] == 8 for item in new_store.all_items())
+        assert (await new.reembed_mismatched())["mismatched"] == 0  # 幂等
+    finally:
+        new_store.close()
+
+
+async def test_memory_reembed_api_and_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    """低：POST /api/v1/memory/reembed（memory:write）与 CLI `myagent memory-reembed`。"""
+    from myagent import cli
+    from tests.test_api import EDITOR_KEY, VIEWER_KEY, _live_server
+    from tests.test_api import make_settings as api_settings
+
+    settings = api_settings(tmp_path)
+    async with _live_server(settings) as (http, state):
+        memory = state.services.memory
+        # 先用 4 维写入一条，再换 8 维 embedder（模拟切换模型）
+        from tests.fake_embedder import FakeEmbedder
+
+        memory.embedder = FakeEmbedder(4)
+        await memory.remember("editor-user", "偏好深色主题", importance=0.9)
+        memory.embedder = FakeEmbedder(8)
+        denied = await http.post("/api/v1/memory/reembed", headers={"X-API-Key": VIEWER_KEY})
+        assert denied.status_code == 403
+        response = await http.post("/api/v1/memory/reembed", headers={"X-API-Key": EDITOR_KEY})
+        assert response.status_code == 200, response.text
+        assert response.json()["report"]["reembedded"] == 1
+        assert len((await http.get("/api/v1/memory", headers={"X-API-Key": EDITOR_KEY})).json()["items"]) == 1
+
+    monkeypatch.setattr(cli, "_build_state", lambda _settings: SimpleNamespace(services=SimpleNamespace(memory=memory, aclose=_aclose)))
+    code = await cli.cmd_memory_reembed(argparse.Namespace(), settings)
+    out = capsys.readouterr().out
+    assert code == 0 and "维度不匹配 0" in out and "当前 embedding 维度: 8" in out
+
+
+async def _aclose():
+    return None
