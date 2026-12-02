@@ -3,7 +3,7 @@
 > 方法：先读文档（README / AGENTS.md / todo.md 六轮核对史 / list.md 五六轮 / pyproject / Makefile / Dockerfile / docker-compose / ci.yml / .env.example / prompts / datasets / examples）→ 实际执行基线 → **全库逐行读码**（`src/myagent` 全部 `.py`、`web/src` 全部源码、基础设施文件）→ 对每条候选用脚本亲手复现（`.venv/bin/python -I`，脚本在 `/tmp/audit7/exp*.py`，仓库零改动，仅新增本节）→ 真实 uvicorn 黑盒 → **真实 Docker 镜像黑盒**（`docker build` 项目 Dockerfile，默认运行时选项起容器，经 `POST /api/v1/tools/python_execute/invoke` 探测）。
 > 标注：**【实测】**=亲手运行复现；**【读码】**=逐行读码确认机理、未运行复现。读码后经实测**不成立**的候选一律剔除并如实记录（见第四节），未复核的推测不写入本文件。
 > 如实声明：本轮未使用并行审查代理，所有条目均由主审亲自读码 + 复现。Docker 相关结论基于本机 Docker 28.1.1 的默认 seccomp 配置（未改 `--security-opt`/`--cap-add`），不同运行时的默认配置可能不同；PostgreSQL 相关条目因 venv 未装 asyncpg **只做读码**。
-> **修复状态：未修复**——本轮只核对与记录，未改任何代码。编号为本轮独立（高 1 / 中 1-10 / 低项不编号），与前两轮无引用关系。
+> **修复状态（2026-12-02/03）**：以上全部条目（高 1 / 中 10 / 低 11 含死代码）已修复并逐项提交（22 笔：清单 1 笔 + 修复 21 笔，每条标题后附修复 hash）；全部新回归测试先放到修复前源码上复跑确认失败，其中 3 处初版测试在复查中返工（中-1 会话锁内收口即死锁、中-3 UploadFile 桩迁移 FastAPI 子类、中-6 沙箱 1.5s 窗口在旧码上也通过改为放行文件门控）。修复后基线：**505 用例全绿**（21 个测试文件，禁网口径）、ruff 全绿、前端 vitest **84 用例** + eslint + build 全绿、`make coverage` 禁网 **91.4% ≥ 78**。编号为本轮独立，与前两轮无引用关系。
 
 ## 基线复核（全部属实）
 
@@ -28,54 +28,54 @@
 
 ### 🔴 高（安全 / 生产可用性）
 
-**高-1 README 推荐的 Docker 部署路径上，Python 沙箱完全无隔离：模型代码可读 API 进程环境变量（含 LLM key）、看全库数据库、直连外网**【实测·真实镜像黑盒】
+**高-1 README 推荐的 Docker 部署路径上，Python 沙箱完全无隔离：模型代码可读 API 进程环境变量（含 LLM key）、看全库数据库、直连外网**【实测·真实镜像黑盒】 —— 已修复（2e8e278）
 `python_execute` 的网络命名空间与文件系统监狱都依赖 `unshare`（`tools/sandbox.py:391-404`）。默认 Docker 的 seccomp 配置禁止该系统调用：在项目自己的基础镜像 `python:3.11-slim` 里，root 与 uid 1000 执行 `unshare -r -n true` 均为 `Operation not permitted`。`sandbox_isolate_*=auto` 于是静默降级（仅两行 WARNING 日志）为"直跑 + 仅进程级 rlimit"。用项目 Dockerfile 构建镜像、按 `docker-compose.yml` 的等价参数（无 `security_opt`/`cap_add`）起容器后实测：① `python_execute` 内 `open('/proc/1/environ')` 读到 `MYAGENT_LLM__API_KEY=sk-…`（API 进程与沙箱同为 `app` 用户，环境变量清洗形同虚设）；② `/app/data/myagent.db`（全部会话/run/审计）、`knowledge.db`、`memory.db` 可见；③ 无 netns——沙箱内 `urlopen('https://example.com')` → 200、`https://open.bigmodel.cn/api/paas/v4/` → 401（可达，泄露的 key 可直接使用）。README「安全设计」（`README.md:144`）声称的"四重命名空间 + 文件系统监狱"在「Docker 部署」（`README.md:164-173`）路径上不成立，且文档对此只字未提。`python_execute` 为 WRITE 级默认免审批，上述读取与外联不需要审批即可发生；同理任何持 `kb:write` 的 editor 入库一篇带指令的文档就构成让模型自发调用的注入面（这一步依赖模型是否就范，本轮未做真实模型验证，读码推断）。同样降级也发生在所有禁用非特权 user namespace 的容器/主机上。修复方向：① production 环境下 `unshare` 不可用时拒绝启动或强制摘除 `python_execute`（fail-closed，而非告警后放行）；② README「Docker 部署」写明该限制及所需运行时选项（并说明开启 userns 本身会削弱容器隔离，生产应选 gVisor/Firecracker）；③ `/proc` 挂载加 `hidepid=2` 作为纵深。
 
 ### 🟡 中
 
-**中-1 `start_run` 后台任务抛错时 `/chat` 静默挂到 600s 空闲超时，且留下孤儿会话**【实测·真实 uvicorn】
+**中-1 `start_run` 后台任务抛错时 `/chat` 静默挂到 600s 空闲超时，且留下孤儿会话**【实测·真实 uvicorn】 —— 已修复（4e52673）
 第五轮 高-3、第六轮 高-2 用"预检 + `build_loop` 前置"堵住了两类配置错误，但 `server/routers.py:244-248` 的后台任务仍无异常出口（`add_done_callback` 只做 `_background_tasks.discard`），而 `runner.py:435-437` 的 `create_run`/`save_session` 在预检之后照样可以失败。实测：令 `store.create_run` 抛 `RuntimeError`（模拟 `database is locked`）→ `POST /chat` 返回 200 `text/event-stream`，**4 秒内 0 帧**（连 keepalive 都没有），`GET /runs` 为空，`create_session` 已先期落库留下空会话。两轮都列过的修复方向——"把后台任务异常作为 `run.failed` 帧下发"——仍未实现。修复：`add_done_callback` 里取 `task.exception()`，向 `queue` 推一帧合成的 `run.failed` 后结束流；失败时回滚新建会话。
 
-**中-2 应答缓存键不含会话/历史：依赖上下文的追问在全新会话被原样回放旧答案**【实测】
+**中-2 应答缓存键不含会话/历史：依赖上下文的追问在全新会话被原样回放旧答案**【实测】 —— 已修复（da3979e）
 `core/cache.py:253-256` 的 key 只有 `subject + agent + 规范化文本`；`runner.py:623-625` 在循环前查缓存，模型零调用。实测（`exp1_cache_context.py`）：会话 1 中「退货要多久」→「那换货呢」得到上下文相关回答；同用户**全新会话**首条直接发「那换货呢」→ `cache.hit`，旧回答原样回放并写入新会话历史，LLM 新增调用 0 次。凡"继续 / 详细说说 / 那第二个呢 / 是的，确认"类追问都会命中（同用户在别的会话里对别的话题说过同一句话即可）。缓存默认开启（`cache.enabled=True`），影响全部无工具调用的多轮回答。修复：key 加入会话历史哈希，或仅在会话无历史（首条消息）时读写缓存。
 
-**中-3 `/kb/ingest/file` 先把整个上传读进内存、再比较 20MB 上限**【实测·真实服务进程】
+**中-3 `/kb/ingest/file` 先把整个上传读进内存、再比较 20MB 上限**【实测·真实服务进程】 —— 已修复（219c2ca）
 `server/routers.py:523-525`：`data = await file.read()` 在 `len(data) > 20_000_000` 之前，服务端无请求体上限。实测以 256KB 分块流式上传 120MB：返回 413，但服务进程 `VmHWM` **105MB → 228MB（+123MB）**——拒绝发生在物化之后。持 `kb:write` 的请求体多大，内存就涨多大。修复：先读 `UploadFile.size`（Starlette 在落盘阶段已知）再 `read()`，或 multipart `max_part_size`。
 
-**中-4 `MYAGENT_TOOLS__ENABLED/DISABLED` 是死配置：运维关不掉任何工具**【实测】
+**中-4 `MYAGENT_TOOLS__ENABLED/DISABLED` 是死配置：运维关不掉任何工具**【实测】 —— 已修复（730cbc3）
 `config.py:211-212` 的 `ToolsSettings.enabled/disabled` 全仓零消费方（`build_tool_registry` 不读）。实测设 `MYAGENT_TOOLS__DISABLED=["python_execute","http_request"]`、`MYAGENT_TOOLS__ENABLED=["calculator"]` → 仍注册 18 个工具，`python_execute` 直调照常执行。同批死配置：`MYAGENT_AGENT__MAX_STEPS`（`config.py:183`，实际生效的是 spec 的 12）、`MYAGENT_MEMORY__EXTRACT_TIER`（`:171`，`_small_llm` 写死 small）。运维按配置名以为已关闭沙箱/外联工具，是安全预期落空。修复：`build_tool_registry` 接线 enabled/disabled，或在校验期对无消费方的配置报错。
 
-**中-5 supervisor 路径停车后被取消：闭合消息在父会话里是孤儿，模型下一轮看不到"已取消"**【实测】（第三轮补遗-22 修复对该路径无效）
+**中-5 supervisor 路径停车后被取消：闭合消息在父会话里是孤儿，模型下一轮看不到"已取消"**【实测】（第三轮补遗-22 修复对该路径无效） —— 已修复（bf4663d）
 `_cancel_parked` 把闭合 `tool` 消息追加到父会话（`runner.py:1296-1309`），但顺序转交的子代理转写只活在 `sub_state.messages`（`loops.py:776-779`），父会话里从没有对应的 `assistant(tool_calls)` 请求。实测（`exp2_plan_supervisor.py`）：停车→取消后父会话消息为 `[user, tool(process_refund)]`；下一轮经 `sanitize_for_provider`（`core/llm/base.py:263-264`）孤儿被整条丢弃，模型看到的序列是 `system, user(退款请求), user(新问题)`——"该操作已被用户取消"对模型不可见。补遗-22 用真实模型实证过的"被取消的危险操作被重新发起"在 supervisor 路径原样成立。修复：顺序转交时像 `_execute_step` 一样把子代理协议消息镜像进 `state.messages`，或取消时把闭合消息并回 scratchpad 转写。
 
-**中-6 `python_execute` 在默认线程池里同步轮询等待：并发沙箱饿死全部同步工具**【实测】
+**中-6 `python_execute` 在默认线程池里同步轮询等待：并发沙箱饿死全部同步工具**【实测】 —— 已修复（e633e99）
 `run_python` 的等待循环（`tools/sandbox.py:582-596`，`time.sleep(0.05)` 轮询）跑在调用线程，而 `FunctionTool.execute`（`core/tools/base.py:212`）用的是 asyncio 默认线程池 `min(32, cpu+4)`。本机 4 核 → 8 个线程：8 个会话各跑一个 6 秒沙箱时，`calculator("1+1")` 延迟 **1.2ms → 4.2s**（`exp5_loop_executor.py`）。2 vCPU 的容器只有 6 个线程，`calculator`/业务工具/嵌入/向量库/记忆的 `to_thread` 全部排队，单个会话 3 个并发 run × 数个会话即可触发。修复：`run_python` 改 `asyncio.create_subprocess_exec` + 异步读管道，或给沙箱单独的有界执行器。
 
-**中-7 取消 run（或工具超时）不终止在途沙箱：模型代码继续跑到自然结束，照常写工作区**【实测】
+**中-7 取消 run（或工具超时）不终止在途沙箱：模型代码继续跑到自然结束，照常写工作区**【实测】 —— 已修复（012de0d）
 `asyncio.timeout` / `task.cancel()` 只取消 `await to_thread(...)`，线程与子进程不受影响；`run_python` 的循环只看溢出与自己的墙钟（`sandbox.py:582-596`），没有取消钩子。实测（`exp7b_cancel.py`）：沙箱启动 0.5s 后取消，run 状态随即 `cancelled`，但心跳文件 3s 后仍在推进，12 秒循环跑完并写出 `finished` 标记。上限是 `python_timeout + 5`（默认 65s），期间占用 CPU/内存与一个线程池槽位（与中-6 叠加），"协作式取消"对沙箱内代码不成立。修复：`run_python` 接受 `threading.Event`/`loop.call_soon_threadsafe` 通知，取消即 `_kill_tree`。
 
-**中-8 全新 clone 跑 `docker compose up` 必失败：`./data` 被 Docker 以 root 创建，`app` 用户不可写**【实测】
+**中-8 全新 clone 跑 `docker compose up` 必失败：`./data` 被 Docker 以 root 创建，`app` 用户不可写**【实测】 —— 已修复（fd7bf57）
 `docker-compose.yml:29` 短语法 bind 挂载 `./data:/app/data`，宿主目录缺失时由 Docker 以 `0:0 755` 创建；镜像内 `chown`（`Dockerfile:30`）只覆盖镜像层。`data/` 在 `.gitignore` 里，fresh clone 必然缺失。实测：`docker run -v <不存在的>/data:/app/data …` → `touch /app/data/x: Permission denied`。README「Docker 部署」的 `docker compose up -d --build`（`README.md:167`）在 fresh clone 上起不来（本机可跑只因仓库里已有 uid 1000 的 `data/`）。修复：README 加 `mkdir -p data && sudo chown 1000:1000 data` 前置步骤，或 compose 用 named volume。
 
-**中-9 滚动摘要等辅助 LLM 调用不计入 run 预算：成本约束对它们不生效**【实测】（第一轮中-14 遗留的另一半）
+**中-9 滚动摘要等辅助 LLM 调用不计入 run 预算：成本约束对它们不生效**【实测】（第一轮中-14 遗留的另一半） —— 已修复（48c9919）
 `LoopBudget.add` 只在 `call_model`（`loops.py:193-206`）里调用；`LLMSummarizer`（`context_engineering.py:310-323`，`state.py:150` 接 `router.llm()`）、记忆抽取（`runner.py:906-909`）、LLM 重排（`retriever.py:302`）都直接 `llm.chat`，Token/成本不进 `run.usage`，`max_cost_per_run` 看不见。实测（`exp4b_budget.py`）：摘要 51,000 tokens + 回答 320 tokens，预算 $0.5 → 实际花费 $5.13，run `completed`，记账 $0.032。README「预算（步数/成本/墙钟）硬约束」对长会话的实际开销不成立；`/runs` 面板与评测成本断言同样低报。修复：这些调用传入 `budget` 并 `budget.add(usage)`（或在 `ResilientLLM._record` 处按 contextvar 归集到 run）。
 
-**中-10 用户输入类错误仍落 HTTP 500（第四轮低-23"修复无效"）**【实测·真实 uvicorn】
+**中-10 用户输入类错误仍落 HTTP 500（第四轮低-23"修复无效"）**【实测·真实 uvicorn】 —— 已修复（2673302）
 第四轮把损坏 DOCX 的裸异常换成了 `RetrievalError`，但 `RetrievalError` 没有声明 `status_code`（`errors.py:178-180`，继承 500）。实测上传 `.exe`、损坏 `.docx`、空 `.pdf` → **全部 500 `retrieval_error`**。用户选错文件被记成服务端故障：污染 5xx 告警与 SLO，客户端无法据状态码提示用户。修复：解析/入库阶段的输入错误抛 `InvalidInputError`（或给 `RetrievalError` 加 `status_code=422`）。
 
 ### 🟢 低
 
-- **plan_execute 步骤达到迭代上限时，"步骤结果"是最后一条工具原始输出**【实测】：`loops.py:612-639` 的循环耗尽后返回 `messages[-1].content`——那是 `tool` 消息（`"(达到步骤内迭代上限)"` 分支实际不可达）。实测 `step_max_iterations=1`：步骤结果 = `"已发货，顺丰 SF123，预计明天到达"`，run `completed`，综合阶段拿到的是裸工具输出且无人知道该步骤被截断。
-- **`llm_judge` 条目在 CLI 与控制台被计为"失败指标"**【实测·服务端 + 读码】：后端 `aggregate` 已修（a68b488，实测 `metric_failures={}`），但 `cli.py:243` 与 `EvalsView.tsx:269-271` 的同款表达式 `!v.get("pass")` 没跟上——开启 LLM 评审后，通过的用例也显示"失败项: llm_judge"。
-- **记忆库在切换 embedding 模型后 `recall`/`remember` 直接 `ValueError`**【实测】：`memory.py:283-287` 对不同维度的向量做 `np.dot`。知识库有 `kb-reembed` 迁移，记忆库没有对应工具；生产路径外层 `suppress` 后表现为"记忆永久失效、无报错"。
-- **租户式 subject 的嵌套工作区按父目录 mtime 判空闲，活跃工作区被清**【实测】：`_safe_workspace_name` 放行 `acme/bob`（`services.py:38-44`），而 `clean_workspace` 只看顶层目录 `acme` 的 mtime（`sandbox.py:739-746`）——子目录内的活动不更新父目录 mtime，2 天后任一 `python_execute` 即删掉正在使用的 `acme/bob`。
-- **`ingest_text` 的分块在事件循环上直跑**【实测】：`service.py:173` 同步调用 `chunk_with_metadata`（`ingest_file` 在 `:226-230` 已离载，两路径不一致）。2M 字符实测 131ms，心跳测得最大停顿 101ms——单次停顿不大，但与 AGENTS「CPU 密集活走 `run_sync`」的约定不符。
-- **CLI `eval` 不落库、不打印 `eval_id`，`eval-compare` 对它永远"评测 ID 不存在"**【实测】：`cmd_eval` 走 `_build_state(with_db=False)`（`cli.py:29-32`），`save_eval_results` 不存在；报告里有 `eval_id` 但 stdout 不打印，API `/evals` 也看不到。README 列出的"CLI eval-compare"只对 API 发起的评测成立。
-- **版本字符串漂移**【grep 实测】：控制台页脚 `myagent v0.2.0`（`App.tsx:168`）、HTTP 工具 `User-Agent: myagent/0.1`（`builtin.py:259`）vs 包版本 0.3.0——发版提交声称"版本号全量更新"漏了两处。
-- **PostgreSQL 列长度会在合法输入上 500**【读码】：`SessionRow.title String(200)`（`models.py:38`）而 `SessionCreate.title` 无上限（实测 5000 字符标题被接受）；`subject String(128)`（`:36`）而 JWT `sub` 无长度校验；`MessageRow.tool_call_id String(64)`（`:56`）对部分 provider 的 id 偏紧。SQLite 不强制长度，问题只在 PG 显现（venv 无 asyncpg，未实测）。
-- **启动收口不写终态事件**【读码】：`reconcile_orphan_runs`（`repository.py:292-300`）只改 `status`，被收口的 run 在 `GET /runs/{id}/events` 里永远没有 `run.failed` 帧，按重放判断结束的消费方会一直等。
-- **前端低项**【读码】：`KBView.tsx` 文档表格渲染全部知识库（`:200`）而标题按选中 kb 计数（`:34,184`）；评测页数据集下拉写死两项（`EvalsView.tsx:165-166`），自定义数据集无法在控制台选；历史报告的工具列恒空（`:117`，`GET /evals/{id}` 不返回 `tool_calls`）。
-- **死代码**【grep 实测，零生产调用方】：`TraceRecorder`/`Span`（`trace_json` 从未写入，README 已声明）、`NullMetrics`、`utils.safe_json_loads`/`clamp`、`redact.looks_secret`、`repository.feedback_stats`、`auth.issue_jwt`、`KnowledgeService.list_chunks`、`VectorStore.rename_document`，以及 `errors.py` 中从未 raise 的 `GraphInterrupted`/`WorkflowError`/`PlanError`/`EvalError`/`MemoryStoreError`。
+- **plan_execute 步骤达到迭代上限时，"步骤结果"是最后一条工具原始输出**【实测】：`loops.py:612-639` 的循环耗尽后返回 `messages[-1].content`——那是 `tool` 消息（`"(达到步骤内迭代上限)"` 分支实际不可达）。实测 `step_max_iterations=1`：步骤结果 = `"已发货，顺丰 SF123，预计明天到达"`，run `completed`，综合阶段拿到的是裸工具输出且无人知道该步骤被截断。 —— 已修复（5b9e991）
+- **`llm_judge` 条目在 CLI 与控制台被计为"失败指标"**【实测·服务端 + 读码】：后端 `aggregate` 已修（a68b488，实测 `metric_failures={}`），但 `cli.py:243` 与 `EvalsView.tsx:269-271` 的同款表达式 `!v.get("pass")` 没跟上——开启 LLM 评审后，通过的用例也显示"失败项: llm_judge"。 —— 已修复（e08be7b）
+- **记忆库在切换 embedding 模型后 `recall`/`remember` 直接 `ValueError`**【实测】：`memory.py:283-287` 对不同维度的向量做 `np.dot`。知识库有 `kb-reembed` 迁移，记忆库没有对应工具；生产路径外层 `suppress` 后表现为"记忆永久失效、无报错"。 —— 已修复（1bc64a8）
+- **租户式 subject 的嵌套工作区按父目录 mtime 判空闲，活跃工作区被清**【实测】：`_safe_workspace_name` 放行 `acme/bob`（`services.py:38-44`），而 `clean_workspace` 只看顶层目录 `acme` 的 mtime（`sandbox.py:739-746`）——子目录内的活动不更新父目录 mtime，2 天后任一 `python_execute` 即删掉正在使用的 `acme/bob`。 —— 已修复（13749dc）
+- **`ingest_text` 的分块在事件循环上直跑**【实测】：`service.py:173` 同步调用 `chunk_with_metadata`（`ingest_file` 在 `:226-230` 已离载，两路径不一致）。2M 字符实测 131ms，心跳测得最大停顿 101ms——单次停顿不大，但与 AGENTS「CPU 密集活走 `run_sync`」的约定不符。 —— 已修复（fcd8686）
+- **CLI `eval` 不落库、不打印 `eval_id`，`eval-compare` 对它永远"评测 ID 不存在"**【实测】：`cmd_eval` 走 `_build_state(with_db=False)`（`cli.py:29-32`），`save_eval_results` 不存在；报告里有 `eval_id` 但 stdout 不打印，API `/evals` 也看不到。README 列出的"CLI eval-compare"只对 API 发起的评测成立。 —— 已修复（bcd9255）
+- **版本字符串漂移**【grep 实测】：控制台页脚 `myagent v0.2.0`（`App.tsx:168`）、HTTP 工具 `User-Agent: myagent/0.1`（`builtin.py:259`）vs 包版本 0.3.0——发版提交声称"版本号全量更新"漏了两处。 —— 已修复（c3bb49f）
+- **PostgreSQL 列长度会在合法输入上 500**【读码】：`SessionRow.title String(200)`（`models.py:38`）而 `SessionCreate.title` 无上限（实测 5000 字符标题被接受）；`subject String(128)`（`:36`）而 JWT `sub` 无长度校验；`MessageRow.tool_call_id String(64)`（`:56`）对部分 provider 的 id 偏紧。SQLite 不强制长度，问题只在 PG 显现（venv 无 asyncpg，未实测）。 —— 已修复（41d49bd）
+- **启动收口不写终态事件**【读码】：`reconcile_orphan_runs`（`repository.py:292-300`）只改 `status`，被收口的 run 在 `GET /runs/{id}/events` 里永远没有 `run.failed` 帧，按重放判断结束的消费方会一直等。 —— 已修复（8e45dae）
+- **前端低项**【读码】：`KBView.tsx` 文档表格渲染全部知识库（`:200`）而标题按选中 kb 计数（`:34,184`）；评测页数据集下拉写死两项（`EvalsView.tsx:165-166`），自定义数据集无法在控制台选；历史报告的工具列恒空（`:117`，`GET /evals/{id}` 不返回 `tool_calls`）。 —— 已修复（7299f94）
+- **死代码**【grep 实测，零生产调用方】：`TraceRecorder`/`Span`（`trace_json` 从未写入，README 已声明）、`NullMetrics`、`utils.safe_json_loads`/`clamp`、`redact.looks_secret`、`repository.feedback_stats`、`auth.issue_jwt`、`KnowledgeService.list_chunks`、`VectorStore.rename_document`，以及 `errors.py` 中从未 raise 的 `GraphInterrupted`/`WorkflowError`/`PlanError`/`EvalError`/`MemoryStoreError`。 —— 已修复（8848fcd）
 
 ---
 

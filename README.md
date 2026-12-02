@@ -153,10 +153,10 @@ src/myagent/
 
 ```bash
 make test        # 或 .venv/bin/python -m pytest tests/ -q
-make coverage    # 测试 + 覆盖率报告（门槛 78%；本机禁网口径约 90.5%（`make coverage`），CI 口径随可选依赖跳过略有漂移）
+make coverage    # 测试 + 覆盖率报告（门槛 78%；本机禁网口径约 91.4%（`make coverage`），CI 口径随可选依赖跳过略有漂移）
 ```
 
-20 个测试文件、445 用例，全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量；评测通过率。控制台前端另有 78 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段）+ eslint。
+21 个测试文件、505 用例，全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量；评测通过率。控制台前端另有 84 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段）+ eslint。
 
 ```bash
 cd web && npm test && npm run lint   # 或 make web-test / make web-lint
