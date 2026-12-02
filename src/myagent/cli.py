@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from .config import _LOOPBACK_HOSTS, Settings
-from .errors import EmbeddingError
+from .errors import EmbeddingError, SandboxIsolationError
 from .logging import setup_logging
 
 ASCII_BANNER = r"""
@@ -435,7 +435,12 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings(_env_file=args.env) if args.env else Settings()
     setup_logging(settings.log_level, settings.log_format)
     func = args.func
-    return asyncio.run(func(args, settings))
+    try:
+        return asyncio.run(func(args, settings))
+    except SandboxIsolationError as exc:
+        # 启动期 fail-closed（全库核对七 高-1）：给可操作指引，不甩 traceback
+        print(f"[fatal] {exc.message}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

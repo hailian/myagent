@@ -8,6 +8,14 @@ Threat model and mitigations (the model writes the code, so treat it as hostile)
   (repo ``.env``, databases, other directories) are invisible to sandbox code,
   system dirs are mounted read-only (全库核对一 高-2; degrades to net-only when
   the kernel lacks userns/mountns and warns);
+* **production fail-closed** – both namespaces need ``unshare`` (unprivileged user
+  namespaces). Docker's default seccomp profile and userns-disabled hosts have
+  neither: ``auto`` would silently degrade to "run with no isolation at all"
+  (model code read the API's ``/proc/1/environ`` incl. the LLM key, saw every
+  database and reached the internet — 全库核对七 高-1). In ``production`` an
+  unavailable isolation now refuses to start unless explicitly accepted
+  (``MYAGENT_TOOLS__SANDBOX_ALLOW_DEGRADED=true``), and the API process
+  is made non-dumpable so its environ stays unreadable even then;
 * **network namespace** – unshare-based egress block, incl. loopback/metadata;
 * **resource limits** via ``resource.setrlimit`` in the child (CPU seconds, address
   space, file size, number of processes) on Unix;
@@ -33,9 +41,12 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ..core.tools.base import Artifact, RiskLevel, ToolAnnotations, ToolContext, ToolResult, tool
+from ..errors import SandboxIsolationError
 from ..utils import truncate_text
 from .builtin import sandbox_root
 
@@ -428,6 +439,114 @@ def _isolation_prefix(
     return [unshare, *flags], False, warnings
 
 
+# ───────────────────────── 隔离能力自检与 production fail-closed（全库核对七 高-1）─────────────────────────
+# 实测：项目 Dockerfile 构建的镜像按 docker-compose.yml 等价参数（无 security_opt/cap_add）
+# 起容器，Docker 默认 seccomp 禁止 unshare → 上方 auto 静默降级为"无隔离直跑"，仅两行
+# WARNING；python_execute 内读到 /proc/1/environ 的 MYAGENT_LLM__API_KEY、看到全部数据库、
+# 直连外网 200/401。python_execute 是 WRITE 级默认免审批——这条链不需要任何审批。
+
+
+@dataclass(frozen=True)
+class IsolationStatus:
+    """当前运行环境能提供的沙箱隔离能力（只做自检，不执行用户代码）。"""
+
+    net_mode: str
+    fs_mode: str
+    net: bool  # 独立网络命名空间（unshare -r -n）可用
+    fs: bool  # 文件系统监狱（挂载命名空间 + pivot_root + pidns）可用
+
+    @property
+    def unmet(self) -> list[tuple[str, str]]:
+        """配置要求、环境却给不了的能力：``[(模式, 名称)]``；模式 ``off`` = 不要求。"""
+        out: list[tuple[str, str]] = []
+        if self.net_mode != "off" and not self.net:
+            out.append((self.net_mode, "独立网络命名空间（unshare -r -n）"))
+        if self.fs_mode != "off" and not self.fs:
+            out.append((self.fs_mode, "文件系统监狱（挂载命名空间 + pivot_root + pidns）"))
+        return out
+
+
+def isolation_status(isolate_net: str = "auto", isolate_fs: str = "auto") -> IsolationStatus:
+    """探测走与执行路径相同的缓存（``_unshare_path`` / ``_fs_jail_works``），两处判定一致。"""
+    unshare = _unshare_path()
+    return IsolationStatus(
+        net_mode=isolate_net,
+        fs_mode=isolate_fs,
+        net=isolate_net != "off" and unshare is not None,
+        fs=isolate_fs != "off" and unshare is not None and _fs_jail_works(unshare),
+    )
+
+
+_DEGRADED_HINT = (
+    "production 拒绝启动：沙箱隔离不可用——{what}。当前运行环境禁止非特权 user namespace"
+    "（Docker 默认 seccomp/AppArmor、禁用 unshare 的主机均如此）；python_execute 若降级直跑，"
+    "模型代码可读 API 进程环境变量（含 LLM key）与全部数据库文件并直连外网。任选其一："
+    "① 在容器外层提供隔离（gVisor runsc / Firecracker 等），并显式接受降级 "
+    "MYAGENT_TOOLS__SANDBOX_ALLOW_DEGRADED=true；"
+    "② 给容器放行所需能力（docker-compose.yml 注释里的 cap_add/security_opt 组合或 --privileged"
+    "——等于放弃容器自身的大部分隔离，见 README「Docker 部署」）；"
+    "③ 摘除工具 MYAGENT_TOOLS__DISABLED=[\"python_execute\"]；"
+    "④ 宿主机启用非特权 user namespace 后重启。{forced}"
+)
+
+
+def check_sandbox_policy(settings: Any, *, registered: bool = True) -> IsolationStatus | None:
+    """启动期（build_state）与每次 python_execute 共用的隔离策略。
+
+    production：配置要求的隔离能力不可用即拒绝（fail-closed），除非显式
+    ``MYAGENT_TOOLS__SANDBOX_ALLOW_DEGRADED=true`` 接受降级；``on``（强制隔离）
+    不可被该开关覆盖。非 production：仅告警——零配置可离线运行，macOS / 默认 Docker
+    本就没有 unshare。``registered=False``（python_execute 已被摘除）时跳过探测。
+    """
+    tools = getattr(settings, "tools", None)
+    net_mode = getattr(tools, "sandbox_isolate_net", "auto") if tools is not None else "auto"
+    fs_mode = getattr(tools, "sandbox_isolate_fs", "auto") if tools is not None else "auto"
+    if not registered or (net_mode == "off" and fs_mode == "off"):
+        return None
+    status = isolation_status(net_mode, fs_mode)
+    if not status.unmet:
+        return status
+    what = "、".join(label for _, label in status.unmet)
+    forced = [label for mode, label in status.unmet if mode == "on"]
+    if getattr(settings, "environment", "development") == "production":
+        if forced or not getattr(tools, "sandbox_allow_degraded", False):
+            note = (
+                " 另：sandbox_isolate_net/fs=on 是强制隔离，不接受 ALLOW_DEGRADED 覆盖——请改回 auto 或补齐环境能力。"
+                if forced
+                else ""
+            )
+            raise SandboxIsolationError(_DEGRADED_HINT.format(what=what, forced=note))
+        logger.error(
+            "production：沙箱隔离不可用（%s），已按 MYAGENT_TOOLS__SANDBOX_ALLOW_DEGRADED=true 显式接受降级"
+            "——python_execute 将无隔离直跑（可读 API 进程可见的全部文件、可外联）",
+            what,
+        )
+    elif forced:
+        logger.warning("沙箱隔离不可用（%s）且配置为 on：python_execute 调用将报错（非 production 不阻止启动）", what)
+    else:
+        logger.warning("沙箱隔离不可用（%s）：python_execute 将降级直跑（仅告警，非 production 环境）", what)
+    return status
+
+
+def protect_process_environ() -> bool:
+    """把当前（API）进程设为 non-dumpable：``prctl(PR_SET_DUMPABLE, 0)``。
+
+    之后 ``/proc/<pid>/environ`` 等 0400 文件改归 root，同 uid 的其他进程（含降级直跑的
+    沙箱）读取得到 EACCES——实测 Docker 28.1.1 uid 1000：子进程读 /proc/1/environ 由成功变为
+    Permission denied。这是隔离不可用时的纵深防御：文件与网络仍无隔离，只是环境变量里的
+    key 不再可读。副作用：同用户调试器 / py-spy 无法 attach。非 Linux / 调用失败返回 False。
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        _PR_SET_DUMPABLE = 4
+        return ctypes.CDLL(None, use_errno=True).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
+    except Exception:  # noqa: BLE001 - 纵深防御尽力而为，失败不影响启动
+        return False
+
+
 def _jail_env(env: dict[str, str], jail_dir: Path, workspace: Path, script: Path) -> dict[str, str]:
     """bootstrap 读取的宿主路径（全库核对六 高-1 质量复查：经环境变量、不做字符串替换）。
     非 venv 环境（系统 Python）不设 MYAGENT_VENV——/usr 绑定已覆盖解释器。"""
@@ -684,6 +803,18 @@ def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: i
     tools_settings = getattr(settings, "tools", None) if settings else None
     isolate_net = getattr(tools_settings, "sandbox_isolate_net", "auto") if settings else "auto"
     isolate_fs = getattr(tools_settings, "sandbox_isolate_fs", "auto") if settings else "auto"
+    # production fail-closed（全库核对七 高-1）：隔离不可用且未显式接受降级时拒绝执行——
+    # 启动期 build_state 已拒绝，这里兜住未经 build_state 组装的调用方与启动后能力变化。
+    if settings is not None and getattr(settings, "environment", "development") == "production":
+        try:
+            check_sandbox_policy(settings)
+        except SandboxIsolationError as exc:
+            return ToolResult(
+                output=f"[myagent] {exc.message}",
+                success=False,
+                error="sandbox isolation unavailable in production",
+                metadata={"sandbox_isolation": "unavailable"},
+            )
     # 工作区总量配额（全库核对四 中-15）：fail-closed——超配额拒绝执行并提示清理。
     # 已知残余：RLIMIT_FSIZE 只限单文件、检查在运行前，单次执行内敌意代码仍可写满
     # 磁盘（内核对 bind 无总量配额）；强对抗多租户需容器级隔离。

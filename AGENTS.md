@@ -81,3 +81,4 @@ data/                    # 运行时状态（数据库/模型权重/上传文件
 
 - `data/models/ppocrv6/` 的 PP-OCRv6 权重只在本地（首次从 hf-mirror.com 下载，或 `pip install -e ".[ocr]"` 后由模块按需下载），CI/新环境上 OCR 测试自动跳过，不是失败。
 - SQLite 已配 WAL + busy_timeout，并发写场景仍建议生产用 PostgreSQL（`MYAGENT_DATABASE_URL`）。
+- Docker 默认 seccomp/AppArmor 禁 `unshare`：容器内 `python_execute` 退化为无隔离直跑，`MYAGENT_ENVIRONMENT=production` 启动会被拒绝（`MYAGENT_TOOLS__SANDBOX_ALLOW_DEGRADED=true` 显式接受降级，或按 docker-compose.yml 注释放行能力）。本机宿主机上完整隔离开箱可用，测试不受影响。

@@ -117,6 +117,9 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
     extract_llm = _tier_llm(router, tier=settings.memory.extract_tier) if not settings.offline else _demo_llm(router)
     memory = build_memory(settings, embedder, memory_llm, extract_llm=extract_llm) if settings.memory.enabled else None
     registry = build_tool_registry(settings, metrics)
+    # 沙箱隔离策略（全库核对七 高-1）：production 下 unshare 不可用（Docker 默认 seccomp 等）
+    # 即拒绝启动，不再"两行 WARNING 后无隔离直跑"；非 production 启动期告警一次
+    sandbox.check_sandbox_policy(settings, registered="python_execute" in registry.names())
     cache = None
     if settings.cache.enabled:
         cache = SemanticCache(
@@ -211,6 +214,14 @@ async def startup(state: AppState) -> None:
     """Initialize DB schema, connect MCP servers, load demo search corpus."""
     if state.services.metrics is not None:
         state.services.metrics.incr("app_started_total", {"app": state.settings.app_name})
+    # 纵深（全库核对七 高-1）：production 把 API 进程设为 non-dumpable——沙箱降级直跑时
+    # 同 uid 的模型代码读不到 /proc/<pid>/environ（LLM key 所在）
+    if (
+        state.settings.environment == "production"
+        and getattr(state.settings.tools, "sandbox_protect_environ", True)
+        and sandbox.protect_process_environ()
+    ):
+        logging.getLogger(__name__).info("API 进程已设为 non-dumpable：/proc/<pid>/environ 对同 uid 进程不可读")
     if state.store is not None and state.engine is not None:
         await init_db(state.engine)
         # 启动收口：崩溃遗留的 running run 已无宿主任务，标记 failed 释放

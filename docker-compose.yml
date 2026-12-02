@@ -28,6 +28,15 @@ services:
     volumes:
       - ./data:/app/data
     restart: unless-stopped
+    # 沙箱完整隔离（unshare -r -n -m -p -f）在 Docker 默认 seccomp/AppArmor 下不可用——
+    # python_execute 退化为无隔离直跑，production 启动会被拒绝（README「Docker 部署」）。
+    # 让它在容器内成立的最低组合如下（实测 Docker 28.1.1 / Ubuntu 宿主）——等于放弃容器
+    # 自身的大部分隔离，只在外层另有 gVisor/Firecracker 等隔离时使用：
+    # cap_add:
+    #   - SYS_ADMIN
+    # security_opt:
+    #   - apparmor=unconfined
+    #   - systempaths=unconfined
     env_file:
       - path: .env
         required: false # compose v2.24+；更老版本请手动 export MYAGENT_*

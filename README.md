@@ -142,6 +142,7 @@ src/myagent/
 
 - 输出护栏的流式边界：token delta 是实时通道——`check_output`（block 规则 + PII 脱敏）在流结束后才跑，只能改写 `run.output` 与会话历史，**无法撤回已流出的 delta**；run_events 持久化层对 `message.*` 事件按审计同口径做 PII 脱敏（`tool.call` 参数同口径），重放/控制台历史以 `run.output` 为权威口径（全库核对三 中-7 如实声明）
 - Python 沙箱：独立进程 + `resource` 限额（CPU/内存/文件）+ 墙钟击杀 + `unshare -r -n -m -p -f` 四重命名空间——独立网络（外联回环/元数据全部阻断）+ **文件系统监狱**（tmpfs 根 + 只读绑定 /usr /lib /etc，venv 与工作区按原路径镜像；仓库 `.env`、数据库、宿主任意其他路径不可见）+ 独立 pidns（宿主进程列表不可见）+ 会话隔离工作区 + 环境变量清洗（`MYAGENT_TOOLS__SANDBOX_ISOLATE_FS` 可 auto/on/off，自检失败降级仅网络隔离并告警；强对抗多租户仍建议容器/gVisor）
+  - **隔离依赖 `unshare`（非特权 user namespace）**：Docker 默认 seccomp/AppArmor 下不可用，`auto` 会退化为无隔离直跑——`production` 环境此时**拒绝启动**（`MYAGENT_TOOLS__SANDBOX_ALLOW_DEGRADED=true` 可显式接受降级），并把 API 进程设为 non-dumpable 使 `/proc/<pid>/environ` 对沙箱不可读；详见「Docker 部署」
 - SQL：只读连接 + `PRAGMA query_only` + authorizer 拒绝非读操作 + 关键字黑名单
 - HTTP 工具：私网/链路本地/元数据地址拦截（防 SSRF），重定向逐跳复检
 - 文件工具：路径规范化 + 越界拒绝（防穿越）
@@ -171,6 +172,12 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 - 注入配置：`MYAGENT_*` 写入 `.env` 后启用 compose 里 `app.env_file`（或 `--env-file .env`）。
 - 可选组件按 profile 拉起：`--profile redis`（共享限流/应答缓存）、`--profile postgres`（生产库），接法见 docker-compose.yml 注释。
 - 需要扫描件 OCR 时把构建参数 `INSTALL_EXTRAS` 改为 `rag,data,ocr`（OCR 权重首次使用按需下载）。
+- **沙箱隔离在容器内默认不成立**（全库核对七 高-1，实测 Docker 28.1.1 / Ubuntu 宿主）：`unshare -r -n -m -p -f` 被 Docker 默认 seccomp 禁止，`python_execute` 退化为"无隔离直跑"——模型代码可读 API 进程环境变量里的 LLM key、看到 `data/` 下全部数据库、直连外网。默认 compose 是零配置离线**演示**模式（无真实 key、dev key 每次启动随机），可以接受；配了真实 key 的 `MYAGENT_ENVIRONMENT=production` 部署会**拒绝启动**并打印出路，三选一：
+  1. **外层隔离（推荐）**：用 gVisor（`runsc`）/ Firecracker 等运行时承载容器，并设 `MYAGENT_TOOLS__SANDBOX_ALLOW_DEGRADED=true` 显式接受进程级降级；
+  2. **给容器放行能力**：取消 compose 里 `app.cap_add` / `app.security_opt` 的注释（`cap_add: [SYS_ADMIN]` + `security_opt: [apparmor=unconfined, systempaths=unconfined]`，或 `privileged: true`）——实测这是让完整隔离在容器内成立的最低组合，但它**等于放弃容器自身的大部分隔离**（SYS_ADMIN / 无 AppArmor / 不屏蔽系统路径），只应在外层另有隔离时使用；
+  3. **摘除工具**：`MYAGENT_TOOLS__DISABLED=["python_execute"]`，放弃代码执行能力。
+
+  production 下 API 进程会设为 non-dumpable（`prctl(PR_SET_DUMPABLE, 0)`）作为纵深：即使接受降级，沙箱也读不到 `/proc/<pid>/environ` 里的 key（文件与网络仍无隔离）；需要同用户调试器 / py-spy attach 时用 `MYAGENT_TOOLS__SANDBOX_PROTECT_ENVIRON=false` 关闭。宿主机直接运行（非容器）在启用了非特权 user namespace 的 Linux 上完整隔离开箱可用。
 
 ## 配置速查
 

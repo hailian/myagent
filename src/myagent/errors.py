@@ -159,6 +159,13 @@ class ToolTimeoutError(ToolError):
     retryable = True
 
 
+class SandboxIsolationError(ToolError):
+    """production 下沙箱隔离不可用且未显式接受降级——启动即拒绝（全库核对七 高-1）。"""
+
+    code = "sandbox_isolation_unavailable"
+    status_code = 503
+
+
 # ───────────────────────────── Agent / workflow ─────────────────────────────
 class PlanError(AppError):
     code = "plan_error"

@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import logging
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -147,3 +150,204 @@ async def test_memory_extract_tier_config_is_wired(tmp_path: Path):
         assert state.services.memory.extract_llm.model == "large-model"
     finally:
         await state.services.aclose()
+
+
+# ───────────────────────── 高-1：production 下沙箱隔离不可用即拒绝（Docker 默认 seccomp 等）─────────────────────────
+
+sandbox = pytest.importorskip("myagent.tools.sandbox")
+
+
+def _sandbox_degraded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模拟 Docker 默认 seccomp：unshare -r -n 探测失败、监狱自检失败（探测结果有缓存，直接改缓存）。"""
+    monkeypatch.setattr(sandbox, "_UNSHARE_PATH", False)
+    monkeypatch.setattr(sandbox, "_FS_JAIL_OK", False)
+
+
+def _sandbox_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sandbox, "_UNSHARE_PATH", "/usr/bin/unshare")
+    monkeypatch.setattr(sandbox, "_FS_JAIL_OK", True)
+
+
+def _production_settings(tmp_path: Path, **tools: object) -> Settings:
+    tools.setdefault("sandbox_dir", tmp_path / "sandbox-prod")  # production 要求显式沙箱目录
+    return make_settings(
+        tmp_path,
+        environment="production",
+        data_dir=tmp_path / "pd",
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'p.db'}",
+        auth={"api_keys": {"prod": {"key": "x" * 32, "subject": "prod", "roles": ["admin"]}}},
+        cors_origins=["https://console.example.com"],  # production 拒绝 CORS *
+        tools=tools,
+    )
+
+
+def test_production_degraded_sandbox_refuses_to_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """高-1：Docker 默认运行时下原实现只打两行 WARNING 就无隔离直跑——现在 production 拒绝启动并给出路。"""
+    from myagent.errors import SandboxIsolationError
+    from myagent.server.state import build_state
+
+    _sandbox_degraded(monkeypatch)
+    with pytest.raises(SandboxIsolationError, match="ALLOW_DEGRADED") as exc_info:
+        build_state(_production_settings(tmp_path), with_db=False)
+    message = exc_info.value.message
+    for needle in ("独立网络命名空间", "文件系统监狱", "MYAGENT_TOOLS__DISABLED", "README「Docker 部署」"):
+        assert needle in message, needle
+
+
+async def test_production_degraded_opt_in_runs_with_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog):
+    """高-1：显式接受降级（ALLOW_DEGRADED=true）仍可启动，但 ERROR 日志写明后果；沙箱确实在跑（降级直跑）。"""
+    from myagent.server.state import build_state
+
+    _sandbox_degraded(monkeypatch)
+    with caplog.at_level(logging.ERROR):
+        state = build_state(_production_settings(tmp_path, sandbox_allow_degraded=True), with_db=False)
+    try:
+        assert "显式接受降级" in " ".join(record.getMessage() for record in caplog.records)
+        marker = tmp_path / "ws" / "marker.txt"
+
+        def workspace_for(_session_id: str) -> Path:
+            workspace_for.path.mkdir(parents=True, exist_ok=True)
+            return workspace_for.path
+
+        workspace_for.path = marker.parent
+        from types import SimpleNamespace
+
+        ctx = ToolContext(principal=ADMIN, user_id="alice", services=SimpleNamespace(settings=state.settings, workspace_for=workspace_for))
+        result = await sandbox.python_execute.run({"code": f"open({str(marker)!r}, 'w').write('ran')"}, ctx)
+        assert result.success, result.output
+        assert marker.exists()
+    finally:
+        await state.services.aclose()
+
+
+def test_production_net_only_is_still_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """高-1：网络命名空间可用但文件系统监狱不可用——仍是无文件隔离，production 同样拒绝。"""
+    from myagent.errors import SandboxIsolationError
+    from myagent.server.state import build_state
+
+    monkeypatch.setattr(sandbox, "_UNSHARE_PATH", "/usr/bin/unshare")
+    monkeypatch.setattr(sandbox, "_FS_JAIL_OK", False)
+    with pytest.raises(SandboxIsolationError, match="文件系统监狱"):
+        build_state(_production_settings(tmp_path), with_db=False)
+
+
+async def test_production_fully_isolated_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """高-1：完整隔离可用时 production 正常启动（宿主机 / 放行能力的容器）。"""
+    from myagent.server.state import build_state
+
+    _sandbox_isolated(monkeypatch)
+    state = build_state(_production_settings(tmp_path), with_db=False)
+    await state.services.aclose()
+
+
+def test_production_forced_isolation_cannot_be_opted_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """高-1：sandbox_isolate_net=on 是强制隔离，ALLOW_DEGRADED 不覆盖。"""
+    from myagent.errors import SandboxIsolationError
+    from myagent.server.state import build_state
+
+    _sandbox_degraded(monkeypatch)
+    with pytest.raises(SandboxIsolationError, match="强制隔离"):
+        build_state(_production_settings(tmp_path, sandbox_isolate_net="on", sandbox_allow_degraded=True), with_db=False)
+
+
+async def test_production_without_sandbox_tool_skips_the_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """高-1：摘除 python_execute（中-4 的 DISABLED 接线）后 production 不再要求沙箱能力。"""
+    from myagent.server.state import build_state
+
+    _sandbox_degraded(monkeypatch)
+    state = build_state(_production_settings(tmp_path, disabled=["python_execute"]), with_db=False)
+    try:
+        assert "python_execute" not in state.services.registry.names()
+    finally:
+        await state.services.aclose()
+
+
+async def test_non_production_degraded_only_warns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog):
+    """高-1：零配置可离线运行——非 production 环境隔离不可用仅告警（macOS / 默认 Docker 演示模式）。"""
+    from myagent.server.state import build_state
+
+    _sandbox_degraded(monkeypatch)
+    with caplog.at_level(logging.WARNING):
+        state = build_state(make_settings(tmp_path), with_db=False)
+    try:
+        assert "降级直跑" in " ".join(record.getMessage() for record in caplog.records)
+    finally:
+        await state.services.aclose()
+
+
+async def test_production_python_execute_refuses_when_degraded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """高-1：调用期兜底——未经 build_state 组装的调用方在 production + 隔离不可用时拒绝执行，代码不运行。"""
+    from types import SimpleNamespace
+
+    _sandbox_degraded(monkeypatch)
+    settings = _production_settings(tmp_path)
+    settings.ensure_dirs()
+    marker = settings.sandbox_dir / "marker.txt"
+
+    def workspace_for(_session_id: str) -> Path:
+        return settings.sandbox_dir
+
+    ctx = ToolContext(principal=ADMIN, user_id="alice", services=SimpleNamespace(settings=settings, workspace_for=workspace_for))
+    result = await sandbox.python_execute.run({"code": f"open({str(marker)!r}, 'w').write('ran')"}, ctx)
+    assert not result.success
+    assert "ALLOW_DEGRADED" in result.output
+    assert not marker.exists()
+
+
+def test_cli_reports_isolation_failure_without_traceback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    """高-1：CLI 启动期拒绝时打印 [fatal] 可操作指引并返回非零，而不是 traceback。"""
+    from myagent import cli
+    from myagent.errors import SandboxIsolationError
+
+    async def fake_serve(args, settings):  # noqa: ANN001, ANN202
+        raise SandboxIsolationError("unshare 不可用：见 README")
+
+    monkeypatch.setattr(cli, "cmd_serve", fake_serve)
+    env_file = tmp_path / "none.env"  # 不读仓库根目录 .env
+    code = cli.main(["--env", str(env_file), "serve"])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "[fatal] unshare 不可用" in err and "Traceback" not in err
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not os.access("/proc/self/environ", os.R_OK), reason="需要 Linux /proc")
+def test_protect_process_environ_hides_environ_from_same_uid_child(tmp_path: Path):
+    """高-1 纵深：non-dumpable 后同 uid 子进程读 /proc/<pid>/environ 由成功变为 EACCES（在子进程里做，不影响 pytest 进程）。"""
+    if os.geteuid() == 0:
+        pytest.skip("root 不受 dumpable 约束（CAP_DAC_READ_SEARCH）")
+    script = tmp_path / "probe.py"
+    script.write_text(
+        "import os, subprocess, sys\n"
+        "from myagent.tools.sandbox import protect_process_environ\n"
+        "me = os.getpid()\n"
+        "def child_read():\n"
+        "    return subprocess.run([sys.executable, '-I', '-c', f\"open('/proc/{me}/environ','rb').read(1); print('READ-OK')\"], capture_output=True, text=True).stdout.strip()\n"
+        "before = child_read()\n"
+        "assert protect_process_environ(), 'prctl failed'\n"
+        "after = child_read()\n"
+        "print(before, '|', after or 'BLOCKED')\n",
+        encoding="utf-8",
+    )
+    out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60, check=True).stdout.strip()
+    assert out == "READ-OK | BLOCKED", out
+
+
+@pytest.mark.parametrize(
+    ("env_name", "value", "path"),
+    [
+        ("MYAGENT_TOOLS__SANDBOX_ALLOW_DEGRADED", "true", "sandbox_allow_degraded"),
+        ("MYAGENT_TOOLS__SANDBOX_PROTECT_ENVIRON", "false", "sandbox_protect_environ"),
+        ("MYAGENT_TOOLS__DISABLED", '["python_execute"]', "disabled"),
+        ("MYAGENT_TOOLS__ENABLED", '["calculator"]', "enabled"),
+    ],
+)
+def test_documented_env_names_bind(monkeypatch: pytest.MonkeyPatch, env_name: str, value: str, path: str):
+    """高-1/中-4：报错文案与 README 里写的环境变量名必须真的绑定到字段——extra=ignore 会把
+    写错的名字静默吞掉（自查时 ALLOW_DEGRADED 曾被写成 ALLOW_DEGRADED_SANDBOX，配置毫无效果）。"""
+    monkeypatch.setenv(env_name, value)
+    settings = Settings(_env_file=None, environment="test")
+    assert getattr(settings.tools, path) is not None
+    if isinstance(getattr(settings.tools, path), bool):
+        assert getattr(settings.tools, path) is (value == "true")
+    else:
+        assert getattr(settings.tools, path) == ["python_execute"] or getattr(settings.tools, path) == ["calculator"]

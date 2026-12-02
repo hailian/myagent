@@ -227,6 +227,16 @@ class ToolsSettings(BaseModel):
     # 其他目录）对沙箱代码不可见。auto=自检通过则启用，失败降级为仅网络隔离并告警；
     # on=强制，自检失败即报错；off=仅网络隔离。
     sandbox_isolate_fs: Literal["auto", "on", "off"] = "auto"
+    # 沙箱降级策略（全库核对七 高-1）：Docker 默认 seccomp/AppArmor、禁用非特权 user namespace
+    # 的主机上 unshare 不可用，auto 静默降级为"无隔离直跑"——实测模型代码可读 API 进程环境
+    # 变量（含 LLM key）、看到全部数据库并直连外网，而 python_execute 是 WRITE 级默认免审批。
+    # production 下隔离不可用即拒绝启动/拒绝执行（fail-closed）；true = 显式接受降级（仅告警）。
+    # 非 production 始终允许降级（零配置可离线运行；macOS 本就没有 unshare）。
+    sandbox_allow_degraded: bool = False
+    # 纵深（全库核对七 高-1）：production 启动时把 API 进程设为 non-dumpable（prctl
+    # PR_SET_DUMPABLE=0）——即使沙箱降级直跑，同 uid 的沙箱代码也读不到 /proc/<pid>/environ
+    #（含 LLM key）。副作用：同用户调试器/py-spy 无法 attach；需要时置 false。
+    sandbox_protect_environ: bool = True
     # 会话工作区总量配额（全库核对四 中-15）：python_execute 每次执行前统计工作区
     # 总字节数，超过配额即拒绝执行（fail-closed，提示清理）。已知残余（如实声明）：
     # RLIMIT_FSIZE 只限单文件，配额检查在运行**前**——单次执行内敌意代码仍可写满
