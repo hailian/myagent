@@ -266,8 +266,9 @@ export function EvalsView() {
               </thead>
               <tbody>
                 {report.results.map((row) => {
+                  // 与后端 failed_metric_names 同款：llm_judge 条目无 pass 键（通过与否已联动 row.passed），不计为失败指标
                   const failedMetrics = Object.entries(row.scores)
-                    .filter(([, v]) => !v.pass)
+                    .filter(([, v]) => v !== null && typeof v === "object" && "pass" in v && !(v as { pass?: boolean }).pass)
                     .map(([k]) => k);
                   return (
                     <tr key={row.case_id}>

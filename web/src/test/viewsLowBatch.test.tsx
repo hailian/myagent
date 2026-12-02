@@ -190,3 +190,45 @@ describe("EvalsView 禁存储（SecurityError）", () => {
     expect(document.querySelector(".banner-error")).toBeNull();
   });
 });
+
+// ───────────────────────── EvalsView：llm_judge 不计为失败指标（第七轮 低项） ─────────────────────────
+describe("EvalsView 失败指标列", () => {
+  it("llm_judge 条目（无 pass 键）不计为失败指标；确定性断言失败照常显示", async () => {
+    const report: EvalReport = {
+      ...goodReport,
+      cases: 2,
+      passed: 1,
+      pass_rate: 0.5,
+      results: [
+        {
+          case_id: "c_pass",
+          passed: true,
+          scores: { accuracy: { pass: true }, llm_judge: { score: 0.9, rationale: "好" } },
+          output: "ok",
+          tool_calls: [],
+          latency_ms: 12,
+        },
+        {
+          case_id: "c_fail",
+          passed: false,
+          scores: { accuracy: { pass: false }, llm_judge: { score: 0.2, rationale: "差" } },
+          output: "bad",
+          tool_calls: [],
+          latency_ms: 12,
+        },
+      ],
+    };
+    localStorage.setItem(REPORT_KEY, JSON.stringify(report));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => json({ runs: [] })),
+    );
+    render(<EvalsView />);
+    await screen.findByText(/报告 · smoke/);
+    const passRow = screen.getByText("c_pass").closest("tr") as HTMLElement;
+    const failRow = screen.getByText("c_fail").closest("tr") as HTMLElement;
+    expect(passRow.querySelectorAll("td")[2].textContent).toBe("—");
+    expect(failRow.querySelectorAll("td")[2].textContent).toBe("accuracy");
+    expect(screen.queryByText(/llm_judge/)).toBeNull();
+  });
+});

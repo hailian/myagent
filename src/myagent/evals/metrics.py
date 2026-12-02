@@ -159,17 +159,25 @@ class LLMJudge:
         return {"score": None, "rationale": "judge returned no score"}
 
 
+def failed_metric_names(scores: dict[str, Any]) -> list[str]:
+    """一条用例里**确定性断言**失败的指标名。
+
+    llm_judge 条目是 ``{"score", "rationale"}``——无 ``pass`` 键（是否通过由 runner 按阈值联动
+    ``result.passed``），不参与失败计数（在线验证实测：0.7~0.9 达标的 judge 全被误计进
+    metric_failures）。CLI 与控制台复用同一判定（全库核对七 低项：后端 aggregate 已修，CLI
+    ``cmd_eval`` 与 EvalsView 的同款表达式 ``!v.get("pass")`` 没跟上——开启 LLM 评审后通过的
+    用例也显示"失败项: llm_judge"）。
+    """
+    return [name for name, entry in scores.items() if isinstance(entry, dict) and "pass" in entry and not entry["pass"]]
+
+
 def aggregate(results: list[CaseResult], *, dataset: str = "", agent: str = "", started: float = 0.0) -> dict[str, Any]:
     total = len(results)
     passed = sum(1 for result in results if result.passed)
     metric_failures: dict[str, int] = {}
     for result in results:
-        for name, entry in result.scores.items():
-            # llm_judge 条目是 {"score", "rationale"}——无 "pass" 键（是否通过由
-            # runner 按阈值联动 result.passed），不参与确定性断言的失败计数
-            # （在线验证实测：0.7~0.9 达标的 judge 全被误计进 metric_failures）。
-            if "pass" in entry and not entry["pass"]:
-                metric_failures[name] = metric_failures.get(name, 0) + 1
+        for name in failed_metric_names(result.scores):
+            metric_failures[name] = metric_failures.get(name, 0) + 1
     judge_scores = [
         entry["score"]
         for result in results
@@ -234,4 +242,4 @@ def compare_reports(current: dict[str, Any], baseline: dict[str, Any]) -> dict[s
     }
 
 
-__all__ = ["CaseResult", "LLMJudge", "aggregate", "compare_reports", "score_case"]
+__all__ = ["CaseResult", "LLMJudge", "aggregate", "compare_reports", "failed_metric_names", "score_case"]

@@ -232,7 +232,7 @@ async def cmd_audit_purge(args: argparse.Namespace, settings: Settings) -> int:
 
 async def cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
     from .evals.dataset import EvalDataset
-    from .evals.metrics import LLMJudge
+    from .evals.metrics import LLMJudge, failed_metric_names
     from .evals.runner import EvalRunner
     from .security.permissions import Principal
     from .utils import resolve_asset
@@ -249,7 +249,7 @@ async def cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
     print(f"平均延迟 {report['avg_latency_ms']}ms | 总成本 ${report['total_cost_usd']:.4f}")
     for result in report["results"]:
         mark = "✓" if result["passed"] else "✗"
-        failed = [k for k, v in result["scores"].items() if not v.get("pass")]
+        failed = failed_metric_names(result["scores"])  # judge 条目无 pass 键，不计为失败项
         print(f"  {mark} {result['case_id']}" + (f"  失败项: {', '.join(failed)}" if failed else ""))
     if args.output:
         Path(args.output).write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

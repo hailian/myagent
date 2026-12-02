@@ -1134,3 +1134,54 @@ async def test_plan_step_iteration_cap_is_labeled_not_raw_tool_output(settings):
     assert first.startswith("(步骤在 1 次工具迭代内未完成，已截断"), first
     assert "已发货" in first, "最后一次工具输出仍附在截断说明之后供综合参考"
     assert run.plan[1]["result"] == "步骤2结果：环比增长 12%。"
+
+
+# ───────────────────────── 低：llm_judge 条目不再被 CLI 计为失败指标 ─────────────────────────
+
+
+async def test_cli_eval_does_not_count_judge_as_failed_metric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    """低：后端 aggregate 已修（a68b488），但 CLI cmd_eval 的同款表达式 `not v.get("pass")` 没跟上——
+    开启 LLM 评审后通过的用例也显示"失败项: llm_judge"。"""
+    from myagent import cli
+    from myagent.evals.runner import EvalRunner
+
+    report = {
+        "dataset": "smoke",
+        "agent": "general",
+        "passed": 1,
+        "cases": 2,
+        "pass_rate": 0.5,
+        "avg_latency_ms": 1,
+        "total_cost_usd": 0.0,
+        "results": [
+            {"case_id": "c_pass", "passed": True, "scores": {"accuracy": {"pass": True}, "llm_judge": {"score": 0.9, "rationale": "好"}}},
+            {"case_id": "c_fail", "passed": False, "scores": {"accuracy": {"pass": False}, "llm_judge": {"score": 0.2, "rationale": "差"}}},
+        ],
+    }
+
+    async def fake_run(self, dataset, **kwargs):  # noqa: ANN001, ANN202
+        return report
+
+    monkeypatch.setattr(EvalRunner, "run", fake_run)
+
+    async def aclose():
+        return None
+
+    stub = SimpleNamespace(
+        services=SimpleNamespace(router=SimpleNamespace(llm=lambda *_a, **_k: None), aclose=aclose), runner=None
+    )
+    monkeypatch.setattr(cli, "_build_state", lambda _settings: stub)
+    code = await cli.cmd_eval(
+        argparse.Namespace(dataset="datasets/smoke.json", judge=False, agent="general", tags=None, output=None), make_settings(tmp_path)
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    pass_line = next(line for line in out.splitlines() if "c_pass" in line)
+    fail_line = next(line for line in out.splitlines() if "c_fail" in line)
+    assert "失败项" not in pass_line, pass_line
+    assert "失败项: accuracy" in fail_line and "llm_judge" not in fail_line, fail_line
+    # 后端同款判定（aggregate 也走它）
+    from myagent.evals.metrics import failed_metric_names
+
+    assert failed_metric_names({"accuracy": {"pass": True}, "llm_judge": {"score": 0.9, "rationale": "好"}}) == []
+    assert failed_metric_names({"accuracy": {"pass": False}, "llm_judge": {"score": 0.2}}) == ["accuracy"]

@@ -113,7 +113,7 @@ export interface EvalReport {
   results: {
     case_id: string;
     passed: boolean;
-    scores: Record<string, { pass: boolean; [k: string]: unknown }>;
+    scores: Record<string, { pass?: boolean; [k: string]: unknown }>;  // llm_judge 条目无 pass 键
     output: string;
     tool_calls: string[];
     latency_ms: number;
