@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import contextlib
+import errno
 import ipaddress
 import json
 import math
@@ -424,6 +424,14 @@ def resolve_in_sandbox(root: Path, path: str) -> Path:
     return candidate
 
 
+def _fd_real_path(fd: int) -> str | None:
+    """fd 实际打开对象的真实路径（Linux ``/proc/self/fd``）；无 /proc 的平台返回 None。"""
+    try:
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def _open_verified(target: Path, root: Path, *, flags: int) -> int:
     """open 后按 fd 的真实路径复核包含性（全库核对六 中-17）。
 
@@ -432,12 +440,23 @@ def _open_verified(target: Path, root: Path, *, flags: int) -> int:
     符号链接（实测 4000 次并发换链读到 20 次 /etc/hostname）。fd 一旦打开，
     ``/proc/self/fd/N`` 指向的就是**实际打开的对象**——打开后再复核即可闭合
     竞态（open 之后路径再被换链也只影响名字，不影响已打开的 inode）。
-    Linux 专属（/proc）；其他平台退化为主机行为（沙箱本身也依赖 unshare）。
+    无 ``/proc`` 的平台（macOS 等）：复核跳过，resolve 阶段的检查仍生效——
+    质量复查修正：初版在此平台会因 realpath 取不到而把**所有**文件访问判成越界。
+    ``O_NOFOLLOW``（质量复查）：末段分量是符号链接时直接 ELOOP，写路径不会先在
+    链接目标处创建出空文件再被拒绝。
     """
-    fd = os.open(target, flags)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    root_real = os.path.realpath(root)
     try:
-        real = os.path.realpath(f"/proc/self/fd/{fd}")
-        root_real = os.path.realpath(root)
+        fd = os.open(target, flags | nofollow)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"path '{target}' escapes the sandbox directory") from exc
+        raise
+    try:
+        real = _fd_real_path(fd)
+        if real is None:
+            return fd  # 非 Linux：无法复核（resolve 阶段检查已过）
         if real != root_real and not Path(real).is_relative_to(root_real):
             raise PermissionError(f"path '{target}' escapes the sandbox directory")
         return fd
@@ -469,12 +488,13 @@ def read_file(path: str, ctx: ToolContext = None) -> str:  # type: ignore[assign
             raise FileNotFoundError(f"'{path}' does not exist")
         if st.st_size > 200_000:
             raise ValueError(f"'{path}' is larger than 200KB; read it in chunks or summarise it with python_execute")
-        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
-            return truncate_text(handle.read(), 60_000)
+        handle = os.fdopen(fd, "r", encoding="utf-8", errors="replace")
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        os.close(fd)
         raise
+    fd = -1  # 所有权已移交文件对象：之后的关闭由 with 负责，不再二次 close（fd 号可能已被复用）
+    with handle:
+        return truncate_text(handle.read(), 60_000)
 
 
 @tool(risk_level=RiskLevel.WRITE, category="files", annotations=ToolAnnotations(idempotent_hint=True))
@@ -487,12 +507,13 @@ def write_file(path: str, content: str, ctx: ToolContext = None) -> str:  # type
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = _open_verified(target, root, flags=os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        os.close(fd)
         raise
+    fd = -1  # 所有权移交文件对象
+    with handle:
+        handle.write(content)
     return f"wrote {len(content)} chars to {path}"
 
 
@@ -503,11 +524,21 @@ def list_dir(path: str = ".", ctx: ToolContext = None) -> str:  # type: ignore[a
     target = resolve_in_sandbox(root, path)
     fd = _open_verified(target, root, flags=os.O_RDONLY | os.O_DIRECTORY)
     try:
-        names = sorted(os.listdir(fd))
-        if not names:
+        # 经 dir_fd 取每个条目的类型（相对已打开的目录 fd 解析，不受期间换链影响）；
+        # 断链的符号链接既非目录也非普通文件——与原 Path.is_dir()/is_file() 口径一致
+        entries: list[tuple[str, bool, bool]] = []  # (name, is_file, is_dir)
+        for name in os.listdir(fd):
+            try:
+                mode = os.stat(name, dir_fd=fd).st_mode
+            except OSError:
+                entries.append((name, False, False))
+                continue
+            entries.append((name, stat.S_ISREG(mode), stat.S_ISDIR(mode)))
+        # 先排序再截断（质量复查）：与原实现一致——目录优先、各自按名，再取前 500
+        entries.sort(key=lambda entry: (entry[1], entry[0]))
+        if not entries:
             return "(empty)"
-        entries = sorted(((name, (target / name).is_file()) for name in names[:500]), key=lambda item: (item[1], item[0]))
-        return "\n".join(f"{'-' if is_file else 'd'} {name}" for name, is_file in entries)
+        return "\n".join(f"{'d' if is_dir else '-'} {name}" for name, is_file, is_dir in entries[:500])
     finally:
         os.close(fd)
 

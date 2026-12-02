@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from types import SimpleNamespace
 
 import httpx2
@@ -453,6 +454,84 @@ async def test_read_file_toctou_race_closed(tmp_path):
         stop.set()
         t.join(timeout=2)
     assert leaked == 0, f"TOCTOU 竞态读到宿主文件 {leaked} 次"
+
+
+class _WsServices:
+    def __init__(self, ws):
+        self.ws = ws
+
+    def workspace_for(self, session_id):
+        return self.ws
+
+
+def _file_ctx(ws):
+    from myagent.core.tools.base import ToolContext
+
+    return ToolContext(principal=Principal.from_roles("editor", ["editor"]), user_id="editor", session_id="s", services=_WsServices(ws))
+
+
+async def test_file_tools_fall_back_when_proc_unavailable(tmp_path, monkeypatch):
+    """质量复查：无 /proc/self/fd 的平台（macOS 等）复核跳过——文件工具照常可用，
+    resolve 阶段的越界检查仍生效。初版用 realpath 取 fd 真实路径，取不到时原样返回
+    路径而被判成越界（读码结论：非 Linux 上全部文件工具会失效）。"""
+    from myagent.tools import builtin
+
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "ws" / "a.txt").write_text("hello", encoding="utf-8")
+    ctx = _file_ctx(tmp_path / "ws")
+    real_readlink = os.readlink
+
+    def no_proc_fd(path, *args, **kwargs):  # 模拟无 /proc/self/fd 的平台
+        if str(path).startswith("/proc/self/fd/"):
+            raise FileNotFoundError(path)
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", no_proc_fd)
+    assert (await builtin.read_file.run({"path": "a.txt"}, ctx)).output == "hello"
+    r = await builtin.write_file.run({"path": "b/c.txt", "content": "x"}, ctx)
+    assert r.success and (tmp_path / "ws" / "b" / "c.txt").read_text() == "x"
+    (tmp_path / "ws" / "escape").symlink_to("/etc/hostname")
+    r = await builtin.read_file.run({"path": "escape"}, ctx)
+    assert not r.success and "escapes" in r.output  # resolve 阶段已拦
+
+
+async def test_write_file_no_follow_on_raced_symlink(tmp_path, monkeypatch):
+    """质量复查：写路径带 O_NOFOLLOW——末段在 resolve 之后被换成符号链接时直接拒绝，
+    不会先在链接目标处创建出文件再被 fd 复核拦下。"""
+    from myagent.tools import builtin
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside-target.txt"
+    link = ws / "victim"
+    link.symlink_to(outside)
+    ctx = _file_ctx(ws)
+    # 模拟竞态：resolve 阶段看到的还是普通路径（原样返回），open 时已是符号链接
+    monkeypatch.setattr(builtin, "resolve_in_sandbox", lambda root, path: link)
+    r = await builtin.write_file.run({"path": "victim", "content": "pwned"}, ctx)
+    assert not r.success and "escapes" in r.output, r.output
+    assert not outside.exists(), "O_NOFOLLOW 缺失时会先在链接目标处创建空文件"
+    assert not link.exists()  # 符号链接本身未被当成普通文件覆写（悬空链接仍悬空）
+
+
+async def test_list_dir_matches_legacy_ordering(tmp_path):
+    """质量复查：list_dir 与原实现口径一致——目录优先、各自按名排序，**先排序再截断**。"""
+    from myagent.tools import builtin
+
+    ws = tmp_path / "ws"
+    (ws / "zdir").mkdir(parents=True)
+    (ws / "adir").mkdir()
+    for i in range(520):
+        (ws / f"f{i:03d}").write_text("x")
+    (ws / "broken").symlink_to(ws / "nope")
+    ctx = _file_ctx(ws)
+    out = (await builtin.list_dir.run({"path": "."}, ctx)).output
+    rows = out.split("\n")
+    assert len(rows) == 500
+    # 非普通文件（目录、悬空链接）排在前面各自按名，普通文件随后——与原 key=(is_file, name) 一致
+    assert rows[:4] == ["d adir", "- broken", "d zdir", "- f000"]
+    assert rows[-1] == "- f496"  # 截断发生在排序之后（523 条取前 500）
+    assert all(r.startswith("- f") for r in rows[3:])
 
 
 # ───────────────────────── 中-18：DOCX 解压放大上限 ─────────────────────────
