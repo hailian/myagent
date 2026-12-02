@@ -166,6 +166,28 @@ def _sse_frame(event) -> str:  # AgentEvent
     return event.sse_frame()
 
 
+# 知识库单文件上传上限
+MAX_UPLOAD_BYTES = 20_000_000
+
+
+async def _read_upload_bounded(file: UploadFile, *, limit: int = MAX_UPLOAD_BYTES) -> bytes:
+    """有界读取上传文件（全库核对七 中-3）。
+
+    原实现 ``await file.read()`` 先把整个文件物化进内存、再比较上限——持 kb:write 的
+    请求体多大内存就涨多大（实测流式上传 120MB：返回 413，但服务进程 VmHWM 105→228MB，
+    拒绝发生在物化之后）。Starlette 在 multipart 解析阶段已把文件落到 spool 临时文件并
+    记录 ``size``：先按 size 拒绝，再按 ``limit + 1`` 有界读取兜底（size 缺失或与实际
+    不符时最多也只物化上限 + 1 字节）。
+    """
+    too_large = f"file too large ({limit // 1_000_000}MB limit)"
+    if file.size is not None and file.size > limit:
+        raise AppError(too_large, status_code=413)
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise AppError(too_large, status_code=413)
+    return data
+
+
 @chat_router.post("/chat")
 async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     """Stream one agent turn as Server-Sent Events.
@@ -532,9 +554,7 @@ async def ingest_file(
     replace_existing: bool = Form(True),
 ):
     require(principal, "kb:write")
-    data = await file.read()
-    if len(data) > 20_000_000:
-        raise AppError("file too large (20MB limit)", status_code=413)
+    data = await _read_upload_bounded(file)
     document = await state.services.knowledge.ingest_bytes(
         data,
         file.filename or "upload.txt",

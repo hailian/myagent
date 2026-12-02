@@ -538,3 +538,67 @@ def test_conversation_context_key_tracks_protocol_only():
     assert conversation_context_key(base + [tool_message("call_1", "结果")]) != conversation_context_key(
         base + [tool_message("call_2", "结果")]
     )
+
+
+# ───────────────────────── 中-3：上传先比上限再读取（有界物化）─────────────────────────
+
+
+async def test_upload_size_checked_before_read():
+    """中-3：超限上传按 Starlette 已知的 size 直接 413（零读取）；size 未知时也最多读上限 + 1 字节。"""
+    import io
+
+    from starlette.datastructures import UploadFile
+
+    from myagent.errors import AppError
+    from myagent.server import routers
+
+    read_sizes: list[int] = []
+
+    class TrackingUpload(UploadFile):
+        async def read(self, size: int = -1) -> bytes:
+            read_sizes.append(size)
+            return await super().read(size)
+
+    limit = routers.MAX_UPLOAD_BYTES
+    big = TrackingUpload(file=io.BytesIO(b"x" * (limit + 1)), size=limit + 1)
+    with pytest.raises(AppError) as exc:
+        await routers._read_upload_bounded(big)
+    assert exc.value.status_code == 413 and read_sizes == [], "按 size 拒绝，不得先物化"
+
+    unknown = TrackingUpload(file=io.BytesIO(b"x" * (limit + 1)), size=None)
+    with pytest.raises(AppError) as exc2:
+        await routers._read_upload_bounded(unknown)
+    assert exc2.value.status_code == 413 and read_sizes == [limit + 1], "size 缺失时按 limit+1 有界读取"
+
+    small = TrackingUpload(file=io.BytesIO(b"hello"), size=5)
+    assert await routers._read_upload_bounded(small) == b"hello"
+
+
+async def test_upload_oversized_request_never_read_in_full(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """中-3（真实 uvicorn）：25MB 超限上传——原实现 `await file.read()` 整文件物化后才 413（实测 120MB
+    上传 VmHWM +123MB）；现在路由对 UploadFile.read 的请求量不得超过上限 + 1。"""
+    from fastapi.datastructures import UploadFile  # 路由拿到的是 FastAPI 子类（自带 read 覆写）
+
+    from tests.test_api import EDITOR_KEY, _live_server
+    from tests.test_api import make_settings as api_settings
+
+    requested: list[int] = []
+    original_read = UploadFile.read
+
+    async def tracking_read(self, size: int = -1) -> bytes:
+        requested.append(size)
+        return await original_read(self, size)
+
+    monkeypatch.setattr(UploadFile, "read", tracking_read)
+    async with _live_server(api_settings(tmp_path)) as (http, state):
+        from myagent.server.routers import MAX_UPLOAD_BYTES
+
+        payload = b"x" * (25 * 1024 * 1024)
+        response = await http.post(
+            "/api/v1/kb/ingest/file",
+            headers={"X-API-Key": EDITOR_KEY},
+            data={"kb": "support"},
+            files={"file": ("big.md", payload, "text/markdown")},
+        )
+        assert response.status_code == 413, response.text
+        assert max(requested, default=0) <= MAX_UPLOAD_BYTES + 1, requested  # 修复后按 size 拒绝：零读取；旧码 read(-1) 全量物化
