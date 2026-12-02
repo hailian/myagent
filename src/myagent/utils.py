@@ -25,6 +25,7 @@ _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"', re.DOTALL)
 _CONTROL_RE = re.compile(r"[\x00-\x1f]")
 JSON_OPENERS = ("{", "[")
+_UNSET = object()  # extract_json 的哨兵：首个可解析值本身可能是 None/False
 
 
 def new_id(prefix: str = "") -> str:
@@ -166,7 +167,9 @@ def extract_json(text: str) -> Any | None:
     """Extract the first parseable JSON value from ``text``.
 
     Handles raw JSON, fenced ```json blocks and JSON surrounded by prose, and
-    falls back to light repair before giving up.
+    falls back to light repair before giving up. 多候选时 **dict 优先**（全库核对六
+    低项）：弱模型输出以编号列表开头（"[1] see {…}"）时，原先取首个可解析值返回
+    list，真正的 JSON 对象被丢掉——调用方（计划/决策解析）要的是 dict。
     """
     if not text:
         return None
@@ -175,12 +178,13 @@ def extract_json(text: str) -> Any | None:
         return json.loads(stripped)
     except json.JSONDecodeError:
         pass
+    first_value: Any = _UNSET
     pos = 0
     while True:
         starts = [stripped.find(op, pos) for op in JSON_OPENERS]
         starts = [s for s in starts if s >= 0]
         if not starts:
-            return None
+            return None if first_value is _UNSET else first_value
         start = min(starts)
         candidate = _scan_balanced(stripped, start)
         if candidate is None:
@@ -188,9 +192,14 @@ def extract_json(text: str) -> Any | None:
             continue
         for attempt in (candidate, _repair_json(candidate)):
             try:
-                return json.loads(attempt)
+                value = json.loads(attempt)
             except json.JSONDecodeError:
                 continue
+            if isinstance(value, dict):
+                return value
+            if first_value is _UNSET:
+                first_value = value
+            break
         pos = start + 1
 
 

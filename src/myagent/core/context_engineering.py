@@ -102,11 +102,18 @@ def split_history(
     while boundary > 0 and messages[boundary].role is Role.TOOL:
         boundary -= 1
     kept = messages[boundary:]
-    while kept and count_tokens(kept) > history_budget_tokens:
+    # 逐消息计数 + 运行总和（全库核对六 低项）：原循环每丢一条就对整个 kept 窗口
+    # 重新 count_tokens——长历史 O(n²) 次 tiktoken 编码全在事件循环上（2000 条
+    # 窗口实测 350ms/次 build）。count_tokens 是逐消息可加的，总和非变。
+    counts = [count_tokens([message]) for message in kept]
+    total = sum(counts)
+    index = 0
+    while kept and total > history_budget_tokens:
         # Drop from the front, again respecting tool pairs.
-        drop = 1
-        if kept[0].is_tool_call_request:
-            drop = 2  # request + (any) reply chunk
+        drop = 2 if kept[0].is_tool_call_request else 1
+        drop = min(drop, len(kept))
+        total -= sum(counts[index : index + drop])
+        index += drop
         kept = kept[drop:]
         boundary += drop
     window.kept = kept

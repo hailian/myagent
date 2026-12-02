@@ -65,6 +65,8 @@
 
 - **LLM 层杂项五处**（低，一并提交）：①`BaseLLM(capabilities=set())` 经 `or {"tools"}` 被静默变成支持工具——显式声明"无能力"的模型照发工具 schema；现尊重显式空集，缺省不变。②`StreamAccumulator` 的 usage "首帧即锁定"——逐帧累计回报的兼容层（Ollama/vLLM）只记到部分值（实测 10/3 记成 10/1）；改 last-wins，与 `loops.call_model` 同口径。③路由 cost 策略：显式定价（含全 0 的免费模型）被 `pricing.known`（快照命中与否）挡在档位参考价之后，免费模型被判贵（实测 0.002050 vs 付费小档 0.000307）；现在显式定价优先。④`routing.{tier}_model` 配置绕过能力过滤——`needs_vision` 的请求被路由到配置的无视觉模型；现在配置模型不在 capable 集合时回退档位内候选。⑤complexity 策略目标档位无可用模型时，reason 仍写目标档位误导归因；现如实标注"无可用模型，回退首选"。⑥`OTelBridge(endpoint=…)` 在未装 OTLP exporter 时照样 `available=True`——tracer 无 processor，span 静默丢弃且无告警；现保持不可用并 WARNING 指引安装。回归测试：空 capabilities 生效、last-frame usage、OTel 不可用路径（装了 exporter 的环境跳过）。
 
+- **utils 边界两处**（低，一并提交）：①`extract_json` 取首个可解析值——弱模型输出以编号列表开头（`'[1] see {…}'`）时返回 list，真正的 JSON 对象被丢掉（计划/决策解析要的是 dict）；改为多候选时 **dict 优先**（只有 list 时行为不变，既有测试口径不受影响）。②`split_history` 的逐条丢弃循环每丢一条就对整个 kept 窗口重新 `count_tokens`——长历史 O(n²) 次 tiktoken 编码全在事件循环上（2000 条窗口实测单次 build 350ms）；改为逐消息计数 + 运行总和，语义等价（工具对不拆散、窗口入预算）。回归测试：list 前缀不再遮蔽 dict、纯 list 行为不变；split_history 等价性断言（预算内/无孤立请求/总数守恒）。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。

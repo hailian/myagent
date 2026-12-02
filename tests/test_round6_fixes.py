@@ -16,7 +16,7 @@ from myagent.core.llm.base import ChatParams, StreamAccumulator
 from myagent.core.llm.fake import turn
 from myagent.core.llm.openai_compat import OpenAICompatLLM
 from myagent.core.runtime.runner import RunStatus
-from myagent.core.types import Message, Role, user_message
+from myagent.core.types import Message, Role, ToolCall, tool_message, user_message
 from myagent.errors import LLMError
 from myagent.security.permissions import Principal
 
@@ -1154,9 +1154,7 @@ async def test_null_delta_frame_is_skipped():
 
 def test_capabilities_empty_set_respected():
     """低项：capabilities=set() 不再被 `or {"tools"}` 静默变成支持工具。"""
-    from myagent.core.llm.base import BaseLLM
-
-    from myagent.core.llm.base import LLMChunk
+    from myagent.core.llm.base import BaseLLM, LLMChunk
 
     class _Minimal(BaseLLM):
         async def stream(self, messages, params=None):
@@ -1251,3 +1249,34 @@ def test_net_only_mode_kills_setsid_orphans(tmp_path):
     assert result["exit_code"] == 0
     time.sleep(1.0)
     assert marker_pids() == [], f"setsid 孤儿应被补杀：{marker_pids()}"
+
+
+# ───────────────────────── 低：utils 边界（extract_json / split_history） ─────────────────────────
+
+
+def test_extract_json_prefers_dict_over_leading_list():
+    """低项：以编号列表开头的弱模型输出不再丢掉真正的 JSON 对象。"""
+    from myagent.utils import extract_json
+
+    assert extract_json('[1] see {"a": 1}') == {"a": 1}
+    assert extract_json('前置说明 [1, 2, 3] 后置说明') == [1, 2, 3]  # 只有 list：行为不变
+    assert extract_json('{"x": 1}') == {"x": 1}
+
+
+def test_split_history_equivalent_and_bounded():
+    """低项：split_history 前缀计数改写与原语义等价（工具对不拆散、窗口入预算）。"""
+    from myagent.core.context_engineering import count_tokens, split_history
+    from myagent.core.types import Message, Role, user_message
+
+    messages: list[Message] = []
+    for i in range(40):
+        messages.append(user_message(f"第 {i} 轮问题，" + "内容" * 30))
+        messages.append(
+            Message(role=Role.ASSISTANT, content="", tool_calls=[ToolCall(id=f"c{i}", name="get_order", arguments={})])
+        )
+        messages.append(tool_message(f"c{i}", f"结果 {i}：" + "数据" * 40))
+        messages.append(Message(role=Role.ASSISTANT, content=f"回答 {i}，" + "说明" * 30))
+    window = split_history(messages, keep_last=8, history_budget_tokens=600)
+    assert window.kept and count_tokens(window.kept) <= 600
+    assert not window.kept[0].is_tool_call_request, "窗口首条不得是孤立的工具请求"
+    assert len(window.summarized) + len(window.kept) == len(messages)
