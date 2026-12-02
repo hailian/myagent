@@ -1476,3 +1476,34 @@ def test_jwt_subject_over_128_is_rejected_at_auth(tmp_path: Path):
     )
     principal = Authenticator(settings.auth).authenticate({"authorization": f"Bearer {short}"})
     assert principal.subject == "user-ok"
+
+
+# ───────────────────────── 低：启动收口补终态事件 ─────────────────────────
+
+
+async def test_reconciled_orphan_run_gets_a_terminal_event(tmp_path: Path):
+    """低：启动收口原先只改 status——被收口的 run 在 GET /runs/{id}/events 里永远没有
+    run.failed 帧，按重放判断结束的消费方（SSE 断线重连、评测回放）会一直等。"""
+    from myagent.core.runtime.runner import RunRecord
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+
+    settings = make_settings(tmp_path)
+    settings.database_url = f"sqlite+aiosqlite:///{tmp_path / 'reconcile.db'}"
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    session = await store.create_session("alice", "general")
+    from myagent.core.events import AgentEvent
+
+    await store.create_run(RunRecord(id="run-orphan", session_id=session.id, agent="general"))
+    started = AgentEvent(type="run.started", seq=1, run_id="run-orphan", agent="general", data={})
+    await store.update_run(RunRecord(id="run-orphan", session_id=session.id, agent="general", events=[started]))
+    assert await store.reconcile_orphan_runs() == 1
+    stored = await store.get_run("run-orphan")
+    assert stored is not None
+    terminal = [event for event in stored.events if event.type == "run.failed"]
+    assert len(terminal) == 1 and terminal[0].seq == 2, [(e.type, e.seq) for e in stored.events]
+    assert "restart" in (terminal[0].data.get("error") or "")
+    # 幂等：再跑一遍不再收口任何 run
+    assert await store.reconcile_orphan_runs() == 0
+    await engine.dispose()

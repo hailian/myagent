@@ -289,15 +289,43 @@ class DatabaseStore(SessionStore):
         持久化，decide_approval 可在新进程里恢复——重启就 failed 等于静默
         取消人工决策（live-approval-259 复盘）；卡死的停车可显式取消。
         """
-        stmt = (
-            update(RunRow)
-            .where(RunRow.status == RunStatus.RUNNING.value)
-            .values(status=RunStatus.FAILED.value, error="interrupted by server restart", finished_at=time.time())
-        )
         async with self.factory() as session:
-            result = await session.execute(stmt)
+            rows = (
+                (await session.execute(select(RunRow.id, RunRow.agent).where(RunRow.status == RunStatus.RUNNING.value)))
+                .all()
+            )
+            if not rows:
+                return 0
+            now = time.time()
+            for run_id, agent in rows:
+                # 终态事件补写（全库核对七 低项）：只改 status 的话，被收口的 run 在
+                # GET /runs/{id}/events 里永远没有 run.failed 帧——按重放判断结束的
+                # 消费方（SSE 断线重连、评测回放）会一直等。seq 取该 run 现有最大值 + 1。
+                seq = (
+                    (await session.execute(select(func.max(RunEventRow.seq)).where(RunEventRow.run_id == run_id))).scalar()
+                    or 0
+                )
+                session.add(
+                    RunEventRow(
+                        run_id=run_id,
+                        seq=int(seq) + 1,
+                        type="run.failed",
+                        agent=agent,
+                        data_json=json.dumps(
+                            {"error": "interrupted by server restart", "reason": "interrupted by server restart"},
+                            ensure_ascii=False,
+                        ),
+                        created_at=now,
+                    )
+                )
+            stmt = (
+                update(RunRow)
+                .where(RunRow.status == RunStatus.RUNNING.value)
+                .values(status=RunStatus.FAILED.value, error="interrupted by server restart", finished_at=now)
+            )
+            await session.execute(stmt)
             await session.commit()
-            return int(result.rowcount or 0)
+            return len(rows)
 
     # ───────────────────────── audit ─────────────────────────
     async def audit(
