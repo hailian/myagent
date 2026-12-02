@@ -1422,3 +1422,57 @@ async def test_health_reports_package_version(tmp_path: Path):
     async with _live_server(api_settings(tmp_path)) as (http, _state):
         body = (await http.get("/health")).json()
     assert body["version"] == "0.3.0"
+
+
+# ───────────────────────── 低：PG 列长度在输入层校验 ─────────────────────────
+
+
+def test_column_lengths_match_input_validation():
+    """低：模型列长度与输入约束一致（SQLite 不强制长度，超长输入只在 PG 上 500）。"""
+    from myagent.config import ApiKeySpec
+    from myagent.db.models import MessageRow, SessionRow
+
+    assert SessionRow.__table__.c.subject.type.length == 128
+    assert SessionRow.__table__.c.title.type.length == 200
+    assert MessageRow.__table__.c.tool_call_id.type.length == 200
+    with pytest.raises(ValueError, match="128"):
+        ApiKeySpec(key="k" * 20, subject="s" * 129)
+    assert ApiKeySpec(key="k" * 20, subject="s" * 128).subject == "s" * 128
+
+
+async def test_long_title_is_422_not_silent(tmp_path: Path):
+    """低：5000 字符标题原先被接受（SQLite 畅通），PG 上 INSERT 即 500——现在请求校验 422。"""
+    from tests.test_api import EDITOR_KEY, _live_server
+    from tests.test_api import make_settings as api_settings
+
+    headers = {"X-API-Key": EDITOR_KEY}
+    async with _live_server(api_settings(tmp_path)) as (http, _state):
+        created = await http.post("/api/v1/sessions", json={"agent": "general", "title": "T" * 5000}, headers=headers)
+        assert created.status_code == 422
+        renamed = await http.patch(
+            "/api/v1/sessions/x", json={"title": "T" * 5000}, headers=headers
+        )
+        assert renamed.status_code == 422
+        ok = await http.post("/api/v1/sessions", json={"agent": "general", "title": "正常标题"}, headers=headers)
+        assert ok.status_code == 200
+
+
+def test_jwt_subject_over_128_is_rejected_at_auth(tmp_path: Path):
+    """低：超长 sub 的 JWT 在 SQLite 上畅通、PG 上建会话即 500——认证期拒绝（401）。"""
+    import jwt as pyjwt
+
+    from myagent.config import Settings
+    from myagent.errors import AuthenticationError
+    from myagent.security.auth import Authenticator
+
+    settings = Settings(_env_file=None, environment="test", auth={"jwt_secret": "round7-jwt-secret-0123456789"})
+    token = pyjwt.encode(
+        {"sub": "x" * 200, "roles": ["editor"], "exp": 4102444800}, settings.auth.jwt_secret, algorithm=settings.auth.jwt_algorithm
+    )
+    with pytest.raises(AuthenticationError, match="128"):
+        Authenticator(settings.auth).authenticate({"authorization": f"Bearer {token}"})  # 与 Starlette 同款小写键
+    short = pyjwt.encode(
+        {"sub": "user-ok", "roles": ["editor"], "exp": 4102444800}, settings.auth.jwt_secret, algorithm=settings.auth.jwt_algorithm
+    )
+    principal = Authenticator(settings.auth).authenticate({"authorization": f"Bearer {short}"})
+    assert principal.subject == "user-ok"

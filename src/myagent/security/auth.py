@@ -62,9 +62,14 @@ class Authenticator:
             perm_names = frozenset(str(item) for item in perms_value)
         except TypeError as exc:
             raise AuthenticationError("invalid bearer token: roles/permissions must be collections of strings") from exc
+        subject = str(claims["sub"])
+        if len(subject) > 128:
+            # sessions.subject 列 String(128)（全库核对七 低项）：超长 sub 的 token 在
+            # SQLite 上畅通、PG 上建会话即 500——认证期拒绝而不是把它放进来炸存储
+            raise AuthenticationError("bearer token subject exceeds 128 characters")
         known_roles = [role for role in role_names if role in ROLE_PERMISSIONS]
         return Principal(
-            subject=str(claims["sub"]),
+            subject=subject,
             roles=frozenset(known_roles),
             permissions=perm_names,
             auth_method="jwt",

@@ -53,7 +53,10 @@ class MessageRow(Base):
     role: Mapped[str] = mapped_column(String(16))
     content: Mapped[str] = mapped_column(Text, default="")
     tool_calls_json: Mapped[str] = mapped_column(Text, default="[]")
-    tool_call_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # String(200)（全库核对七 低项）：部分 provider 的 tool_call id 超过 64 字符（如
+    # "call_xxx" + 大模型会话序号/百度 qianfan 的长 id），PG 上 INSERT 直接截断报错。
+    # SQLite 不强制长度不受影响；已有 PG 库需人工 ALTER（见 _add_missing_columns 的方言守卫）。
+    tool_call_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
     agent: Mapped[str | None] = mapped_column(String(64), nullable=True)

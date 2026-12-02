@@ -284,7 +284,9 @@ class MCPServerConfig(BaseModel):
 
 class ApiKeySpec(BaseModel):
     key: str
-    subject: str = "user"
+    # sessions.subject 列 String(128)：超长 key 属主在 PG 上建会话即 500（SQLite 不报，
+    # 问题只在该库部署显现），配置期直接拒绝（全库核对七 低项）
+    subject: str = Field("user", max_length=128)
     roles: list[str] = Field(default_factory=lambda: ["viewer"])
     permissions: list[str] = Field(default_factory=list)  # extra grants beyond the role
 

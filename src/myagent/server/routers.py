@@ -38,11 +38,13 @@ class ApprovalRequest(BaseModel):
 
 class SessionCreate(BaseModel):
     agent: str = "general"
-    title: str = ""
+    # sessions.title 列 String(200)：超长标题 SQLite 畅通、PG 上 INSERT 即 500
+    #（全库核对七 低项）
+    title: str = Field("", max_length=200)
 
 
 class SessionPatch(BaseModel):
-    title: str | None = None
+    title: str | None = Field(None, max_length=200)
     archived: bool | None = None
 
 
