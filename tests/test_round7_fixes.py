@@ -1270,3 +1270,48 @@ async def test_memory_reembed_api_and_cli(tmp_path: Path, monkeypatch: pytest.Mo
 
 async def _aclose():
     return None
+
+
+# ───────────────────────── 低：嵌套工作区清理 / ingest_text 分块离载 ─────────────────────────
+
+
+def test_clean_workspace_keeps_active_nested_workspace(tmp_path: Path):
+    """低：租户式 subject `acme/bob` 的工作区是 root/acme/bob——子目录内的活动不更新父目录 mtime，
+    原实现只看顶层目录，2 天后任一 python_execute 即删掉正在使用的 acme/bob。"""
+    import os
+    import time
+
+    from myagent.tools.sandbox import clean_workspace
+
+    root = tmp_path / "sandbox"
+    two_days_ago = time.time() - 48 * 3600
+    # 活跃的嵌套工作区：父目录很旧，子目录里刚写出产物
+    active_tenant = root / "acme"
+    active_ws = active_tenant / "bob"
+    active_ws.mkdir(parents=True)
+    os.utime(active_tenant, (two_days_ago, two_days_ago))
+    (active_ws / "report.csv").write_text("just produced by an active session")
+    # 真正空闲的嵌套工作区：整棵树都很旧
+    idle_tenant = root / "globex"
+    idle_ws = idle_tenant / "carol"
+    idle_ws.mkdir(parents=True)
+    for path in (idle_ws, idle_tenant, *(idle_ws.iterdir()), *(idle_ws / f for f in ())):
+        os.utime(path, (two_days_ago, two_days_ago))
+    stale_file = idle_ws / "old.csv"
+    stale_file.write_text("old")
+    os.utime(stale_file, (two_days_ago, two_days_ago))
+    os.utime(idle_ws, (two_days_ago, two_days_ago))
+    os.utime(idle_tenant, (two_days_ago, two_days_ago))
+    # 顶层工作区：顶层目录旧但内部文件新鲜（长期覆盖写的活跃会话）
+    flat = root / "subject-dave"
+    flat.mkdir()
+    (flat / "out.png").write_text("fresh")
+    os.utime(flat, (two_days_ago, two_days_ago))
+
+    removed = clean_workspace(root, max_age_hours=24)
+    assert active_ws.exists(), "活跃的嵌套工作区被清掉了"
+    assert flat.exists(), "内部文件新鲜的顶层工作区被清掉了"
+    assert not idle_tenant.exists(), "整棵树都空闲的嵌套工作区应被清理"
+    assert removed == 1
+
+

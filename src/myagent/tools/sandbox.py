@@ -930,6 +930,37 @@ def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: i
     )
 
 
+def _last_activity(path: Path, cutoff: float) -> float:
+    """目录树里最新的 mtime；一旦发现不早于 cutoff 的活动即提前返回。
+
+    嵌套工作区（全库核对七 低项）：租户式 subject `acme/bob` 的工作区是 root/acme/bob，
+    子目录内的活动不更新父目录 mtime——只看顶层目录会把正在使用的 acme/bob 当空闲清掉。
+    不跟随符号链接（沙箱里可植入指向大目录的链接拖慢清理，也不是工作区自身的活动）。
+    """
+    newest = path.stat().st_mtime
+    if newest >= cutoff:
+        return newest
+    stack = [path]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                modified = entry.stat(follow_symlinks=False).st_mtime
+            except OSError:
+                continue
+            if modified > newest:
+                newest = modified
+                if newest >= cutoff:
+                    return newest
+            if entry.is_dir(follow_symlinks=False):
+                stack.append(Path(entry.path))
+    return newest
+
+
 def clean_workspace(root: Path, *, max_age_hours: float = 24.0) -> int:
     """Delete workspaces idle beyond the retention window（全库核对六 中-6）。
 
@@ -938,6 +969,9 @@ def clean_workspace(root: Path, *, max_age_hours: float = 24.0) -> int:
     FileNotFoundError）。改为空闲时长淘汰：目录 mtime 早于保留期才删。
     python_execute 每次执行都会在工作区创建/删除运行脚本，活跃会话的目录
     mtime 天然新鲜；max_age_hours<=0 表示不清理。
+    空闲判定取整个目录树的最新 mtime（全库核对七 低项）：嵌套工作区只在子目录内活动时
+    父目录 mtime 不变，原实现 2 天后即删掉正在使用的 acme/bob。顶层 mtime 已新鲜时
+    不遍历（常见路径零额外开销）。
     """
     if not root.exists() or max_age_hours <= 0:
         return 0
@@ -947,7 +981,7 @@ def clean_workspace(root: Path, *, max_age_hours: float = 24.0) -> int:
         if not directory.is_dir():
             continue
         with contextlib.suppress(OSError):
-            if directory.stat().st_mtime >= cutoff:
+            if _last_activity(directory, cutoff) >= cutoff:
                 continue
         shutil.rmtree(directory, ignore_errors=True)
         removed += 1
