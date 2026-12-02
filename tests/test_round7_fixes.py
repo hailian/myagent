@@ -1315,3 +1315,28 @@ def test_clean_workspace_keeps_active_nested_workspace(tmp_path: Path):
     assert removed == 1
 
 
+async def test_ingest_text_chunks_off_the_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """低：ingest_text 的分块原先同步直跑在事件循环上（ingest_file 已离载，两路径不一致）。"""
+    import threading
+
+    import myagent.rag.service as service_module
+    from myagent.rag.service import KnowledgeService
+    from myagent.rag.store import VectorStore
+    from tests.fake_embedder import FakeEmbedder
+
+    loop_thread = threading.get_ident()
+    seen: list[int] = []
+    original = service_module.chunk_with_metadata
+
+    def recording_chunk(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        seen.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(service_module, "chunk_with_metadata", recording_chunk)
+    store = VectorStore(tmp_path / "k.db")
+    try:
+        knowledge = KnowledgeService(store, FakeEmbedder(32))
+        await knowledge.ingest_text("保修期为十二个月。" * 50, kb="support", title="手册", principal=ADMIN)
+        assert seen and all(ident != loop_thread for ident in seen), "分块必须在事件循环线程之外执行"
+    finally:
+        store.close()

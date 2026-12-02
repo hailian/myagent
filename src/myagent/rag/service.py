@@ -170,7 +170,13 @@ class KnowledgeService:
         # page_map：解析器产出的"清洗后文本偏移 → 页码"映射。纯文本/API 直传为 None；
         # ingest_bytes（文件上传）路径取到映射后透传进来，否则 PDF 页码引用恒为空
         # （全库核对一 中-20：原实现硬编码 None，上传文件的引用全部丢页码）。
-        chunks = chunk_with_metadata(text, size=chunk_size, overlap=chunk_overlap, title=title, page_map=page_map)
+        # 分块离载事件循环（全库核对七 低项）：ingest_file 已把解析放在线程里，本路径却同步直跑——
+        # 2M 字符实测 131ms 停顿，与 AGENTS「CPU 密集活走 run_sync」的约定不一致
+        chunks = await _to_thread(
+            functools.partial(
+                chunk_with_metadata, text, size=chunk_size, overlap=chunk_overlap, title=title, page_map=page_map
+            )
+        )
         vectors = await self.embedder.embed([c["text"] for c in chunks])
         # 先嵌入、后删旧（全库核对六 中-3）：原顺序先删旧文档再嵌入——嵌入端点
         # 瞬时不可用（LLMError）时旧文档已删、新文档未写，同标题更新变成数据丢失
