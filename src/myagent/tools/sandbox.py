@@ -45,7 +45,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..core.tools.base import Artifact, RiskLevel, ToolAnnotations, ToolContext, ToolResult, tool
+from ..core.tools.base import (
+    Artifact,
+    RiskLevel,
+    ToolAnnotations,
+    ToolContext,
+    ToolResult,
+    current_cancel_event,
+    tool,
+)
 from ..errors import SandboxIsolationError
 from ..utils import truncate_text
 from .builtin import sandbox_root
@@ -629,8 +637,12 @@ def run_python(
     memory_mb: int = 1024,
     isolate_net: str = "auto",
     isolate_fs: str = "auto",
+    cancel_event: threading.Event | None = None,
 ) -> dict:
     """Execute ``code`` in a fresh interpreter inside ``cwd``. Returns stdout/stderr/exit code.
+
+    ``cancel_event``（全库核对七 中-7）：置位即杀进程树并返回 ``cancelled=True``——
+    FunctionTool 在 await 被取消（run 取消 / 工具超时）时置位；None 表示不可取消。
 
     ``isolate_net``（审计 P1-2）：``auto`` —— 有可用 unshare 时在独立网络命名空间
     运行（沙箱代码无法外联，包括 127.0.0.1/云元数据），不可用则降级直跑；
@@ -698,6 +710,7 @@ def run_python(
         # write 上（读端已停止），必须主动杀而不能等它退出（实测干等满 timeout）。
         # 孤儿收场不在这里轮询：监狱模式 pidns 随 init 退出清空，降级模式由包装器收割。
         deadline = time.monotonic() + timeout + 5
+        cancelled = False
         while process.poll() is None:
             if overflow.is_set():
                 _kill_tree(process)
@@ -712,7 +725,16 @@ def run_python(
                     process.wait(timeout=5)
                 err_parts.append(f"\n[myagent] execution timed out after {timeout}s")
                 break
-            time.sleep(0.05)
+            # 四种收场（全库核对七 中-7 新增取消）：等待用 Event.wait 而非 sleep——溢出/取消
+            # 置位即刻醒来；原先 50ms 轮询只看溢出与墙钟，run 取消后线程与子进程照跑。
+            if cancel_event is not None and cancel_event.wait(0.05):
+                _kill_tree(process)
+                with contextlib.suppress(Exception):
+                    process.wait(timeout=5)
+                err_parts.append("\n[myagent] execution cancelled (run cancelled or tool timeout)")
+                cancelled = True
+                break
+            overflow.wait(0.05)
         # 进程树已收场 → 管道写端全部关闭 → 读线程见 EOF 退出；之后才关 fd。
         # 仍有后代持有管道的病态情形：不 close 正被读的 fd（留一条告警，让线程自便）。
         for reader_thread in readers:
@@ -744,6 +766,7 @@ def run_python(
         "exit_code": process.returncode,
         "timed_out": wall_timed_out or cpu_limited,
         "cpu_limited": cpu_limited,
+        "cancelled": cancelled,
     }
 
 
@@ -831,7 +854,14 @@ def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: i
             metadata={"quota_mb": quota_mb, "used_bytes": used},
         )
     before = _snapshot(root)
-    result = run_python(code, root, timeout=timeout, isolate_net=isolate_net, isolate_fs=isolate_fs)
+    result = run_python(
+        code,
+        root,
+        timeout=timeout,
+        isolate_net=isolate_net,
+        isolate_fs=isolate_fs,
+        cancel_event=current_cancel_event(),  # run 取消 / 工具超时即杀在途沙箱（中-7）
+    )
     report = []
     if result["stdout"].strip():
         report.append("STDOUT:\n" + truncate_text(result["stdout"].strip(), _MAX_OUTPUT_CHARS))
@@ -850,7 +880,11 @@ def python_execute(code: str, ctx: ToolContext = None) -> ToolResult:  # type: i
         success=success,
         error=None if success else (result["stderr"][-1500:] or f"exit code {result['exit_code']}"),
         artifacts=artifacts,
-        metadata={"exit_code": result["exit_code"], "timed_out": result["timed_out"]},
+        metadata={
+            "exit_code": result["exit_code"],
+            "timed_out": result["timed_out"],
+            **({"cancelled": True} if result.get("cancelled") else {}),
+        },
     )
 
 

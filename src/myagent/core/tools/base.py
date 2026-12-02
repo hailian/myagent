@@ -11,9 +11,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from enum import StrEnum
 from typing import Any
 
@@ -32,6 +34,19 @@ from ...utils import json_dumps, parse_tool_arguments, truncate_text
 from ..types import ToolCall
 
 logger = logging.getLogger(__name__)
+
+
+# 协作式取消信号（全库核对七 中-7）：工作线程里的同步工具（python_execute 的进程等待
+# 循环等）可经 current_cancel_event() 读到本次调用的 threading.Event——await 被取消
+# （run 取消 / 工具超时）时由 FunctionTool.execute 置位。asyncio 只能取消 await，
+# 取消不了线程与子进程；没有这个信号，模型代码会一直跑到自然结束（实测取消 run 后
+# 心跳文件仍推进 12 秒并照常写工作区）。
+_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar("myagent_tool_cancel", default=None)
+
+
+def current_cancel_event() -> threading.Event | None:
+    """当前这次工具调用的取消信号（在工作线程内读取）；不经 FunctionTool 调度时为 None。"""
+    return _CANCEL_EVENT.get()
 
 
 class RiskLevel(StrEnum):
@@ -212,7 +227,20 @@ class FunctionTool(BaseTool):
     async def execute(self, **kwargs: Any) -> ToolResult | str | dict[str, Any] | list[Any]:
         if self._is_async:
             return await self.fn(**kwargs)
-        return await asyncio.to_thread(self.fn, **kwargs)  # never block the event loop
+        # never block the event loop. 同步函数跑在线程里：发布取消信号并把 contextvar
+        # 带进线程（to_thread / run_in_executor 调用时都会复制当前上下文）。
+        cancel_event = threading.Event()
+        token = _CANCEL_EVENT.set(cancel_event)
+        try:
+            future = asyncio.to_thread(self.fn, **kwargs)
+            try:
+                return await future
+            except asyncio.CancelledError:
+                # await 被取消不等于线程停下来：通知工作线程自行收场（杀子进程等）
+                cancel_event.set()
+                raise
+        finally:
+            _CANCEL_EVENT.reset(token)
 
 
 def tool(

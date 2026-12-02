@@ -670,3 +670,100 @@ async def test_closure_message_pairs_when_request_is_in_history():
     # 历史里有别的 tool_call 的请求不算配对
     other = ToolCall(id="call_other", name="get_order", arguments={})
     assert AgentRunner._closure_message(call, [user_message("x"), Message(role=Role.ASSISTANT, content="", tool_calls=[other])]).role is Role.USER
+
+
+# ───────────────────────── 中-7：取消 run 即终止在途沙箱 ─────────────────────────
+
+_LONG_SANDBOX = (
+    "import time, pathlib\n"
+    "p = pathlib.Path('beat'); f = pathlib.Path('finished')\n"
+    "for i in range(40):\n"
+    "    p.write_text(str(i))\n"
+    "    time.sleep(0.25)\n"
+    "f.write_text('done')\n"
+)
+
+
+async def test_function_tool_cancel_signal_reaches_worker_thread():
+    """中-7：await 被取消时 FunctionTool 必须把取消信号送进工作线程（contextvar 随上下文复制）。"""
+    import threading
+    import time
+
+    from myagent.core.tools.base import current_cancel_event
+
+    stopped = threading.Event()
+
+    @tool(risk_level="safe")
+    def slow() -> ToolResult:  # type: ignore[misc]
+        """slow."""
+        event = current_cancel_event()
+        deadline = time.monotonic() + 10
+        while event is not None and not event.wait(0.01) and time.monotonic() < deadline:
+            pass
+        stopped.set()
+        return ToolResult.ok("stopped by cancel" if event is not None and event.is_set() else "ran to end")
+
+    task = asyncio.create_task(slow.run({}, ToolContext(principal=ADMIN)))
+    await asyncio.sleep(0.1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stopped.wait(2), "取消信号必须到达工作线程"
+
+
+async def test_run_python_cancel_event_kills_the_process(tmp_path: Path):
+    """中-7：cancel_event 置位 → run_python 杀进程树并很快返回 cancelled=True，心跳随之停止。"""
+    import threading
+
+    workspace = tmp_path / "ws"
+    cancel = threading.Event()
+    loop = asyncio.get_running_loop()
+    import functools
+
+    task = loop.run_in_executor(None, functools.partial(sandbox.run_python, _LONG_SANDBOX, workspace, cancel_event=cancel))
+    for _ in range(200):  # 首次执行含隔离自检（unshare 探测 + 监狱 probe），轮询等心跳出现
+        await asyncio.sleep(0.05)
+        if (workspace / "beat").exists():
+            break
+    assert (workspace / "beat").exists(), "沙箱应已启动"
+    cancel.set()
+    result = await asyncio.wait_for(task, timeout=10)
+    assert result["cancelled"] is True and "execution cancelled" in result["stderr"]
+    beat = (workspace / "beat").read_text()
+    await asyncio.sleep(0.8)
+    assert (workspace / "beat").read_text() == beat and not (workspace / "finished").exists()
+
+
+async def test_cancel_run_stops_running_sandbox(settings):
+    """中-7（审计 exp7b 口径）：取消 run 后沙箱心跳必须停止、不得写出 finished。
+    原实现 task.cancel() 只取消 await to_thread——线程与子进程跑到自然结束（实测 12 秒）。"""
+    from tests.test_agent_kernel import REACT_SPEC, make_kernel, turn
+
+    settings.ensure_dirs()
+    runner, _ = make_kernel(
+        [turn(tool_calls=[("python_execute", {"code": _LONG_SANDBOX})]), turn("不应到达")],
+        settings,
+        specs=[REACT_SPEC],
+        extra_tools=(sandbox.python_execute,),
+    )
+    session = await runner.create_session("alice", "cs")
+    workspace = settings.sandbox_dir / session.id
+    run = await runner.start_run(session.id, "跑长任务", wait=False)
+    for _ in range(200):
+        await asyncio.sleep(0.05)
+        if (workspace / "beat").exists():
+            break
+    assert (workspace / "beat").exists(), "沙箱应已启动"
+    await asyncio.sleep(0.6)
+    assert await runner.request_cancel(run.id) is True
+    for _ in range(100):
+        run = await runner.get_run(run.id)
+        if run.status.value == "cancelled":
+            break
+        await asyncio.sleep(0.05)
+    assert run.status.value == "cancelled"
+    await asyncio.sleep(1.0)  # 取消信号传播 + kill 的时间
+    beat = (workspace / "beat").read_text()
+    await asyncio.sleep(1.0)
+    assert (workspace / "beat").read_text() == beat, "取消后沙箱仍在推进"
+    assert not (workspace / "finished").exists()
