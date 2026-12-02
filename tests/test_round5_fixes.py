@@ -753,7 +753,10 @@ def test_max_tokens_param_error_is_not_context_overflow():
 
 
 def test_fallback_models_receive_metrics():
-    """降级链的 fallback 构造必须拿到 metrics（修复前降级调用在 /metrics 不可见）。"""
+    """降级链的 fallback 调用必须在 /metrics 可见（五 低-10）。
+
+    第六轮 低项迁移契约：fallback 改为裸 provider（不再自带重试层）——metrics
+    由**外层 ResilientLLM 统一记录**（对所有位置生效），不再由 fallback 自持。"""
     from myagent.config import ModelSpec, RoutingSettings
     from myagent.core.llm.router import ModelRouter, build_llm
 
@@ -770,8 +773,10 @@ def test_fallback_models_receive_metrics():
     router = ModelRouter(specs, RoutingSettings(), llm_factory=factory, metrics="METRICS-SENTINEL")
     llm = router.llm("main")  # 触发主模型与降级链的构造
     assert ("main", "METRICS-SENTINEL") in calls
+    # 六 低项契约迁移：fallback 为裸 provider（单次尝试），metrics 由外层统一记录
+    assert llm.metrics == "METRICS-SENTINEL"
     fallback_llm = llm.fallbacks[0]
-    assert getattr(fallback_llm, "metrics", None) == "METRICS-SENTINEL"  # 修复前 None
+    assert fallback_llm.__class__.__name__ == "OpenAICompatLLM"
 
 
 # ───────────────────────── 低-11：热加载后应答缓存同批失效 ─────────────────────────

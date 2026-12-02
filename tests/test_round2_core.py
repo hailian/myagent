@@ -307,12 +307,13 @@ def test_ssrf_blocklist_covers_cgnat():
 
 
 def test_jail_bootstrap_uses_unique_temp_dir():
-    """全库核对二 低-32：监狱临时目录 mktemp 唯一化——pidns 下 $$ 恒为 1，固定名
-    使并发 jail 共享目录、先结束方拆掉后并发方 chroot 失败。"""
+    """全库核对二 低-32：监狱目录唯一化。第六轮 低项迁移契约——命名空间内 mktemp
+    的目录 pivot 后清不掉（trap 指向新根不存在的路径），改为**父进程 mkdtemp**
+    创建并传入（唯一性不变）、退出后父进程回收；bootstrap 只消费 @JAIL@ 占位。"""
     from myagent.tools.sandbox import _JAIL_BOOTSTRAP, _JAIL_PROBE_SCRIPT
 
-    assert "mktemp -d /tmp/.myagent-jail-XXXXXX" in _JAIL_BOOTSTRAP
-    assert "mktemp -d /tmp/.myagent-jail-probe-XXXXXX" in _JAIL_PROBE_SCRIPT
+    assert 'J="@JAIL@"' in _JAIL_BOOTSTRAP and 'J="@JAIL@"' in _JAIL_PROBE_SCRIPT
+    assert "mktemp -d" not in _JAIL_BOOTSTRAP and "mktemp -d" not in _JAIL_PROBE_SCRIPT
     assert ".myagent-jail-$$" not in _JAIL_BOOTSTRAP and ".myagent-jail-probe-$$" not in _JAIL_PROBE_SCRIPT
 
 

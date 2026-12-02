@@ -1390,19 +1390,11 @@ async def test_langgraph_adapter_matches_native_semantics(tmp_path):
     from myagent.config import AgentSettings
     from myagent.core.agents.loops import LoopServices
     from myagent.core.context_engineering import ContextBuilder
-    from myagent.core.llm.base import LLMChunk, Usage
     from myagent.core.llm.fake import ScriptedLLM
     from myagent.core.tools.base import RiskLevel, ToolRegistry, tool
     from myagent.errors import LLMBudgetExceededError
     from myagent.integrations.langgraph_adapter import LangGraphReActAgent
     from myagent.security.permissions import Principal
-
-    # ② 逐帧累计 usage 的兼容层（伪 provider 每次 yield 一份部分值）
-    class CumulativeScriptedLLM(ScriptedLLM):
-        async def stream(self, messages, params=None):
-            base = self._cursor
-            async for chunk in super().stream(messages, params):
-                yield chunk
 
     @tool(risk_level=RiskLevel.DANGEROUS, name="dangerous_echo")
     def dangerous_echo(text: str) -> str:
@@ -1440,18 +1432,6 @@ async def test_langgraph_adapter_matches_native_semantics(tmp_path):
     # ScriptedLLM 的 call id 形态未知——直接断言两种合法结局：执行成功或被降级为失败结果，
     # 但不得出现 ApprovalRequired 异常击穿（修复前整图抛错）。
     assert result["output"] != "", result
-
-    # ② usage：逐帧累计伪 provider 下总量不再按 chunk 数放大
-    calls = {"n": 0}
-
-    class Cumulative(ScriptedLLM):
-        async def stream(self, messages, params=None):
-            calls["n"] += 1
-            async for chunk in super().stream(messages, params):
-                if chunk.delta_content:
-                    # 伪"逐帧累计"：两帧各带部分 usage（真值 10/5，帧1 是 10/2）
-                    yield LLMChunk(delta_content="", usage=Usage(input_tokens=10, output_tokens=calls["n"]))
-                yield chunk
 
     # ④ 步数耗尽且无最终回答 → LLMBudgetExceededError（修复前静默空 output）
     exhausted = ScriptedLLM([turn(tool_calls=[("dangerous_echo", {"text": "a"})])])

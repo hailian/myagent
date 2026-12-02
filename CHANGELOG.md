@@ -9,7 +9,7 @@
 
 #### 2026-12-01 全库核对第六轮（对应 list.md「第六轮」，条目编号即其 高/中/低-N）
 
-> 第六轮核对（先读文档 → 实测基线 → 核心链路逐行读码 → 每条指控脚本亲手复现 / 真实服务黑盒验证）发现 高 2 / 中 18 / 低一批，当日全部修复，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔）；清单、证据与逐条修复 hash 见 **list.md** 第六节。修复后基线见本节末尾。
+> 第六轮核对（先读文档 → 实测基线 → 核心链路逐行读码 → 每条指控脚本亲手复现 / 真实服务黑盒验证）发现 高 2 / 中 18 / 低一批，当日全部修复，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔）；清单、证据与逐条修复 hash 见 **list.md** 第六节。修复后基线：**436 用例全绿**（20 个测试文件，禁网口径）、ruff 全绿、前端 vitest **62 用例** + eslint + build 全绿、`make coverage` 禁网端到端 **90.5% ≥ 78**。
 
 - **沙箱工作区目录名白名单**（高-1）：直调工具（`POST /tools/{name}/invoke` 无 session_id）的工作区名取 `subject-<subject>`，而 `subject` 来自 JWT `sub`（外部 IdP 签发、平台不校验字符）——`sub="x/.."` 经 resolve 后恰为**沙箱根**（`read_file` 直读他会话文件，实测拿到他人 `secret.txt`）；含引号的 `sub` 被字符串替换进监狱引导脚本的 `sh -c` 双引号里，在 pivot_root 与 capability 降权之前的**宿主侧**执行任意命令（实测宿主文件被复制出来）。现在 `workspace_for` 对目录名做字符白名单（`[A-Za-z0-9][A-Za-z0-9_.-]{0,127}` 且无 `..`），不合规一律落 `w-<sha256[:24]>` 哈希目录（不报错，保持可用性）；正常会话 id 行为不变。回归测试：别名/引号两种 `subject` 的工作区安全 + 恶意 subject 直调 `python_execute` 黑盒正常执行。
 
@@ -70,6 +70,8 @@
 - **MCP reload 先重连后摘旧**（低）：`POST /mcp/{name}/reload` 原先先 `unregister` 全部旧工具再 `refresh`——远端暂时不可达时异常直接落 500，且该服务器的工具在重连成功前从注册表**全部消失**（schema 不可见、在途 run 的引用失效）。现在重连成功后才摘旧换新，失败时注册表原样、异常交由路由映射。回归测试：`command=false` 的必败连接下 reload 抛错后旧工具仍在注册表。
 
 - **前端低项批**（低，一并提交；vitest 58→61）：①`EvalsView` 的 localStorage 形状校验被 `results ?? []` 架空——缺失/null 放行、元素缺 `scores/case_id` 渲染期 TypeError → ErrorBoundary 且"重试"再崩；现在校验元素形状，损坏即清存储。②`RunsView` 的 open 不比对 `activeIdRef`——慢响应晚到把面板回跳旧选中（期间批准/取消按钮作用于错误 run）。③api.ts SSE 解析四处规范偏差：仅按 `\n\n` 分帧（CRLF 流整条零事件）、不认无空格 `data:`、`type` 缺失时回退读已解包 payload 得 undefined、JSON.parse 在 runId 登记前抛（首帧损坏即无法续播）——分帧改 `\r?\n\r?\n`、progress 先登记、畸形帧跳过、type 三级回退。④422 恒显 "request validation failed"——错误信息附前两条校验明细。⑤storage 读写无 try/catch（禁 Cookie/沙箱 iframe 首帧 SecurityError 白屏）——`readApiKey`/`rememberKey` 初始化/`saveKey` 全部防御。⑥markdown 消毒仅禁 img/form/style——`<video src|poster>`/`<audio>`/`<source>`/`<track>`/`<picture>`/`<input type=image>`/`<svg><image href>`/`<table background>` 原样放行（生产靠 CSP 兜底，Vite dev/无 CSP 托管无纵深）；扩 FORBID_TAGS/FORBID_ATTR。⑦缓存命中/护栏拒绝的回答只有 `message.completed.content`——直播期气泡一直空白要等流结束回读；新增 `completeDelta`（仅在本 run 尚无已流出回答时补全，防正常流重复）。⑧`renameSession` 的 fire-and-forget `refreshSessions()` 无 catch。回归测试：markdown 外连向量断言（evil.example 零残留）、completeDelta 三态；RunsView/EvalsView/api.ts 为代码级修复（行为口径与第六轮审查实测一致），组件级由既有 61 用例守住回归面。
+
+- **两处旧契约测试随修复迁移**（随第六轮批次）：①round2 `test_jail_bootstrap_uses_unique_temp_dir` 钉住"bootstrap 内 mktemp 唯一化"——低项修复把监狱目录创建移到父进程 mkdtemp（命名空间内创建的目录 pivot 后清不掉），唯一性不变、清理由父进程负责；②round5 `test_fallback_models_receive_metrics` 钉住"fallback 自持 metrics"——低项修复改裸 provider（单次尝试约定），metrics 由外层 ResilientLLM 对所有位置统一记录（/metrics 可见性不变）。
 
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
