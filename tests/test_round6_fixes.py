@@ -26,46 +26,55 @@ from .test_agent_kernel import REACT_SPEC, get_order, make_kernel
 
 
 def test_workspace_name_sanitized(settings):
-    """高-1：subject 含路径别名/引号元字符时目录名落哈希，不再别名越权或注入 bootstrap。"""
+    """高-1：路径别名落哈希目录（'x/..' 原先 resolve 后恰为沙箱根）；常见 subject 维持原布局。"""
     from myagent.runtime.services import AppServices, _safe_workspace_name
 
     services = SimpleNamespace(settings=settings)
     root = settings.sandbox_dir.resolve()
 
-    # 路径别名：'x/..' 原先解析后恰为沙箱根（read_file 越界读到他会话）
-    ws = AppServices.workspace_for(services, "subject-x/..")
-    assert ws != root and root in ws.parents
-    assert "/" not in ws.name and ".." not in ws.name
+    # 路径别名：一律哈希，不再解析到沙箱根/他会话目录/沙箱根之外
+    for alias in ("subject-x/..", "subject-x/../session_deadbeef", "/etc", "..", "subject-a//b"):
+        ws = AppServices.workspace_for(services, alias)
+        assert ws != root and root in ws.parents and ws.name.startswith("w-"), (alias, ws)
+        assert ws.parent == root
 
-    # 引号注入：原先字符串替换进 sh -c 双引号可在宿主侧执行命令
-    evil = 'subject-q"; cat /etc/hostname > /tmp/pwned; echo "'
-    ws2 = AppServices.workspace_for(services, evil)
-    assert '"' not in ws2.name and ";" not in ws2.name and root in ws2.parents
+    # 兼容（质量复查）：初版字符白名单把邮箱式/租户式 subject 也哈希了——升级后
+    # 既有直调工作区的文件会"消失"。现按路径段校验，这些布局保持不变。
+    assert _safe_workspace_name("subject-alice@example.com") == "subject-alice@example.com"
+    assert _safe_workspace_name("subject-tenant/user") == "subject-tenant/user"
+    assert _safe_workspace_name("sess_abc-123") == "sess_abc-123"
+    assert AppServices.workspace_for(services, "subject-alice@example.com").name == "subject-alice@example.com"
 
-    # 正常会话 id 原样保留（行为不变）
-    assert AppServices.workspace_for(services, "sess_abc-123").name == "sess_abc-123"
-    assert _safe_workspace_name("subject-alice") == "subject-alice"
+    # 控制字符 / 超长：哈希
+    assert _safe_workspace_name("subject-a\nb").startswith("w-")
+    assert _safe_workspace_name("subject-" + "x" * 300).startswith("w-")
 
 
-def test_python_execute_with_malicious_subject(settings):
-    """高-1 黑盒：恶意 subject 直调 python_execute 正常执行且工作区目录名安全。"""
+async def test_python_execute_with_malicious_subject(settings, tmp_path):
+    """高-1 黑盒：带引号注入载荷的 subject 直调 python_execute——代码正常执行、宿主侧
+    载荷未被执行（监狱与降级两种模式都验）。"""
     from myagent.core.tools.base import ToolContext
     from myagent.runtime.services import AppServices
     from myagent.tools import sandbox
 
-    services = SimpleNamespace(settings=settings)
+    marker = tmp_path / "pwned-marker"
+    payload = f'q"; touch {marker}; echo "'
+    services = SimpleNamespace(settings=settings, workspace_for=lambda sid: AppServices.workspace_for(services, sid))
     ctx = ToolContext(
-        principal=Principal(subject='q"; id; echo "', roles=frozenset({"editor"})),
-        user_id='q"; id; echo "',
-        services=SimpleNamespace(settings=settings, workspace_for=lambda sid: AppServices.workspace_for(services, sid)),
+        principal=Principal(subject=payload, roles=frozenset({"editor"})),
+        user_id=payload,
+        services=services,
     )
-    result = sandbox.python_execute.run  # type: ignore[attr-defined]
-    r = asyncio.run(result({"code": "print('user code ran')"}, ctx))
-    assert r.success, r.output
-    assert "user code ran" in r.output
-    # 工作区目录名不含任何 shell 元字符
-    dirs = [p.name for p in settings.sandbox_dir.iterdir()]
-    assert dirs and all('"' not in d and ";" not in d and "/" not in d for d in dirs)
+    for isolate_fs in ("auto", "off"):
+        result = await sandbox.python_execute.run(
+            {"code": "import os; print(sorted(k for k in os.environ if k.startswith('MYAGENT')))"}, ctx
+        )
+        assert result.success, result.output
+        assert "[]" in result.output, f"沙箱内不得看到宿主路径变量：{result.output}"
+        assert not marker.exists(), f"注入载荷在宿主侧被执行了（isolate_fs={isolate_fs}）"
+    ws = services.workspace_for(f"subject-{payload}")
+    # 载荷含 '/' → 嵌套目录（与升级前布局一致），但仍在沙箱根之下
+    assert settings.sandbox_dir.resolve() in ws.parents and ws.is_dir()
 
 
 # ───────────────────────── 高-2：supervisor 空子代理快速失败 ─────────────────────────

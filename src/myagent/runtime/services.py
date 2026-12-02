@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,20 +22,26 @@ from ..core.tools.base import ToolRegistry
 from ..security.auth import Authenticator
 from ..security.permissions import Principal
 
-# 工作区目录名白名单（全库核对六 高-1）：目录名直接来自外部输入——直调工具
-# （POST /tools/{name}/invoke 无 session_id）用 "subject-<subject>"，而 subject
-# 来自 JWT sub（外部 IdP 签发、平台不校验字符）或 API key 配置。含路径分隔符/
-# ".." 的名字可路径别名越权（'x/..' 经 resolve 后恰为沙箱根，read_file 直读
-# 他人会话）；含引号/元字符的名字会被字符串替换进监狱引导脚本的 sh -c 双引号
-# 里——在 pivot_root 与 capability 降权之前的宿主侧执行任意命令。因此目录名
-# 只允许安全字符，不合规的一律落到内容哈希目录（不报错，保持可用性）。
-_WORKSPACE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+# 工作区目录名的路径安全规整（全库核对六 高-1，质量复查改版）：目录名直接来自
+# 外部输入——直调工具（POST /tools/{name}/invoke 无 session_id）用 "subject-<subject>"，
+# 而 subject 来自 JWT sub（外部 IdP 签发、平台不校验字符）。真正危险的是**路径
+# 别名**：'x/..' 经 resolve 后恰为沙箱根（read_file 直读他人会话）、'x/../session_Y'
+# 指向他会话目录、前导 '/' 让 pathlib 丢弃根。因此按"路径段"校验：空段、'.'、'..'
+# 段、NUL、控制字符、超长（>200 字节）才落哈希目录，其余原样保留——邮箱式
+# （alice@example.com）、租户式（tenant/user）等常见 subject 维持升级前的目录布局，
+# 已有的直调工作区文件不会因升级而"消失"。
+# 注：初版用的是字符白名单，但把合法 subject 一并哈希掉了（兼容回归）；shell 注入面
+# 则已在沙箱 bootstrap 侧根除——宿主路径经环境变量传入、不做源码文本替换。
+_WORKSPACE_NAME_MAX_BYTES = 200
 
 
 def _safe_workspace_name(name: str) -> str:
-    if _WORKSPACE_NAME.match(name) and ".." not in name:
-        return name
-    return "w-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:24]
+    raw = name.encode("utf-8", "surrogatepass")
+    if not name or len(raw) > _WORKSPACE_NAME_MAX_BYTES or any(ch < " " or ch == "\x7f" for ch in name):
+        return "w-" + hashlib.sha256(raw).hexdigest()[:24]
+    if any(segment in ("", ".", "..") for segment in name.split("/")):
+        return "w-" + hashlib.sha256(raw).hexdigest()[:24]
+    return name
 
 
 @dataclass
