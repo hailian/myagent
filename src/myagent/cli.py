@@ -441,6 +441,10 @@ def main(argv: list[str] | None = None) -> int:
         # 启动期 fail-closed（全库核对七 高-1）：给可操作指引，不甩 traceback
         print(f"[fatal] {exc.message}", file=sys.stderr)
         return 2
+    except PermissionError as exc:
+        # 数据/沙箱目录不可写（全库核对七 中-8）：ensure_dirs 已把报错写成可操作指引
+        print(f"[fatal] {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

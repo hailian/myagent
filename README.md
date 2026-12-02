@@ -165,9 +165,11 @@ cd web && npm test && npm run lint   # 或 make web-test / make web-lint
 ## Docker 部署
 
 ```bash
+mkdir -p data && sudo chown -R 1000:1000 data   # fresh clone 必做：data/ 不在 git 里，缺省会被 Docker 以 root 建出来，容器内 app 用户（uid 1000）写不进去
 docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示模式）
 ```
 
+- `./data` 是 bind 挂载，镜像里的 `chown` 只覆盖镜像层：宿主目录归 root 时容器启动会被 `ensure_dirs` 的可写检查拦下并打印上面这条命令（退出码 2），而不是 SQLite 的 `unable to open database file`（全库核对七 中-8）。不想管宿主权限可把 compose 的 bind 挂载换成 named volume（Docker 会用镜像内 `app:app` 的目录初始化）。
 - 多阶段构建：Node 构建 `web/dist` → Python 3.11-slim 运行时，可编辑安装保持 `src/ + prompts/ + web/dist/` 布局（控制台资源按此解析），非 root 运行、仅 `data/` 可写，`/health` 健康检查。`prompts/agents.yaml` 与评测数据集随 wheel/sdist 分发（落在 `myagent/assets/`，`utils.resolve_asset` 按 CWD 相对优先 → 包内副本兜底；wheel 直装、非仓库根启动均可找到）
 - 注入配置：`MYAGENT_*` 写入 `.env` 后启用 compose 里 `app.env_file`（或 `--env-file .env`）。
 - 可选组件按 profile 拉起：`--profile redis`（共享限流/应答缓存）、`--profile postgres`（生产库），接法见 docker-compose.yml 注释。

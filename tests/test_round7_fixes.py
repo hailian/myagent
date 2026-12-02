@@ -877,3 +877,40 @@ async def test_function_tool_with_executor_keeps_cancel_signal():
     finally:
         pool.shutdown(wait=False)
     assert result.success and seen and seen[0] is not None, "run_in_executor 路径丢了 contextvar 取消信号"
+
+
+# ───────────────────────── 中-8：数据目录不可写给出可操作报错 ─────────────────────────
+
+
+@pytest.mark.skipif(os.geteuid() == 0 if hasattr(os, "geteuid") else False, reason="root 不受目录权限约束")
+def test_unwritable_data_dir_gives_actionable_error(tmp_path: Path):
+    """中-8：fresh clone 的 ./data 由 Docker 以 root 创建、app 用户不可写——原先 mkdir 成功、
+    SQLite 建库时才以 unable to open database file 失败；现在 ensure_dirs 提前拦下并给出 chown 命令。"""
+    root = tmp_path / "host-data"
+    root.mkdir()
+    root.chmod(0o555)  # 模拟 root 属主 755：目录存在、可进入、不可写
+    try:
+        settings = make_settings(tmp_path, data_dir=root / "data")
+        with pytest.raises(PermissionError, match="chown -R 1000:1000") as exc_info:
+            settings.ensure_dirs()
+        assert str(root) in str(exc_info.value) and "uid=" in str(exc_info.value)
+        # 已存在的只读目录本身（data_dir 就是挂载点）同样被拦下
+        settings2 = make_settings(tmp_path, data_dir=root)
+        settings2.tools.sandbox_dir = tmp_path / "sb"
+        with pytest.raises(PermissionError, match="chown -R 1000:1000"):
+            settings2.ensure_dirs()
+    finally:
+        root.chmod(0o755)
+
+
+def test_cli_reports_unwritable_dir_without_traceback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    """中-8：CLI 启动期目录不可写 → [fatal] 指引 + 退出码 2。"""
+    from myagent import cli
+
+    async def fake_serve(args, settings):  # noqa: ANN001, ANN202
+        raise PermissionError("目录不可写：/app/data（当前进程 uid=1000）。先 mkdir -p data && sudo chown -R 1000:1000 data")
+
+    monkeypatch.setattr(cli, "cmd_serve", fake_serve)
+    code = cli.main(["--env", str(tmp_path / "none.env"), "serve"])
+    err = capsys.readouterr().err
+    assert code == 2 and err.startswith("[fatal] 目录不可写") and "Traceback" not in err

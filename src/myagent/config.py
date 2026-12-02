@@ -518,8 +518,30 @@ class Settings(BaseSettings):
         }
 
     def ensure_dirs(self) -> None:
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.sandbox_dir.mkdir(parents=True, exist_ok=True)
+        """创建数据/沙箱目录，并确认当前用户可写（全库核对七 中-8）。
+
+        只 mkdir 不够：Docker 部署里 ``./data`` 是 bind 挂载，宿主目录在 fresh clone 上不存在
+        （``data/`` 在 .gitignore 里），由 Docker 以 ``0:0 755`` 创建——镜像内 ``chown`` 只覆盖
+        镜像层，目录已存在所以 mkdir 成功，随后 SQLite 建库才以 ``unable to open database file``
+        失败，运维看不出是权限问题。这里提前给出可操作报错。
+        """
+        for path in (self.data_dir, self.sandbox_dir):
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except PermissionError as exc:
+                raise PermissionError(self._unwritable_dir_hint(path)) from exc
+            if not os.access(path, os.W_OK):
+                raise PermissionError(self._unwritable_dir_hint(path))
+
+    @staticmethod
+    def _unwritable_dir_hint(path: Path) -> str:
+        uid = getattr(os, "getuid", lambda: None)()
+        owner = f"（当前进程 uid={uid}）" if uid is not None else ""
+        return (
+            f"目录不可写：{path}{owner}。Docker 部署时 ./data 由 Docker 以 root 创建、镜像内的 app 用户（uid 1000）"
+            "写不进去：启动前先在宿主机执行 `mkdir -p data && sudo chown -R 1000:1000 data`，或把 compose 的 bind 挂载"
+            "换成 named volume；直接运行时请确认该目录归当前用户所有"
+        )
 
 
 def _lookup_pricing(model: str) -> Pricing | None:

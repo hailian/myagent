@@ -26,6 +26,9 @@ services:
       # 启动时会收到弱凭据告警）
       - "127.0.0.1:8000:8000"
     volumes:
+      # fresh clone 必做前置：mkdir -p data && sudo chown -R 1000:1000 data
+      #（data/ 不在 git 里，缺省由 Docker 以 root 建出来，容器内 app 用户写不进去；
+      # 启动会被 ensure_dirs 的可写检查拦下并打印该命令——README「Docker 部署」）
       - ./data:/app/data
     restart: unless-stopped
     # 沙箱完整隔离（unshare -r -n -m -p -f）在 Docker 默认 seccomp/AppArmor 下不可用——
