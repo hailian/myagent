@@ -149,11 +149,21 @@ class PromptAssets:
 
 
 class AgentRegistry:
-    def __init__(self, specs: dict[str, AgentSpec] | None = None, *, assets: PromptAssets | None = None) -> None:
+    def __init__(
+        self,
+        specs: dict[str, AgentSpec] | None = None,
+        *,
+        assets: PromptAssets | None = None,
+        default_max_steps: int | None = None,
+    ) -> None:
         self._specs: dict[str, AgentSpec] = {}
         for name, spec in (specs or {}).items():
             self.register(spec if spec.name == name else spec.merged(name=name))
         self._assets = assets
+        # 默认步数预算（全库核对七 中-4）：MYAGENT_AGENT__MAX_STEPS 原先零消费方——
+        # defaults() 造 spec 时恒取 AgentSpec 的字段默认 12。None = 沿用字段默认；
+        # agents.yaml / override 里单独写了 max_steps 的 agent 不受影响（资产覆盖在后）。
+        self._default_max_steps = default_max_steps
         self.apply_assets()
 
     def apply_assets(self) -> None:
@@ -233,6 +243,8 @@ class AgentRegistry:
     def defaults(self) -> AgentRegistry:
         """The five business personas + supervisor, ready to use or override."""
         if not self._specs:
+            # 未单独指定步数预算的 agent 取 default_max_steps（None = 字段默认 12）
+            budget = {"max_steps": self._default_max_steps} if self._default_max_steps is not None else {}
             for name, persona in PERSONAS.items():
                 mode: AgentMode = (
                     "supervisor" if name == "supervisor" else ("plan_execute" if name == "data_analyst" else "react")
@@ -273,13 +285,24 @@ class AgentRegistry:
                         ]
                         if name != "kb_qa"
                         else ["knowledge_search", "memory_recall"],
+                        **budget,
                     )
                 )
         return self
 
 
-def build_registry(overrides: list[dict[str, Any]] | None = None, *, assets_path: Path | str | None = None) -> AgentRegistry:
-    registry = AgentRegistry(assets=PromptAssets(assets_path))
+def build_registry(
+    overrides: list[dict[str, Any]] | None = None,
+    *,
+    assets_path: Path | str | None = None,
+    max_steps: int | None = None,
+) -> AgentRegistry:
+    """默认 personas + overrides + agents.yaml 资产。
+
+    ``max_steps``：未单独指定步数预算的 agent 的默认值（MYAGENT_AGENT__MAX_STEPS）；
+    override 与资产里写了 ``max_steps`` 的 agent 不受影响（资产覆盖在后）。
+    """
+    registry = AgentRegistry(assets=PromptAssets(assets_path), default_max_steps=max_steps)
     registry.defaults()
     for override in overrides or []:
         name = override["name"]

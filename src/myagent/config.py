@@ -168,6 +168,7 @@ class MemorySettings(BaseModel):
     recall_top_k: int = 5
     recall_threshold: float = 0.55
     merge_threshold: float = 0.9
+    # 记忆抽取使用的模型档位（全库核对七 中-4：原先零消费方，抽取恒走 small 档）
     extract_tier: Tier = "small"
     extract_min_importance: float = 0.4
     summarize: bool = True
@@ -180,6 +181,8 @@ class ContextSettings(BaseModel):
 
 
 class AgentSettings(BaseModel):
+    # 默认步数预算：未在 agents.yaml / override 里单独指定 max_steps 的 agent 取此值
+    #（全库核对七 中-4：原先零消费方，实际生效的恒是 AgentSpec 的字段默认 12）
     max_steps: int = 12
     step_max_iterations: int = 5  # ReAct iterations allowed per plan step
     approval_policy: Literal["never", "dangerous", "write_and_dangerous"] = "dangerous"
@@ -208,7 +211,10 @@ class CacheSettings(BaseModel):
 
 
 class ToolsSettings(BaseModel):
-    enabled: list[str] | None = None  # None/[] = every built-in tool
+    # 内置/业务工具允许清单（全库核对七 中-4 接线）：None/[] = 全部；MCP 工具不受它限制
+    enabled: list[str] | None = None
+    # 全局禁用名单（含 MCP 后续注册的工具）：注册期跳过 + 调用期拒绝；
+    # MYAGENT_TOOLS__ENABLED/DISABLED 里对不上任何内置工具的名字启动时告警
     disabled: list[str] = Field(default_factory=list)
     sandbox_dir: Path | None = None  # defaults to <data_dir>/sandbox
     # 沙箱网络隔离（审计 P1-2）：unshare -r -n 起独立网络命名空间，沙箱代码

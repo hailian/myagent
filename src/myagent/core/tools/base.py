@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
@@ -29,6 +30,8 @@ from ...security.permissions import RISK_PERMISSIONS, Principal, has_permission
 from ...security.redact import redact_mapping
 from ...utils import json_dumps, parse_tool_arguments, truncate_text
 from ..types import ToolCall
+
+logger = logging.getLogger(__name__)
 
 
 class RiskLevel(StrEnum):
@@ -257,12 +260,17 @@ class ToolRegistry:
         approval_policy: str = "dangerous",  # never | dangerous | write_and_dangerous
         hide_unauthorized: bool = True,
         metrics: Any | None = None,
+        disabled: Iterable[str] = (),
     ) -> None:
         self.approval_policy = approval_policy
         self.hide_unauthorized = hide_unauthorized
         # 工具调用审计不走 listener（全库核对五 死代码清理：定义后全仓无传参方，
         # 生产审计经 runner._attach_audit 订阅 TOOL_RESULT 事件落库）
         self.metrics = metrics
+        # 运维禁用清单（全库核对七 中-4）：MYAGENT_TOOLS__DISABLED 原先零消费方——
+        # 配了禁用沙箱/外联工具照常注册执行。注册期跳过（含 MCP 后续注册）+ 调用期
+        # 拒绝，两处都认；禁用名单里的工具即使被别处直接塞进 _tools 也调不动。
+        self.disabled: set[str] = set(disabled)
         self._tools: dict[str, BaseTool] = {}
 
     # ───────────────────────── registration ─────────────────────────
@@ -270,6 +278,9 @@ class ToolRegistry:
         item = item if isinstance(item, BaseTool) else FunctionTool(item, **kwargs)
         if not item.name:
             raise ValueError("tools need a name")
+        if item.name in self.disabled:
+            logger.info("tool '%s' is disabled by configuration (MYAGENT_TOOLS__DISABLED) — not registered", item.name)
+            return item
         if item.name in self._tools and not replace:
             raise ValueError(f"tool '{item.name}' is already registered")
         self._tools[item.name] = item
@@ -362,7 +373,10 @@ class ToolRegistry:
         }
         started = time.perf_counter()
         status = "ok"
+        item: BaseTool | None = None
         try:
+            if call.name in self.disabled:
+                raise ToolPermissionDeniedError(f"tool '{call.name}' is disabled by configuration (MYAGENT_TOOLS__DISABLED)")
             item = self._tools.get(call.name)
             if item is None:
                 # 可用清单按调用者权限过滤（全库核对六 低项）：`hide_unauthorized`

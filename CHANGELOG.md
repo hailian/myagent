@@ -7,6 +7,10 @@
 
 ### Fixed
 
+#### 2026-12-02 全库核对第七轮（对应 list.md「第七轮」，条目编号即其 高/中/低-N）
+
+- **中-4 死配置接线**（`MYAGENT_TOOLS__ENABLED/DISABLED`、`AGENT__MAX_STEPS`、`MEMORY__EXTRACT_TIER`）：实测配 `TOOLS__DISABLED=["python_execute","http_request"]`、`TOOLS__ENABLED=["calculator"]` 后仍注册 18 个工具、`python_execute` 直调照常执行——三个字段全仓零消费方，运维"以为已关闭"是安全预期落空。`ToolRegistry` 新增 `disabled` 集合：注册期跳过（含 MCP 后续注册的工具，INFO 日志）+ 调用期 `ToolPermissionDeniedError`（模型模式 failed 结果 / strict 抛错）；`build_tool_registry` 按 `enabled` 过滤内置/业务工具（MCP 工具不受允许清单限制），`ENABLED/DISABLED` 里对不上任何内置工具的名字启动 WARNING（拼错同样危险）。`AgentRegistry(default_max_steps=)`：未在 agents.yaml / override 单独写 `max_steps` 的 agent 取 `MYAGENT_AGENT__MAX_STEPS`（资产覆盖仍在其后）；记忆抽取按 `MYAGENT_MEMORY__EXTRACT_TIER` 选档（原 `_small_llm` 写死 small）。`.env.example` 补「Tools / budgets」节。回归：`tests/test_round7_fixes.py` 7 条（旧码上全部失败）。
+
 #### 2026-12-01 全库核对第六轮（对应 list.md「第六轮」，条目编号即其 高/中/低-N）
 
 > **修复质量复查（2026-12-02）**：对上述修复做了三项独立核验——①全部新回归测试逐条放到**修复前**的源码（`1ea7293`）上运行——终版结果：后端 `tests/test_round6_fixes.py` 50 条中 44 条失败、2 条原样挂死（OCR 死锁即缺陷）、4 条通过属预期（3 条是设计上的等价守卫；"空首帧保留 model"针对修复阶段自身引入的回归，旧码本无此缺陷，对中间提交 `11a474a` 运行则失败）；前端修复阶段新增 8 条全部失败，复查补的低项批 16 条中 13 条失败（3 条等价守卫）——确认测试钉住的是缺陷行为而不是新 API 报错，并据此修正了 5 条在旧码上也通过的空转测试（见下方"第六轮回归测试补强"）；②手工端到端复跑沙箱/文件工具/流式等高风险路径；③逐笔重读 diff 找修复自身引入的回归。复查发现并返工的问题记录在本段之下，每条注明它修的是哪一笔。原始复现脚本位于 `/tmp`（机器重启后已清理）——**持久化的复现证据是 `tests/test_round6_fixes.py` 与 `web/src/test/chatViewFlow.test.tsx` 等回归测试本身**，list.md 各条的证据路径以测试为准。

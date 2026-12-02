@@ -27,7 +27,14 @@ from ..utils import resolve_asset
 def build_tool_registry(settings: Settings, metrics: Any | None = None) -> ToolRegistry:
     """All built-in tools + optional integrations configured by settings."""
     # metrics 接线：原实现恒 None，/metrics 的 tool_calls_total 永不产生（审计 P2）
-    registry = ToolRegistry(approval_policy=settings.agent.approval_policy, metrics=metrics)
+    #
+    # enabled/disabled 接线（全库核对七 中-4）：两个字段原先零消费方——运维配
+    # MYAGENT_TOOLS__DISABLED=["python_execute","http_request"] 后 18 个工具照常注册、
+    # 沙箱照常执行，"以为已关闭"是安全预期落空。disabled 是全局禁用名单（含 MCP 后续
+    # 注册的工具）；enabled 是内置/业务工具的允许清单（None/[] = 全部）。
+    enabled = set(settings.tools.enabled or [])
+    disabled = set(settings.tools.disabled)
+    registry = ToolRegistry(approval_policy=settings.agent.approval_policy, metrics=metrics, disabled=disabled)
     web_search = builtin.web_search_tool(_search_backend(settings))
     tools: list[Any] = [
         builtin.calculator,
@@ -46,6 +53,18 @@ def build_tool_registry(settings: Settings, metrics: Any | None = None) -> ToolR
     from myagent.tools.business import business_tools
 
     tools.extend(business_tools())
+    known = {tool.name for tool in tools}
+    # 拼错的名字静默无效同样是"以为已关闭"：对不上任何内置工具的名字告警
+    for label, names in (("ENABLED", enabled), ("DISABLED", disabled)):
+        unknown = sorted(names - known)
+        if unknown:
+            logging.getLogger(__name__).warning(
+                "MYAGENT_TOOLS__%s references unknown tool name(s) %s — no built-in tool matches",
+                label,
+                unknown,
+            )
+    if enabled:
+        tools = [tool for tool in tools if tool.name in enabled]
     registry.register_all(tools)
     return registry
 
@@ -93,7 +112,10 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
     knowledge_llm = router.llm() if not settings.offline else _demo_llm(router)
     knowledge = build_knowledge(settings, embedder, metrics=metrics, llm=knowledge_llm)
     memory_llm = router.llm() if not settings.offline else _demo_llm(router)
-    memory = build_memory(settings, embedder, memory_llm, extract_llm=_small_llm(router)) if settings.memory.enabled else None
+    # 记忆抽取按 MYAGENT_MEMORY__EXTRACT_TIER 选档（全库核对七 中-4：原 _small_llm 写死
+    # small，配置改 large 毫无效果）
+    extract_llm = _tier_llm(router, tier=settings.memory.extract_tier) if not settings.offline else _demo_llm(router)
+    memory = build_memory(settings, embedder, memory_llm, extract_llm=extract_llm) if settings.memory.enabled else None
     registry = build_tool_registry(settings, metrics)
     cache = None
     if settings.cache.enabled:
@@ -122,7 +144,9 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
         router=router,
         registry=registry,
         # prompts/agents.yaml：CWD 相对（仓库布局，可热加载）优先，包内副本兜底（wheel 安装）
-        agents=build_registry(assets_path=resolve_asset("prompts/agents.yaml")),
+        # max_steps：未在 agents.yaml / override 里单独指定的 agent 取 MYAGENT_AGENT__MAX_STEPS
+        #（全库核对七 中-4：该配置原先零消费方，实际生效的恒是 AgentSpec 的默认 12）
+        agents=build_registry(assets_path=resolve_asset("prompts/agents.yaml"), max_steps=settings.agent.max_steps),
         authenticator=Authenticator(settings.auth),
         embedder=embedder,
         memory=memory,
@@ -246,10 +270,14 @@ def _demo_llm(router: ModelRouter):
     return router._llms.get("demo") or router._llms.setdefault("demo", DemoLLM(model="demo-rules", pricing=spec.pricing))  # noqa: SLF001
 
 
-def _small_llm(router: ModelRouter):
-    """The router's small-tier model for cheap tasks (extraction, judging)."""
-    decision = router.select(tier="small")
+def _tier_llm(router: ModelRouter, *, tier: str):
+    """The router's model for a tier (cheap extraction/judging etc.)."""
+    decision = router.select(tier=tier)
     return decision.llm
+
+
+# 兼容旧名（测试/外部按原名引用）
+_small_llm = _tier_llm
 
 
 __all__ = ["AppState", "build_state", "build_tool_registry", "startup", "shutdown"]
