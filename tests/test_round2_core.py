@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import sys
 import time
 
 import pytest
@@ -309,12 +310,22 @@ def test_ssrf_blocklist_covers_cgnat():
 def test_jail_bootstrap_uses_unique_temp_dir():
     """全库核对二 低-32：监狱目录唯一化。第六轮 低项迁移契约——命名空间内 mktemp
     的目录 pivot 后清不掉（trap 指向新根不存在的路径），改为**父进程 mkdtemp**
-    创建并传入（唯一性不变）、退出后父进程回收；bootstrap 只消费 @JAIL@ 占位。"""
-    from myagent.tools.sandbox import _JAIL_BOOTSTRAP, _JAIL_PROBE_SCRIPT
+    创建、退出后父进程回收（唯一性不变）。第六轮质量复查再迁移：宿主路径一律经
+    环境变量（MYAGENT_JAIL/…）传入 bootstrap，不再做源码文本占位替换。"""
+    from pathlib import Path
 
-    assert 'J="@JAIL@"' in _JAIL_BOOTSTRAP and 'J="@JAIL@"' in _JAIL_PROBE_SCRIPT
-    assert "mktemp -d" not in _JAIL_BOOTSTRAP and "mktemp -d" not in _JAIL_PROBE_SCRIPT
-    assert ".myagent-jail-$$" not in _JAIL_BOOTSTRAP and ".myagent-jail-probe-$$" not in _JAIL_PROBE_SCRIPT
+    from myagent.tools.sandbox import _JAIL_BOOTSTRAP, _JAIL_PROBE_SCRIPT, _jail_env
+
+    for script in (_JAIL_BOOTSTRAP, _JAIL_PROBE_SCRIPT):
+        assert 'J="$MYAGENT_JAIL"' in script
+        assert "mktemp -d" not in script and "$$" not in script  # 无固定名/无命名空间内建目录
+        for placeholder in ("@JAIL@", "@VENV@", "@WORKSPACE@", "@PYTHON@", "@SCRIPT@"):
+            assert placeholder not in script  # 路径不进 shell 源码文本（高-1 注入面根除）
+    env = _jail_env({"PATH": "/usr/bin"}, Path("/tmp/.jail-x"), Path("/ws"), Path("/ws/run_1.py"))
+    assert env["MYAGENT_JAIL"] == "/tmp/.jail-x" and env["MYAGENT_WORKSPACE"] == "/ws"
+    assert env["MYAGENT_SCRIPT"] == "/ws/run_1.py" and env["MYAGENT_PYTHON"] == sys.executable
+    # 用户代码启动前 unset：沙箱内看不到宿主路径变量
+    assert "unset MYAGENT_JAIL MYAGENT_VENV MYAGENT_WORKSPACE MYAGENT_PYTHON MYAGENT_SCRIPT" in _JAIL_BOOTSTRAP
 
 
 async def test_usage_counted_once_per_model_call(settings):

@@ -22,6 +22,7 @@ and keep network egress disabled there.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import logging
 import os
@@ -154,63 +155,77 @@ def _kill_tree(process: subprocess.Popen) -> None:
         os.killpg(process.pid, signal.SIGKILL)
 
 
-_PR_SET_CHILD_SUBREAPER = 36
-
-
-def _set_child_subreaper() -> None:
-    """本进程登记为 child subreaper（全库核对六 低项）：降级模式（无 pidns）下
-    setsid 孤儿在主进程退出后被收养给最近的 subreaper——登记后它们成为本进程的
-    子进程，收尾按 ppid 扫描即可确定性补杀，不依赖轮询采样的运气。"""
-    try:
-        import ctypes
-
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.prctl(_PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
-    except Exception:  # noqa: BLE001 - 尽力而为；不可用时退回轮询采样 + killpg
-        pass
-
-
-def _reparented_children() -> list[int]:
-    """被收养到本进程名下的子进程（原 setsid 孤儿），排除给定的主进程 pid。"""
-    mine = os.getpid()
-    out: list[int] = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            with open(f"/proc/{entry}/stat", "rb") as fh:
-                stat = fh.read().decode("utf-8", "replace")
-        except OSError:
-            continue
-        close = stat.rfind(")")
-        if close < 0:
-            continue
-        try:
-            ppid = int(stat[close + 2 :].split()[1])
-        except (IndexError, ValueError):
-            continue
-        if ppid == mine:
-            out.append(int(entry))
-    return out
-
-
 # 沙箱输出读侧上限（全库核对六 中-4）：单流累计超过即杀进程收场。
 # 截断语义在 python_execute 的 truncate_text 保持不变——这里只保证**物化前**有界。
 _MAX_PIPE_BYTES = 4 * 1024 * 1024
 
 
-def _read_bounded(stream, sink: list, overflow: threading.Event) -> None:
-    """Read a pipe into ``sink`` until EOF or the byte cap; set ``overflow`` past the cap."""
+def _read_bounded(fd: int, sink: list[str], overflow: threading.Event) -> None:
+    """Read a pipe fd into ``sink`` until EOF or the byte cap; set ``overflow`` past the cap.
+
+    直接 ``os.read`` 原始 fd（质量复查）：经 TextIOWrapper 读取时主线程 ``close()``
+    与读线程阻塞中的 ``read()`` 存在解释器级锁纠缠；原始 fd 的 close 是裸系统调用。
+    UTF-8 用增量解码——按块 ``decode`` 会把跨块的多字节字符切成替换符。"""
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
     total = 0
     while True:
-        chunk = stream.read(65536)
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            return
         if not chunk:
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                sink.append(tail)
             return
         total += len(chunk)
-        sink.append(chunk)
+        text = decoder.decode(chunk)
+        if text:
+            sink.append(text)
         if total > _MAX_PIPE_BYTES:
             overflow.set()
             return  # 停止读取；调用方杀进程，写满的管道让子进程 write 收场
+
+
+# 非监狱模式（无 pidns）专用的收割包装器（全库核对六 低项，质量复查改版）：
+# setsid 脱离进程组的孙进程在主进程退出后成为孤儿；`os._exit` 又会绕过子侧 atexit。
+# 包装器把自己登记为 child subreaper——孤儿被收养为**包装器**的子进程，主进程一退出
+# 即逐个 SIGKILL 并收割，确定性的、不依赖 /proc 轮询采样。原先的做法是给 API 进程
+# 本身设 subreaper（进程级全局副作用：此后所有被遗弃的后代都挂到 API 进程名下）
+# 并每 50ms 全量扫描 /proc（本机实测 ~10% 单核/次执行，进程多的主机线性放大）。
+# 信号死亡按 128+N 透传（与 unshare 包装层约定一致）。
+_REAPER_WRAPPER = r"""
+import ctypes, os, signal, subprocess, sys
+
+ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+child = subprocess.Popen(sys.argv[1:])
+rc = child.wait()
+me = os.getpid()
+for entry in os.listdir("/proc"):
+    if not entry.isdigit() or int(entry) == child.pid:
+        continue
+    try:
+        with open(f"/proc/{entry}/stat", "rb") as handle:
+            stat = handle.read().decode("utf-8", "replace")
+    except OSError:
+        continue
+    close = stat.rfind(")")
+    try:
+        ppid = int(stat[close + 2 :].split()[1])
+    except (IndexError, ValueError):
+        continue
+    if ppid != me:
+        continue
+    try:
+        os.kill(int(entry), signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        os.waitpid(int(entry), os.WNOHANG)
+    except ChildProcessError:
+        pass
+sys.exit(rc if rc >= 0 else 128 - rc)
+"""
 
 
 _UNSHARE_PATH: str | None | bool = None  # None=未探测；False=不可用；str=可执行文件路径
@@ -248,7 +263,10 @@ mount --make-rprivate /
 # 而 pivot_root 之后 "$J" 就是新根——trap 里的 umount/rm 指向新根中不存在的路径，
 # 宿主 /tmp 的目录（tmpfs 挂载点）从来清不掉，每次执行残留一个。现在父进程
 # mkdtemp、等待进程退出（命名空间随之销毁、tmpfs 卸载）后 rmtree 挂载点。
-J="@JAIL@"
+# 监狱目录/venv/工作区/解释器/脚本一律经环境变量传入（全库核对六 高-1 质量复查）：
+# 原先是字符串替换进 sh -c 的源码文本——路径里的引号/元字符即注入面，只能靠上游
+# 白名单兜。环境变量不参与 shell 解析，从根上消除该注入面；用户代码启动前 unset。
+J="$MYAGENT_JAIL"
 cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J" 2>/dev/null || true; }
 trap cleanup EXIT
 mkdir -p "$J"
@@ -278,9 +296,12 @@ mount --bind -o ro /etc "$J/etc" 2>/dev/null || true
 # /proc 由 unshare --mount-proc 在新 pidns 挂载（只见监狱内进程）——bind 进监狱，
 # 子侧 atexit 的后代清理才能工作（全库核对一 高-2：宿主进程列表同样不可见）
 mount --bind /proc "$J/proc"
-mkdir -p "$J@VENV@" "$J@WORKSPACE@"
-mount --bind -o ro "@VENV@" "$J@VENV@"
-mount --bind "@WORKSPACE@" "$J@WORKSPACE@"
+mkdir -p "$J$MYAGENT_WORKSPACE"
+if [ -n "${MYAGENT_VENV:-}" ]; then
+  mkdir -p "$J$MYAGENT_VENV"
+  mount --bind -o ro "$MYAGENT_VENV" "$J$MYAGENT_VENV"
+fi
+mount --bind "$MYAGENT_WORKSPACE" "$J$MYAGENT_WORKSPACE"
 touch "$J/dev/null" "$J/dev/urandom" "$J/dev/zero"
 mount --bind /dev/null "$J/dev/null"
 mount --bind /dev/urandom "$J/dev/urandom"
@@ -302,14 +323,16 @@ rmdir /.old_root 2>/dev/null || true
 # 不用 exec（全库核对六 低项）：exec 用内层 sh 替换本 shell 后，上方 trap cleanup
 # EXIT 永不触发——宿主 /tmp 每次执行残留一个 .myagent-jail-* 目录（实测 1847→1848
 # 只增不减）。改为普通调用：内层 sh exec python，python 退出后本 shell 继续、
-# trap 清理挂载与目录，退出状态透传 python 的。
-/bin/sh -c 'cd "$1" && exec "$2" -I -B "$3"' sh "@WORKSPACE@" "@PYTHON@" "@SCRIPT@"
+# trap 清理挂载与目录，退出状态透传 python 的。宿主路径变量在用户代码启动前 unset。
+W="$MYAGENT_WORKSPACE" P="$MYAGENT_PYTHON" S="$MYAGENT_SCRIPT"
+unset MYAGENT_JAIL MYAGENT_VENV MYAGENT_WORKSPACE MYAGENT_PYTHON MYAGENT_SCRIPT
+/bin/sh -c 'cd "$1" && exec "$2" -I -B "$3"' sh "$W" "$P" "$S"
 """
 
 _JAIL_PROBE_SCRIPT = """\
 set -eu
 mount --make-rprivate /
-J="@JAIL@"
+J="$MYAGENT_JAIL"
 cleanup() { umount -R "$J" 2>/dev/null || true; rm -rf "$J" 2>/dev/null || true; }
 trap cleanup EXIT
 mkdir -p "$J"
@@ -336,11 +359,11 @@ def _fs_jail_works(unshare: str) -> bool:
         probe_ws = tempfile.mkdtemp(prefix="myagent-jail-probe-")
         jail_dir = Path(tempfile.mkdtemp(prefix=".myagent-jail-probe-"))
         try:
-            bootstrap = _JAIL_PROBE_SCRIPT.replace("@JAIL@", str(jail_dir))
             probe = subprocess.run(  # noqa: S603 - fixed argv probe
-                [unshare, "-r", "-n", "-m", "-p", "-f", "--mount-proc", "/bin/sh", "-c", bootstrap],
+                [unshare, "-r", "-n", "-m", "-p", "-f", "--mount-proc", "/bin/sh", "-c", _JAIL_PROBE_SCRIPT],
                 capture_output=True,
                 timeout=20,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "MYAGENT_JAIL": str(jail_dir)},
             )
             _FS_JAIL_OK = probe.returncode == 0
         except Exception:
@@ -358,8 +381,8 @@ def _isolation_prefix(
 
     netns（-n）与文件系统监狱（-m + pivot_root bootstrap）共用一次 unshare：
     ``unshare -r [-n] [-m] [sh -c <bootstrap>]``。监狱模式下解释器与脚本路径
-    由 bootstrap 内部携带，调用方 argv 不再追加 python；jail_dir 由父进程
-    创建（bootstrap 内 @JAIL@ 占位），退出后由父进程回收（低项）。
+    由 bootstrap 经环境变量读取（见 ``_jail_env``），调用方 argv 不再追加 python；
+    jail_dir 由父进程创建，退出后由父进程回收（低项）。
     """
     warnings: list[str] = []
     unshare = _unshare_path()
@@ -401,19 +424,21 @@ def _isolation_prefix(
     if not (want_net or fs_ready):
         return [], False, warnings
     if fs_ready:
-        venv = Path(sys.prefix).resolve()
-        bootstrap = _JAIL_BOOTSTRAP
-        bootstrap = bootstrap.replace("@JAIL@", str(jail_dir))
-        if venv != Path(sys.base_prefix).resolve():
-            bootstrap = bootstrap.replace("@VENV@", str(venv))
-        else:  # 非 venv 环境（系统 Python）：/usr 绑定已覆盖解释器，无需镜像
-            bootstrap = bootstrap.replace('mkdir -p "$J@VENV@" "$J@WORKSPACE@"', 'mkdir -p "$J@WORKSPACE@"')
-            bootstrap = bootstrap.replace('mount --bind "@VENV@" "$J@VENV@"\n', "")
-        bootstrap = bootstrap.replace("@WORKSPACE@", str(workspace))
-        bootstrap = bootstrap.replace("@PYTHON@", sys.executable)
-        bootstrap = bootstrap.replace("@SCRIPT@", str(script))
-        return [unshare, *flags, "/bin/sh", "-c", bootstrap], True, warnings
+        return [unshare, *flags, "/bin/sh", "-c", _JAIL_BOOTSTRAP], True, warnings
     return [unshare, *flags], False, warnings
+
+
+def _jail_env(env: dict[str, str], jail_dir: Path, workspace: Path, script: Path) -> dict[str, str]:
+    """bootstrap 读取的宿主路径（全库核对六 高-1 质量复查：经环境变量、不做字符串替换）。
+    非 venv 环境（系统 Python）不设 MYAGENT_VENV——/usr 绑定已覆盖解释器。"""
+    env["MYAGENT_JAIL"] = str(jail_dir)
+    venv = Path(sys.prefix).resolve()
+    if venv != Path(sys.base_prefix).resolve():
+        env["MYAGENT_VENV"] = str(venv)
+    env["MYAGENT_WORKSPACE"] = str(workspace)
+    env["MYAGENT_PYTHON"] = sys.executable
+    env["MYAGENT_SCRIPT"] = str(script)
+    return env
 
 
 def _limits_script(cpu: int, mem: int, fsize: int) -> str:
@@ -511,7 +536,6 @@ def run_python(
         # 监狱根目录由父进程创建（全库核对六 低项）：命名空间内 mktemp + trap 清理
         # 从来清不掉宿主挂载点（pivot 后 "$J" 即新根）——进程退出、命名空间销毁、
         # tmpfs 卸载之后由父进程 rmtree。
-        _set_child_subreaper()
         jail_dir = Path(tempfile.mkdtemp(prefix=".myagent-jail-"))
         prefix, jailed, degraded = _isolation_prefix(isolate_net, isolate_fs, cwd, script, jail_dir)
         for message in degraded:
@@ -520,16 +544,19 @@ def run_python(
             shutil.rmtree(jail_dir, ignore_errors=True)  # 未启用监狱：目录立即回收
         # 监狱模式下 bootstrap 内部已携带 chroot + python -I -B script
         argv = [*prefix] if jailed else [*prefix, sys.executable, "-I", "-B", str(script)]
+        env = _child_env(cwd)
+        if jailed:
+            _jail_env(env, jail_dir, cwd, script)
+        else:
+            # 无 pidns：套收割包装器（孤儿收养 + 补杀，见 _REAPER_WRAPPER）
+            argv = [sys.executable, "-I", "-S", "-c", _REAPER_WRAPPER, *argv]
         process = subprocess.Popen(  # noqa: S603 - fixed argv, user code lives in the file
             argv,
             cwd=cwd,
-            env=_child_env(cwd),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,  # own process group → kill children too
-            text=True,
-            encoding="utf-8",
-            errors="replace",
         )
     except Exception:
         script.unlink(missing_ok=True)
@@ -543,26 +570,16 @@ def run_python(
         out_parts: list[str] = []
         err_parts: list[str] = []
         readers = [
-            threading.Thread(target=_read_bounded, args=(process.stdout, out_parts, overflow), daemon=True),
-            threading.Thread(target=_read_bounded, args=(process.stderr, err_parts, overflow), daemon=True),
+            threading.Thread(target=_read_bounded, args=(process.stdout.fileno(), out_parts, overflow), daemon=True),
+            threading.Thread(target=_read_bounded, args=(process.stderr.fileno(), err_parts, overflow), daemon=True),
         ]
         for reader_thread in readers:
             reader_thread.start()
-        # 子进程退出后由 atexit 清理 setsid 孤儿；os._exit(0) 会绕过 atexit——且
-        # 降级模式（无 pidns，如 isolate_fs=off 或监狱自检失败）下孤儿与宿主同处
-        # 一个 pidns，会真的存活（实测 40s 的 sleep 进程在执行结束后仍在）。退出
-        # 前快照后代 pid，收尾时补杀（监狱模式 pidns 隔离，宿主扫描天然为空集）。
-        preexisting = _descendant_pids(process.pid)
         # 三种收场：正常退出 / 读侧溢出 / 墙钟到期——溢出时子进程多半阻塞在
         # write 上（读端已停止），必须主动杀而不能等它退出（实测干等满 timeout）。
+        # 孤儿收场不在这里轮询：监狱模式 pidns 随 init 退出清空，降级模式由包装器收割。
         deadline = time.monotonic() + timeout + 5
-        timed_out = False
-        seen_descendants: set[int] = set()
-        while True:
-            # 轮询期间累积观察到的后代（孤儿可能在快照点之后才诞生）
-            seen_descendants.update(_descendant_pids(process.pid))
-            if process.poll() is not None:
-                break
+        while process.poll() is None:
             if overflow.is_set():
                 _kill_tree(process)
                 with contextlib.suppress(Exception):
@@ -574,34 +591,20 @@ def run_python(
                 _kill_tree(process)
                 with contextlib.suppress(Exception):
                     process.wait(timeout=5)
-                timed_out = True
                 err_parts.append(f"\n[myagent] execution timed out after {timeout}s")
                 break
             time.sleep(0.05)
-        # 快照/轮询观察到的后代若还活着（setsid 脱离进程组、killpg 杀不到），补杀。
-        # 观察窗口（50ms 轮询）之后新起的进程仍可能漏网，因此配合 subreaper 收养：
-        # 孤儿在主进程退出后被收养为本进程子进程，按 ppid 扫描确定性补杀并收割。
-        for pid in seen_descendants | set(preexisting):
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGKILL)
-        for pid in _reparented_children():
-            if pid == process.pid:
-                continue
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGKILL)
-            with contextlib.suppress(ChildProcessError):
-                os.waitpid(pid, os.WNOHANG)
-        # setsid 孙进程仍持有管道（继承 fd）：关闭本端读端并放弃读取，保证有界返回
-        for stream in (process.stdout, process.stderr):
-            with contextlib.suppress(Exception):
-                stream.close()
+        # 进程树已收场 → 管道写端全部关闭 → 读线程见 EOF 退出；之后才关 fd。
+        # 仍有后代持有管道的病态情形：不 close 正被读的 fd（留一条告警，让线程自便）。
         for reader_thread in readers:
             reader_thread.join(timeout=5)
+        for stream, reader_thread in zip((process.stdout, process.stderr), readers, strict=True):
+            if reader_thread.is_alive():
+                logger.warning("sandbox pipe reader did not reach EOF; leaving fd %d open", stream.fileno())
+            else:
+                with contextlib.suppress(OSError):
+                    stream.close()
         out, err = "".join(out_parts), "".join(err_parts)
-        if timed_out:
-            # 与原 communicate(timeout) 语义一致：墙钟到期也要等子进程树收净
-            with contextlib.suppress(Exception):
-                process.wait(timeout=5)
     finally:
         script.unlink(missing_ok=True)
         shutil.rmtree(jail_dir, ignore_errors=True)  # 命名空间已随进程销毁，挂载点可删（低项）
