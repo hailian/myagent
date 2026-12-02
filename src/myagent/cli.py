@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from .config import _LOOPBACK_HOSTS, Settings
-from .errors import EmbeddingError, SandboxIsolationError
+from .errors import EmbeddingError, InvalidDocumentError, SandboxIsolationError
 from .logging import setup_logging
 
 ASCII_BANNER = r"""
@@ -154,6 +154,7 @@ async def cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
     knowledge = state.services.knowledge
     targets = [Path(p) for p in args.paths]
     total = 0
+    rejected = 0
     try:
         for target in targets:
             if target.is_dir():
@@ -161,7 +162,13 @@ async def cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
             else:
                 files = [target]
             for path in files:
-                document = await knowledge.ingest_file(path, kb=args.kb, principal=principal)
+                try:
+                    document = await knowledge.ingest_file(path, kb=args.kb, principal=principal)
+                except InvalidDocumentError as exc:
+                    # 单个文件处理不了（类型不支持/损坏/无文本）：报出来并继续处理其余文件（全库核对七 中-10）
+                    rejected += 1
+                    print(f"✗ {path.name}: {exc.message}")
+                    continue
                 print(f"✓ {path.name}: {document.chunk_count} chunks → kb={args.kb}")
                 total += 1
     except EmbeddingError as exc:
@@ -171,8 +178,10 @@ async def cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
         return 1
     stats = await knowledge.stats(args.kb)
     print(f"知识库 {args.kb}: {stats['documents']} 篇文档 / {stats['chunks']} 个块")
+    if rejected:
+        print(f"{rejected} 个文件未能入库（见上）")
     await state.services.aclose()
-    return 0
+    return 1 if rejected else 0
 
 
 async def cmd_reembed(args: argparse.Namespace, settings: Settings) -> int:

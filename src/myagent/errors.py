@@ -186,6 +186,18 @@ class RetrievalError(AppError):
     code = "retrieval_error"
 
 
+class InvalidDocumentError(RetrievalError):
+    """用户上传的文档无法处理（类型不支持 / 文件损坏 / 无可提取文本 / 解压超限）。
+
+    全库核对七 中-10：第四轮把损坏 DOCX 的裸异常换成 RetrievalError，但它没有声明
+    status_code（继承 500）——用户选错文件被记成服务端故障，污染 5xx 告警，客户端也无从
+    据状态码提示用户。输入类错误一律 422；缺可选依赖等服务端配置问题仍是 RetrievalError。
+    """
+
+    code = "invalid_document"
+    status_code = 422
+
+
 class EmbeddingError(AppError):
     """本地嵌入模型加载/推理失败（如离线环境缺模型权重）。"""
 

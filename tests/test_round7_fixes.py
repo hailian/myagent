@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import os
@@ -1032,3 +1033,74 @@ async def test_rerank_over_budget_stops_the_run(settings, tmp_path: Path):
         assert len(llm.calls) == 0, "预算被召回重排打穿：主模型一次都不得调用"
     finally:
         vector_store.close()
+
+
+# ───────────────────────── 中-10：用户输入类入库错误 → 422 而非 500 ─────────────────────────
+
+
+async def test_bad_uploads_are_422_not_500(tmp_path: Path):
+    """中-10（真实 uvicorn）：.exe / 损坏 docx / 空 pdf / 纯空白文本——原实现全部 500 retrieval_error
+    （第四轮只换了异常类，RetrievalError 没声明 status_code）。用户选错文件不是服务端故障。"""
+    from tests.test_api import EDITOR_KEY, _live_server
+    from tests.test_api import make_settings as api_settings
+
+    headers = {"X-API-Key": EDITOR_KEY}
+    cases = [
+        ("report.exe", b"MZ\x90\x00binary", "application/octet-stream"),
+        ("bad.docx", b"PK\x03\x04corrupt-not-a-zip", "application/octet-stream"),
+        ("empty.pdf", b"", "application/pdf"),
+        ("blank.md", "   \n\t ", "text/markdown"),
+    ]
+    async with _live_server(api_settings(tmp_path)) as (http, _state):
+        for name, payload, mime in cases:
+            response = await http.post(
+                "/api/v1/kb/ingest/file", headers=headers, data={"kb": "support"}, files={"file": (name, payload, mime)}
+            )
+            assert response.status_code == 422, (name, response.status_code, response.text)
+            body = response.json()["error"]
+            assert body["code"] == "invalid_document" and body["retryable"] is False and body["message"], (name, body)
+        # 对照：正常文本仍 200
+        good = await http.post(
+            "/api/v1/kb/ingest/file", headers=headers, data={"kb": "support"}, files={"file": ("ok.md", "保修十二个月", "text/markdown")}
+        )
+        assert good.status_code == 200, good.text
+
+
+def test_invalid_document_error_is_a_retrieval_error():
+    """中-10：兼容既有调用方——InvalidDocumentError 仍是 RetrievalError 的子类，只是状态码不同。"""
+    from myagent.errors import InvalidDocumentError, RetrievalError
+
+    assert issubclass(InvalidDocumentError, RetrievalError)
+    assert RetrievalError("x").status_code == 500 and InvalidDocumentError("x").status_code == 422
+    assert InvalidDocumentError("x").to_dict()["code"] == "invalid_document"
+
+
+async def test_cli_ingest_reports_bad_file_and_continues(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    """中-10：CLI ingest 遇到处理不了的文件报 ✗ 并继续处理其余文件，退出码 1。"""
+    from myagent import cli
+
+    good = tmp_path / "good.md"
+    good.write_text("保修十二个月", encoding="utf-8")
+    bad = tmp_path / "bad.exe"
+    bad.write_bytes(b"MZ\x90\x00")
+    settings = make_settings(tmp_path)
+    state = cli._build_state(settings)  # noqa: SLF001
+    try:
+        from tests.fake_embedder import FakeEmbedder
+
+        state.services.knowledge.embedder = FakeEmbedder()
+        ingest_calls = []
+        original = state.services.knowledge.ingest_file
+
+        async def recording(path, **kwargs):  # noqa: ANN001, ANN202
+            ingest_calls.append(Path(path).name)
+            return await original(path, **kwargs)
+
+        monkeypatch.setattr(state.services.knowledge, "ingest_file", recording)
+        monkeypatch.setattr(cli, "_build_state", lambda _settings: state)
+        code = await cli.cmd_ingest(argparse.Namespace(paths=[str(bad), str(good)], kb="support"), settings)
+    finally:
+        await state.services.aclose()
+    out = capsys.readouterr().out
+    assert "✗ bad.exe" in out and "unsupported file type" in out and "✓ good.md" in out
+    assert ingest_calls == ["bad.exe", "good.md"] and code == 1

@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..errors import RetrievalError
+from ..errors import InvalidDocumentError, RetrievalError
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ def _docx_uncompressed_size(path: Path) -> int:
         with zipfile.ZipFile(path) as archive:
             return int(sum(info.file_size for info in archive.infolist()))
     except zipfile.BadZipFile as exc:
-        raise RetrievalError(f"cannot read DOCX '{path.name}': {exc}") from exc
+        raise InvalidDocumentError(f"cannot read DOCX '{path.name}': {exc}") from exc
 
 _MARKDOWN_NOISE = re.compile(r"<[^>]+>|\{[^}]{0,80}\}")
 
@@ -57,7 +57,7 @@ def parse_file(path: Path | str, ocr: Any | None = None) -> tuple[str, list[tupl
         return _clean(_parse_html(path.read_text(encoding="utf-8", errors="replace"))), None
     if suffix in (".json", ".yaml", ".yml", ".csv", ".py", ".jsonl", ".sql"):
         return _clean(path.read_text(encoding="utf-8", errors="replace")), None
-    raise RetrievalError(f"unsupported file type '{suffix}' for knowledge ingestion")
+    raise InvalidDocumentError(f"unsupported file type '{suffix}' for knowledge ingestion")
 
 
 def parse_bytes(data: bytes, filename: str, ocr: Any | None = None) -> tuple[str, list[tuple[int, int, int]] | None]:
@@ -120,7 +120,7 @@ def _parse_pdf(path: Path, ocr: Any | None = None) -> tuple[str, list[tuple[int,
     try:
         reader = PdfReader(str(path))
     except Exception as exc:  # noqa: BLE001 - corrupt/encrypted files
-        raise RetrievalError(f"cannot read PDF '{path.name}': {exc}") from exc
+        raise InvalidDocumentError(f"cannot read PDF '{path.name}': {exc}") from exc
     text, page_map = _pdf_pages(reader)
     if ocr is not None and _should_ocr(text, ocr):
         return _parse_pdf_with_ocr(path, ocr)
@@ -141,7 +141,9 @@ def _parse_pdf_with_ocr(path: Path, ocr: Any) -> tuple[str, list[tuple[int, int,
     try:
         from .ocr_ppocrv6 import get_ocr
     except ImportError as exc:  # pragma: no cover - onnxruntime/pymupdf/cv2 missing
-        raise RetrievalError("扫描版 PDF 需要 OCR 支持：pip install 'myagent[ocr]'（onnxruntime/pymupdf/opencv）") from exc
+        raise InvalidDocumentError(
+            "扫描版 PDF 需要 OCR 支持：请部署 pip install 'myagent[ocr]'（onnxruntime/pymupdf/opencv）后重试"
+        ) from exc
     model_dir = getattr(ocr, "model_dir", None) or Path("data/models/ppocrv6")
     pipeline = get_ocr(
         model_dir,
@@ -173,14 +175,14 @@ def _parse_docx(path: Path) -> tuple[str, list[tuple[int, int, int]] | None]:
     uncompressed = _docx_uncompressed_size(path)
     if uncompressed > _MAX_DOCX_UNCOMPRESSED:
         limit_mb = _MAX_DOCX_UNCOMPRESSED // 1024 // 1024
-        raise RetrievalError(
+        raise InvalidDocumentError(
             f"DOCX '{path.name}' 解压后约 {uncompressed / 1024 / 1024:.0f}MB，超过 {limit_mb}MB 上限"
             "（高压缩比文件可解压放大数百倍）；请拆分后分别上传"
         )
     try:
         document = docx.Document(str(path))
     except Exception as exc:  # noqa: BLE001 - 损坏/非 zip 文件：用户输入错误 → 领域异常而非裸 500（全库核对四 低-23，与 PDF 路径同口径）
-        raise RetrievalError(f"cannot read DOCX '{path.name}': {exc}") from exc
+        raise InvalidDocumentError(f"cannot read DOCX '{path.name}': {exc}") from exc
     paragraphs = [p.text.strip() for p in document.paragraphs if p.text.strip()]
     for table in document.tables:  # tables carry real content in business docs
         for row in table.rows:

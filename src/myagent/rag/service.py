@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..errors import PermissionDeniedError, RetrievalError
+from ..errors import InvalidDocumentError, PermissionDeniedError, RetrievalError
 from ..security.permissions import Principal, has_permission
 from ..utils import new_id
 from .chunking import chunk_with_metadata
@@ -272,7 +272,7 @@ class KnowledgeService:
         self._require_write(principal)
         text, page_map = await _to_thread(parse_bytes, data, filename, self.ocr)
         if not text.strip():
-            raise RetrievalError(f"'{filename}' contains no extractable text")
+            raise InvalidDocumentError(f"'{filename}' contains no extractable text")
         resolved_title = title or guess_title(filename, text)
         return await self.ingest_text(
             text,
