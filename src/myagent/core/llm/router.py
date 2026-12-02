@@ -32,14 +32,7 @@ _TIER_RANK = {"small": 0, "medium": 1, "large": 2}
 _TIER_REFERENCE_PRICE = {"small": (0.15, 0.6), "medium": (1.0, 4.0), "large": (8.0, 32.0)}
 
 
-def build_llm(
-    spec: ModelSpec,
-    fallback_specs: Sequence[ModelSpec] = (),
-    *,
-    metrics: Any | None = None,
-    on_event: EventCallback | None = None,
-) -> BaseLLM:
-    """Create a resilient provider stack for ``spec`` (primary + fallbacks)."""
+def _openai_llm_from_spec(spec: ModelSpec) -> OpenAICompatLLM:
     params = dict(spec.params)
     max_tokens_field = params.pop("max_tokens_field", None) or "max_tokens"
     default_params = ChatParams(
@@ -49,7 +42,7 @@ def build_llm(
         # Anything else (seed, presence_penalty, provider-specific options...) goes into the body.
         extra_body={**(params.pop("extra_body", None) or {}), **params},
     )
-    inner = OpenAICompatLLM(
+    return OpenAICompatLLM(
         model=spec.model,
         api_key=spec.api_key or "",
         base_url=spec.base_url,
@@ -64,6 +57,17 @@ def build_llm(
         stream_usage=True if spec.stream_usage is None else spec.stream_usage,
         max_tokens_field=max_tokens_field,
     )
+
+
+def build_llm(
+    spec: ModelSpec,
+    fallback_specs: Sequence[ModelSpec] = (),
+    *,
+    metrics: Any | None = None,
+    on_event: EventCallback | None = None,
+) -> BaseLLM:
+    """Create a resilient provider stack for ``spec`` (primary + fallbacks)."""
+    inner = _openai_llm_from_spec(spec)
     attempts = max(1, (spec.max_retries if spec.max_retries is not None else 2) + 1)
     stream_idle_timeout = getattr(spec, "stream_idle_timeout", None)
     if not fallback_specs:
@@ -75,9 +79,12 @@ def build_llm(
             metrics=metrics,
             on_event=on_event,
         )
-    # fallback 同样接 metrics/on_event（全库核对五 低-10）：原递归不传——降级链
-    # 的调用在 /metrics 不可见（tool/LLM 指标漏统计）、circuit 事件无人订阅。
-    fallbacks = [build_llm(fallback, metrics=metrics, on_event=on_event) for fallback in fallback_specs]
+    # fallback 裸构建（全库核对六 低项）：原先递归 build_llm——每个 fallback 又是
+    # 带 3 次重试 + 独立熔断器的 ResilientLLM，"fallback 单次尝试"的约定被内层
+    # 放大（实测 503 时主 3 次 + fallback 3 次），双层熔断叠加后真实错误被
+    # "no model available (circuit open)" 掩盖。裸 provider 即可：外层 wrapper 对
+    # 所有位置统一计时/计 metrics/发事件，_breaker_for 挂在裸实例上仍有独立熔断。
+    fallbacks = [_openai_llm_from_spec(fallback) for fallback in fallback_specs]
     return ResilientLLM(
         inner,
         fallbacks=fallbacks,

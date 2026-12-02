@@ -1009,3 +1009,65 @@ async def test_eval_runs_skip_memory_extraction_and_locks_recycled(settings, tmp
     # 锁回收
     assert await runner.delete_session(s1.id) is True
     assert s1.id not in runner._session_locks, "删除会话后锁应回收"
+
+
+# ───────────────────────── 低：fallback 单次尝试约定恢复 ─────────────────────────
+
+
+class _StubProvider:
+    """OpenAICompatLLM 替身：恒抛可重试错误并按模型统计被请求次数。"""
+
+    kind = "openai"
+    from myagent.errors import LLMError as _LLMError  # 类体内引用（延迟到方法执行）
+
+    def __init__(self, *, model, provider="openai", name=None, pricing=None, capabilities=None, **_kw):
+        self.model = model
+        self.name = name or model
+        self.calls = 0
+        self.pricing = pricing
+        self.capabilities = capabilities or {"tools"}
+        self.provider = provider
+        self.context_window = 128_000
+        self.max_output_tokens = 4096
+        self.default_params = None
+        self.pricing = pricing
+
+    @property
+    def id(self):
+        return f"{self.kind}:{self.model}"
+
+    async def chat(self, messages, params=None):
+        self.calls += 1
+        raise self._LLMError("upstream unavailable (503)", retryable=True)
+
+    async def stream(self, messages, params=None):
+        self.calls += 1
+        raise self._LLMError("upstream unavailable (503)", retryable=True)
+        yield  # pragma: no cover
+
+
+async def test_fallback_gets_single_attempt(settings, monkeypatch):
+    """低项：fallback 不再自带 3 次重试层——503 时主 3 次 + fallback 各 1 次。"""
+    import contextlib
+
+    from myagent.config import ModelSpec
+    from myagent.core.llm import router as router_mod
+    from myagent.core.types import user_message
+    from myagent.errors import LLMError
+
+    monkeypatch.setattr(router_mod, "OpenAICompatLLM", _StubProvider)
+    primary_spec = ModelSpec(name="primary", model="primary-m", max_retries=2)
+    fallback_spec = ModelSpec(name="fb", model="fallback-m")
+    llm = router_mod.build_llm(primary_spec, [fallback_spec])
+    with contextlib.suppress(LLMError):
+        await llm.chat([user_message("hi")])
+    calls = {m.model: m.calls for m in llm.chain}
+    assert calls == {"primary-m": 3, "fallback-m": 1}, calls
+    # 流式路径同口径
+    for m in llm.chain:
+        m.calls = 0
+    with contextlib.suppress(LLMError):
+        async for _ in llm.stream([user_message("hi")]):
+            break
+    calls = {m.model: m.calls for m in llm.chain}
+    assert calls["fallback-m"] == 1, calls

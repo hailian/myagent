@@ -59,6 +59,8 @@
 
 - **评测记忆不抽取、会话锁回收**（低）：①`EvalRunner` 以一次性 `eval:<id>` 为主体发起 run，收尾的自动记忆抽取照常运行——抽取的记忆无清理通道、按评测次在 memory.db 累积（实测 delete_session 后仍残留 1 条/次），也让评测可复现性受记忆注入影响。`start_run` 新增 `extract_memory` 开关，评测路径关闭。②`_session_locks` 全部 `setdefault`、无删除点——会话删光后每会话一把 asyncio.Lock 永久留存。`delete_session` 成功后弹出（并发来迟者拿新锁，而会话已删、持久化走 vanished 跳过）。回归测试：评测主体零记忆残留、正常路径仍抽取、删除后锁回收。
 
+- **fallback 恢复"单次尝试"约定**（低）：`build_llm` 递归构造——每个 fallback 又是带完整重试（默认 3 次）与独立熔断器的 ResilientLLM，外层 docstring 承诺的 *Each fallback model gets a single attempt* 被内层放大：503 时实测主 3 次 + fallback 3 次；双层熔断叠加后真实错误被 `no model available (circuit open)` 掩盖。现在 fallback 构造为裸 `OpenAICompatLLM`（提取 `_openai_llm_from_spec` 复用）：外层 wrapper 对所有位置统一计时/计 metrics/发事件（五 低-10 的接线不变），`_breaker_for` 挂在裸实例上仍有独立熔断。回归测试：chat/stream 两路径下 503 → 主 3 次 + fallback 恰好 1 次。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
