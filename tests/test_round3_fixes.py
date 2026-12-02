@@ -339,10 +339,11 @@ class _RecordingCache:
         self.puts: list[tuple[str, str]] = []
         self.store: dict[tuple[str, str], str] = {}
 
-    async def get(self, agent: str, query: str, *, subject=None):  # noqa: ANN001
+    # context= 会话历史指纹（全库核对七 中-2）：runner 查/写缓存都会带，替身必须接住
+    async def get(self, agent: str, query: str, *, subject=None, context=None):  # noqa: ANN001
         return None
 
-    async def put(self, agent: str, query: str, answer: str, *, metadata=None, subject=None):  # noqa: ANN001
+    async def put(self, agent: str, query: str, answer: str, *, metadata=None, subject=None, context=None):  # noqa: ANN001
         self.puts.append((agent, query))
         self.store[(agent, query)] = answer
 

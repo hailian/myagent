@@ -443,3 +443,98 @@ async def test_start_run_composes_prepare_and_launch(tmp_path: Path, settings):
     assert prepared.run.status.value == "running" and not any(t.get_name() == f"run:{prepared.run.id}" for t in asyncio.all_tasks())
     done = await runner.launch(prepared, wait=True)
     assert done.status.value == "completed"
+
+
+# ───────────────────────── 中-2：应答缓存键带会话历史指纹 ─────────────────────────
+
+
+async def test_cache_follow_up_in_fresh_session_is_not_replayed(settings):
+    """中-2：同用户在全新会话首条发"那换货呢"——原实现 cache.hit 原样回放旧答案、模型零调用。"""
+    from myagent.core.cache import SemanticCache
+    from tests.test_agent_kernel import REACT_SPEC, make_kernel, turn
+
+    cache = SemanticCache()
+    script = [
+        turn("退货一般在 7 天内到账。"),  # 会话 1 第 1 轮
+        turn("换货 3-5 个工作日寄出。"),  # 会话 1 第 2 轮（追问）
+        turn("请问您想换哪个订单的商品？"),  # 会话 2 首条"那换货呢"——必须真的问模型
+    ]
+    runner, llm = make_kernel(script, settings, specs=[REACT_SPEC])
+    runner.services.container.cache = cache
+
+    s1 = await runner.create_session("alice", "cs")
+    await runner.start_run(s1.id, "退货要多久", wait=True)
+    r = await runner.start_run(s1.id, "那换货呢", wait=True)
+    assert r.output == "换货 3-5 个工作日寄出。" and not r.usage.get("cache_hit")
+    assert len(llm.calls) == 2
+
+    s2 = await runner.create_session("alice", "cs")  # 全新会话，无历史
+    r2 = await runner.start_run(s2.id, "那换货呢", wait=True)
+    assert r2.usage.get("cache_hit") is not True, "不同会话历史下不得回放旧答案"
+    assert r2.output == "请问您想换哪个订单的商品？" and len(llm.calls) == 3
+
+
+async def test_cache_first_turn_repeat_still_hits(settings):
+    """中-2 对照：无历史的相同首条消息仍命中——缓存加速面不丢。"""
+    from myagent.core.cache import SemanticCache
+    from tests.test_agent_kernel import REACT_SPEC, make_kernel, turn
+
+    cache = SemanticCache()
+    runner, llm = make_kernel([turn("退货需在 7 天内申请。"), turn("不应被调用")], settings, specs=[REACT_SPEC])
+    runner.services.container.cache = cache
+    s1 = await runner.create_session("alice", "cs")
+    await runner.start_run(s1.id, "退货政策是什么？", wait=True)
+    s2 = await runner.create_session("alice", "cs")
+    r2 = await runner.start_run(s2.id, "退货政策是什么？", wait=True)
+    assert r2.usage.get("cache_hit") is True and r2.output == "退货需在 7 天内申请。" and len(llm.calls) == 1
+    s3 = await runner.create_session("bob", "cs")  # 另一用户不命中（既有 subject 隔离不变）
+    r3 = await runner.start_run(s3.id, "退货政策是什么？", wait=True)
+    assert r3.usage.get("cache_hit") is not True and len(llm.calls) == 2
+
+
+async def test_cache_exact_and_semantic_layers_isolated_by_context():
+    """中-2：精确层与语义层都按会话历史隔离——"是的，确认"在不同对话下答案不同，不得互相命中。"""
+    import numpy as np
+
+    from myagent.core.cache import NO_CONTEXT, SemanticCache
+
+    class BagEmbedder:
+        """字符袋向量：相近文本相近（FakeEmbedder 按整串 hash，不同文本互不相似）。"""
+
+        async def embed_one(self, text: str):  # noqa: ANN202
+            vector = np.zeros(8)
+            for char in text:
+                vector[ord(char) % 8] += 1
+            return vector / (np.linalg.norm(vector) or 1)
+
+    cache = SemanticCache(BagEmbedder(), semantic_enabled=True, semantic_threshold=0.5)
+    await cache.put("cs", "是的，确认", "已为您办理退款。", subject="alice", context="history-a")
+    await cache.put("cs", "是的，确认", "已为您预约换货。", subject="alice", context="history-b")
+    hit_a = await cache.get("cs", "是的，确认", subject="alice", context="history-a")
+    hit_b = await cache.get("cs", "是的，确认", subject="alice", context="history-b")
+    assert hit_a is not None and hit_a.answer == "已为您办理退款。"
+    assert hit_b is not None and hit_b.answer == "已为您预约换货。"
+    assert await cache.get("cs", "是的，确认", subject="alice") is None, "无历史（首条）≠ 有历史"
+    assert await cache.get("cs", "是的，确认", subject="alice", context="history-c") is None, "别的对话前缀下不得回放"
+    # 语义层：换了措辞的同一句话只在相同历史下命中，别的历史下—even 文本相近—也不得互相回放
+    near = await cache.get("cs", "是的，确认。", subject="alice", context="history-b")
+    assert near is not None and near.answer == "已为您预约换货。"
+    assert await cache.get("cs", "是的，确认。", subject="alice", context="history-x") is None
+    # 不传 context 的既有调用方 = 首条消息语义，与 NO_CONTEXT 等价
+    assert cache._exact_key("cs", "q", "alice", NO_CONTEXT) == cache._exact_key("cs", "q", "alice")
+
+
+def test_conversation_context_key_tracks_protocol_only():
+    """中-2：历史指纹只取角色/正文/tool_call id，不取 metadata；空历史为固定键。"""
+    from myagent.core.cache import NO_CONTEXT, conversation_context_key
+    from myagent.core.types import assistant_message, tool_message, user_message
+
+    assert conversation_context_key([]) == NO_CONTEXT
+    base = [user_message("退货要多久"), assistant_message("7 天。")]
+    same_with_metadata = [user_message("退货要多久"), assistant_message("7 天。")]
+    same_with_metadata[1].metadata["usage"] = {"input_tokens": 3}
+    assert conversation_context_key(base) == conversation_context_key(same_with_metadata)
+    assert conversation_context_key(base) != conversation_context_key([user_message("退货要多久"), assistant_message("3 天。")])
+    assert conversation_context_key(base + [tool_message("call_1", "结果")]) != conversation_context_key(
+        base + [tool_message("call_2", "结果")]
+    )

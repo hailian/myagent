@@ -38,6 +38,7 @@ from ..agents.loops import (
     build_loop,
 )
 from ..agents.spec import AgentRegistry, AgentSpec
+from ..cache import NO_CONTEXT, conversation_context_key
 from ..events import AgentEvent, EventEmitter, EventType
 from ..types import Message, Role, ToolCall, Usage, tool_message, user_message
 
@@ -678,8 +679,14 @@ class AgentRunner:
                     await loop.events.flush(staged)
                     self._drop_principal(run.id)
                     return
+            # 缓存键带会话历史指纹（全库核对七 中-2）：key 原先只有 subject + agent + 文本，
+            # 同用户在全新会话里首条发"那换货呢"会原样回放他在别的会话里的追问答案。
+            # 当前用户消息是 state.messages 的最后一条，历史即其之前的全部消息。
+            cache_context = conversation_context_key(state.messages[:-1]) if cache is not None else NO_CONTEXT
             cached = (
-                await self._cache_lookup(cache, spec.name, content, subject=subject) if cache is not None else None
+                await self._cache_lookup(cache, spec.name, content, subject=subject, context=cache_context)
+                if cache is not None
+                else None
             )
             if cached is not None:
                 answer = Message(
@@ -787,6 +794,7 @@ class AgentRunner:
                 subject=subject,
                 content=content,
                 extract_memory=extract_memory,
+                cache_context=cache_context,
             )
         except asyncio.CancelledError:
             # 收尾窗口被取消（全库核对二 中-10）：不兜底则 run 永远停在 running、
@@ -906,6 +914,7 @@ class AgentRunner:
         subject: str,
         content: str,
         extract_memory: bool = True,
+        cache_context: str = NO_CONTEXT,
     ) -> None:
         """两个执行路径（首轮/审批恢复）共用的成功收尾：输出护栏、终态持久化、
         记忆抽取、应答缓存、OTel 导出——恢复分支此前缺后四者（todo 恢复分支对齐）。"""
@@ -981,6 +990,7 @@ class AgentRunner:
                             **({"citations": result.citations} if result.citations else {}),
                         },
                         subject=subject,
+                        context=cache_context,
                     )
             with contextlib.suppress(Exception):
                 self._export_otel_spans(run, loop.events.events)
@@ -1026,9 +1036,11 @@ class AgentRunner:
         except Exception:  # noqa: BLE001 - observability must never break persistence
             logger.debug("otel export failed", exc_info=True)
 
-    async def _cache_lookup(self, cache: Any, agent: str, content: str, *, subject: str | None = None) -> Any:
+    async def _cache_lookup(
+        self, cache: Any, agent: str, content: str, *, subject: str | None = None, context: str = NO_CONTEXT
+    ) -> Any:
         try:
-            return await cache.get(agent, content, subject=subject)
+            return await cache.get(agent, content, subject=subject, context=context)
         except Exception:  # noqa: BLE001 - a broken cache must not break runs
             return None
 

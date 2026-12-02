@@ -1,9 +1,14 @@
 """Answer caching: exact-match plus optional semantic hit to skip repeated LLM calls.
 
-Exact layer: normalized (agent, user text) hash — always safe.
+Exact layer: normalized (subject, agent, conversation history, user text) hash — always safe.
 Semantic layer: cosine against cached queries; a hit above the threshold
 returns the cached answer with ``cache_hit: semantic`` metadata so the UI can
 show provenance. Writes happen only for completed, guardrail-clean answers.
+
+上下文维度（全库核对七 中-2）：key 原先只有 subject + agent + 文本——同用户在**全新
+会话**里首条就发"那换货呢"，会原样回放他在别的会话里对"退货要多久"的追问答案。
+现在 key 带会话历史指纹（``conversation_context_key``），语义层也只在同一历史下匹配：
+无历史（首条消息）之间可互相命中，追问只在完全相同的对话前缀下命中。
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +27,33 @@ import numpy as np
 # Redis 异常后的重试退避秒数：到期自动放行重试（成功即恢复，失败再退避），
 # 避免"一次抖动 → 永久降级 → 须重启进程"（全库核对二 中-20）
 REDIS_RETRY_BACKOFF_SECONDS = 30.0
+
+# 无会话历史（首条消息）的上下文键
+NO_CONTEXT = "-"
+
+
+def conversation_context_key(messages: Iterable[Any]) -> str:
+    """会话历史（当前用户消息之前的消息）→ 缓存上下文键；空历史返回 ``NO_CONTEXT``。
+
+    只取协议身份（角色 / 正文 / tool_call id），不取 metadata——同一对话在内存与
+    从库里读回时 metadata 表示可能不同，指纹要稳定。正文不截断：追问的语义可能依赖
+    很早之前的一句，截断会让不同历史撞到同一指纹。
+    """
+    parts: list[str] = []
+    for message in messages:
+        role = getattr(message, "role", None)
+        calls = getattr(message, "tool_calls", None) or []
+        parts.append(
+            "{}|{}|{}|{}".format(
+                getattr(role, "value", role or ""),
+                getattr(message, "content", "") or "",
+                getattr(message, "tool_call_id", "") or "",
+                ",".join(str(getattr(call, "id", "")) for call in calls),
+            )
+        )
+    if not parts:
+        return NO_CONTEXT
+    return hashlib.blake2b("\n".join(parts).encode("utf-8"), digest_size=16).hexdigest()
 
 
 @dataclass
@@ -164,10 +197,17 @@ class SemanticCache:
 
     # ───────────────────────── lookup ─────────────────────────
     async def get(
-        self, agent: str, query: str, *, subject: str | None = None, model_tier: str | None = None
+        self,
+        agent: str,
+        query: str,
+        *,
+        subject: str | None = None,
+        model_tier: str | None = None,
+        context: str | None = None,
     ) -> CacheEntry | None:
         now = time.time()
-        exact_key = self._exact_key(agent, query, subject)
+        ctx = context or NO_CONTEXT
+        exact_key = self._exact_key(agent, query, subject, ctx)
         entry = self._entries.get(exact_key)
         if entry is not None and now - entry.created_at <= self.ttl:
             entry.hits += 1
@@ -195,6 +235,10 @@ class SemanticCache:
                 entry_agent = candidate.metadata.get("agent")
                 if entry_agent is not None and entry_agent != agent:
                     continue
+                # 也按会话历史隔离（全库核对七 中-2）：不同对话前缀下的同一句话
+                #（"是的，确认" / "那第二个呢"）语义相近但答案不同，不得互相命中
+                if candidate.metadata.get("context", NO_CONTEXT) != ctx:
+                    continue
                 denom = float(np.linalg.norm(query_vec) * np.linalg.norm(candidate.embedding))
                 if not denom:
                     continue
@@ -209,16 +253,25 @@ class SemanticCache:
         return None
 
     async def put(
-        self, agent: str, query: str, answer: str, *, metadata: dict[str, Any] | None = None, subject: str | None = None
+        self,
+        agent: str,
+        query: str,
+        answer: str,
+        *,
+        metadata: dict[str, Any] | None = None,
+        subject: str | None = None,
+        context: str | None = None,
     ) -> None:
         if not answer.strip():
             return
+        ctx = context or NO_CONTEXT
         embedding = await self.embedder.embed_one(query) if self.semantic_enabled else None
         merged = {**(metadata or {})}
         if subject is not None:
             merged.setdefault("subject", subject)
+        merged.setdefault("context", ctx)
         entry = CacheEntry(
-            query_hash=self._exact_key(agent, query, subject),
+            query_hash=self._exact_key(agent, query, subject, ctx),
             query=query,
             embedding=embedding,
             answer=answer,
@@ -250,10 +303,10 @@ class SemanticCache:
         return {"entries": len(self._entries), "semantic_enabled": self.semantic_enabled, "ttl_seconds": self.ttl}
 
     @staticmethod
-    def _exact_key(agent: str, query: str, subject: str | None = None) -> str:
+    def _exact_key(agent: str, query: str, subject: str | None = None, context: str = NO_CONTEXT) -> str:
         normalized = " ".join(query.lower().split())
         scope = f"{subject}@" if subject else ""
-        return hashlib.sha256(f"{scope}{agent}:{normalized}".encode()).hexdigest()
+        return hashlib.sha256(f"{scope}{agent}:{context}:{normalized}".encode()).hexdigest()
 
     def _metric(self, result: str, layer: str | None = None) -> None:
         if self.metrics is not None:
@@ -263,4 +316,4 @@ class SemanticCache:
             self.metrics.incr("cache_lookups_total", labels)
 
 
-__all__ = ["CacheEntry", "SemanticCache"]
+__all__ = ["NO_CONTEXT", "CacheEntry", "SemanticCache", "conversation_context_key"]
