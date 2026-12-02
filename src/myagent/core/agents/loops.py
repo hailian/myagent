@@ -636,7 +636,12 @@ class PlanExecuteLoop(BaseLoop):
                 )
                 if not result.success:
                     budget.tool_errors += 1
-        return messages[-1].content if isinstance(messages[-1], Message) and messages[-1].content else "(达到步骤内迭代上限)"
+        # 迭代耗尽（全库核对七 低项）：原实现返回 messages[-1].content——那是最后一条 tool 消息的
+        # 原始输出（下方"达到步骤内迭代上限"分支实际不可达），综合阶段拿到裸工具输出且无人知道
+        # 该步骤被截断。改为显式标注截断，再附最后一次输出供综合参考。
+        last = messages[-1]
+        tail = last.content if isinstance(last, Message) and last.content else ""
+        return f"(步骤在 {self.step_max_iterations} 次工具迭代内未完成，已截断；最后一次输出：{truncate_text(tail, 800)})"
 
     async def _replan(
         self, goal: str, progress: list[dict[str, Any]], remaining: list[dict[str, Any]], budget: LoopBudget

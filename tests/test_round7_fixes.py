@@ -1104,3 +1104,33 @@ async def test_cli_ingest_reports_bad_file_and_continues(tmp_path: Path, monkeyp
     out = capsys.readouterr().out
     assert "✗ bad.exe" in out and "unsupported file type" in out and "✓ good.md" in out
     assert ingest_calls == ["bad.exe", "good.md"] and code == 1
+
+
+# ───────────────────────── 低：plan_execute 步骤达到迭代上限时的"步骤结果" ─────────────────────────
+
+
+async def test_plan_step_iteration_cap_is_labeled_not_raw_tool_output(settings):
+    """低：步骤在迭代上限内未完成时，原实现把最后一条 tool 消息的原始输出当作"步骤结果"交给综合阶段
+    （"达到步骤内迭代上限"分支实际不可达），无人知道该步骤被截断。"""
+    from myagent.core.agents.spec import AgentSpec
+    from myagent.core.runtime.runner import RunStatus
+    from tests.test_agent_kernel import PLAN_JSON, make_kernel, turn
+
+    settings.agent.step_max_iterations = 1
+    runner, _ = make_kernel(
+        [
+            turn(content=PLAN_JSON),  # planner：两个步骤
+            turn(tool_calls=[("get_order", {"order_id": "ORD20240001"})]),  # 步骤 1：模型只调工具、未作答 → 迭代耗尽
+            turn(content="步骤2结果：环比增长 12%。"),  # 步骤 2 正常作答
+            turn(content="最终结论"),  # 综合
+        ],
+        settings,
+        specs=[AgentSpec(name="analyst", mode="plan_execute", max_steps=8)],
+    )
+    session = await runner.create_session("alice", "analyst")
+    run = await runner.start_run(session.id, "分析本月销售", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    first = run.plan[0]["result"]
+    assert first.startswith("(步骤在 1 次工具迭代内未完成，已截断"), first
+    assert "已发货" in first, "最后一次工具输出仍附在截断说明之后供综合参考"
+    assert run.plan[1]["result"] == "步骤2结果：环比增长 12%。"
