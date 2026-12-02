@@ -13,6 +13,7 @@ import httpx2
 import pytest
 
 from myagent.core.agents.spec import AgentSpec
+from myagent.core.events import AgentEvent
 from myagent.core.llm.base import ChatParams, StreamAccumulator
 from myagent.core.llm.fake import turn
 from myagent.core.llm.openai_compat import OpenAICompatLLM
@@ -1235,6 +1236,72 @@ async def test_null_delta_frame_is_skipped():
     assert "".join(accumulator.content_parts) == "hello"
     assert accumulator.finish_reason == "stop"
     await llm.aclose()
+
+
+async def test_empty_first_frame_model_name_is_preserved():
+    """质量复查：跳过的空首帧仍要回放——model 名若只出现在首帧不能丢。"""
+    from myagent.core.llm.resilient import ResilientLLM
+
+    name_only = (
+        b'data: {"id":"c","object":"chat.completion.chunk","model":"only-on-first-frame",'
+        b'"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n'
+    )
+    content = (
+        b'data: {"id":"c","object":"chat.completion.chunk","model":"only-on-first-frame",'
+        b'"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n'
+    )
+    done = b"data: [DONE]\n\n"
+    transport = _ScriptedStreamTransport([name_only, content, done], abort=False)
+    provider = OpenAICompatLLM(model="m", api_key="k", base_url="http://mock/v1", http_client=httpx2.AsyncClient(transport=transport))
+    llm = ResilientLLM(provider, retry=None)  # type: ignore[arg-type]
+    accumulator = StreamAccumulator()
+    async for chunk in llm.stream([Message(role=Role.USER, content="x")], ChatParams()):
+        accumulator.add(chunk)
+    assert "".join(accumulator.content_parts) == "hi"
+    assert accumulator.model == "only-on-first-frame", accumulator.model
+    await llm.aclose()
+
+
+async def test_null_delta_frame_keeps_finish_reason():
+    """质量复查：null-delta 末帧携带的 finish_reason 必须保留（length 截断不能变成 stop）。"""
+    content = b'data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}\n\n'
+    null_delta = b'data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":null,"finish_reason":"length"}]}\n\n'
+    done = b"data: [DONE]\n\n"
+    transport = _ScriptedStreamTransport([content, null_delta, done], abort=False)
+    llm = OpenAICompatLLM(model="m", api_key="k", base_url="http://mock/v1", http_client=httpx2.AsyncClient(transport=transport))
+    accumulator = StreamAccumulator()
+    async for chunk in llm.stream([Message(role=Role.USER, content="x")], ChatParams()):
+        accumulator.add(chunk)
+    assert "".join(accumulator.content_parts) == "hello"
+    assert accumulator.finish_reason == "length", accumulator.finish_reason
+    await llm.aclose()
+
+
+async def test_cancel_parked_keeps_full_event_history(settings):
+    """中-8（质量复查）：停车取消时重放超长历史不得被环形缓冲截断。
+
+    DB 版 store 的 update_run 是增量写（只插 seq 更大的事件），截断不落库；受影响的
+    是整表替换语义的内存版 store（CLI/测试路径）——这里用内存 store 复现。"""
+    runner, _ = make_kernel(
+        [turn(tool_calls=[("process_refund", {"order_id": "ORD-1", "amount": 1.0})]), turn(content="done")],
+        settings,
+        specs=[REACT_SPEC],
+    )
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "退款", wait=True)
+    assert run.status is RunStatus.WAITING_APPROVAL
+    run = await runner.get_run(run.id)
+    base_seq = len(run.events)
+    # 给历史塞入 1500 条事件（超过 emitter 默认 keep=1000），模拟长 run 停车
+    run.events = [*run.events, *(AgentEvent(run_id=run.id, seq=base_seq + i + 1, type="log", data={"n": i}) for i in range(1500))]
+    await runner.store.update_run(run)
+
+    assert await runner.request_cancel(run.id)
+    stored = await runner.get_run(run.id)
+    types_ = [e.type for e in stored.events]
+    assert len(stored.events) == base_seq + 1501, len(stored.events)  # 历史 + 终态帧，一条不丢
+    assert types_[-1] == "run.cancelled" and types_[0] == "step.started"
+    assert [e.seq for e in stored.events] == sorted(e.seq for e in stored.events), "序列保持有序"
 
 
 # ───────────────────────── 低：LLM 层杂项（capabilities/定价/OTel/usage） ─────────────────────────

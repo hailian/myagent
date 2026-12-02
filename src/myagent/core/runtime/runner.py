@@ -1307,7 +1307,10 @@ class AgentRunner:
                             )
                         )
                         await self.store.save_session(session)
-        emitter = EventEmitter(run.id)
+        # keep 覆盖全部历史事件（质量复查）：EventEmitter 默认 keep=1000，重放超长
+        # run 的历史时会把最早的事件挤出环形缓冲——下方 `run.events = list(emitter.events)`
+        # 就会用截断后的序列覆盖 run.events（与 decide_approval 处 keep=len+200 同口径）
+        emitter = EventEmitter(run.id, keep=max(1000, len(run.events) + 200))
         # 终态事件要推给在等 SSE 流的订阅者（全库核对一 中-12：原 emitter 无任何
         # sink，停车取消后 SSE 只能等 600s 空闲超时才断）
         self._attach_fanout(emitter, run.id)

@@ -314,6 +314,7 @@ class ResilientLLM(BaseLLM):
             attempts = self.retry.max_attempts if position == 0 else 1
             source = None
             first: LLMChunk | None = None
+            leading: list[LLMChunk] = []  # 被跳过的空帧——仍需回放（model 等字段可能只出现在首帧）
             for attempt in range(1, attempts + 1):
                 if not breaker.allow():
                     # 与 chat 路径一致：跳过打开的熔断器也要留痕（外审：stream 缺日志）
@@ -331,8 +332,10 @@ class ResilientLLM(BaseLLM):
                     # 重试窗口关掉等于把可重试的连接故障当 mid_stream 处理（实测
                     # 首帧前断连重试 3 次、空首帧后断连只请求 1 次）。
                     async with asyncio.timeout(self.timeout):
+                        leading = []
                         first = await agen.__anext__()
                         while _is_empty_chunk(first):
+                            leading.append(first)  # 不计入首包，但不丢弃：见下方回放
                             first = await agen.__anext__()
                 except StopAsyncIteration:
                     source = agen  # empty stream: nothing to replay
@@ -374,6 +377,9 @@ class ResilientLLM(BaseLLM):
             failed = False
             aborted = False
             try:
+                for chunk in leading:
+                    accumulator.add(chunk)
+                    yield chunk
                 if first is not None:
                     accumulator.add(first)
                     yield first

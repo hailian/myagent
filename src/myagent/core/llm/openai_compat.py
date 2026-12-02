@@ -234,11 +234,19 @@ class OpenAICompatLLM(BaseLLM):
                 choice = chunk.choices[0]
                 delta = choice.delta
                 if delta is None:
-                    # 个别兼容层发 "delta": null 的帧（全库核对六 低项）：跳过而不是
-                    # AttributeError('NoneType' has no attribute 'content')——那会把
-                    # 已收完的正常流判成失败。
-                    if chunk_usage is not None:
-                        yield LLMChunk(usage=chunk_usage, model=chunk.model)
+                    # 个别兼容层发 "delta": null 的帧（全库核对六 低项）：按空 delta
+                    # 处理而不是 AttributeError('NoneType' has no attribute 'content')
+                    # ——那会把已收完的正常流判成失败。帧上携带的 finish_reason/usage
+                    # 必须保留（质量复查）：该帧常是末帧，丢掉 finish_reason="length"
+                    # 会让截断输出被当成正常结束。
+                    yield LLMChunk(
+                        delta_content="",
+                        delta_reasoning="",
+                        tool_calls=[],
+                        finish_reason=choice.finish_reason,
+                        usage=chunk_usage,
+                        model=chunk.model,
+                    )
                     continue
                 content = delta.content or ""
                 reasoning = _reasoning_of(delta)
