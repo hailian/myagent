@@ -4,6 +4,7 @@
 > 标注：**【实测】**=亲手运行复现；**【读码】**=逐行读码确认机理。未复核的推测不写入本文件。
 > **如实声明**：本轮原计划 5 路并行只读审查（RAG / LLM 层 / 工具安全 / server-db / web），其中 4 路因模型账户用量上限中途失败、无文字报告；它们留在 `/tmp/audit6/` 的复现脚本由主审**逐个审读后亲自运行**并回到源码确认机理，确认成立者才写入（脚本结论与代码不符的一律剔除）。因此本轮对外围模块的覆盖是「脚本探针 + 定点读码」，不是逐行通读——**未逐行覆盖的范围见文末「覆盖范围声明」**。
 > **修复状态（2026-12-01 当日）**：以下全部条目（高 2 / 中 18 / 低 16 项含合并簇）已修复并逐项提交，每条末尾附修复 hash（同簇相邻项合并提交：中-12/13/14 一笔、NaN 与工具名泄露一笔、流式解析两处一笔、LLM 杂项五小处一笔、前端低项批一笔）。两处钉住旧实现的测试随契约迁移更新（round2 监狱 mktemp → 父进程 mkdtemp、round5 fallback metrics → 外层统一记录）。修复后基线：**436 用例全绿**（20 个测试文件，禁网口径）、ruff 全绿、前端 vitest **62 用例** + eslint + build 全绿、`make coverage` 禁网端到端 **90.5% ≥ 78**。
+> **修复质量复查（2026-12-02）**：对上述修复做了变异复核（全部回归测试逐条放回修复前源码）、手工端到端复跑与逐笔 diff 重读，发现并返工 6 笔（修复自身引入的回归 4 组、前端低项批三处补全、5 条空转测试修正）——方法、结果与未闭合点见**第五节**。复查后基线：**445 用例全绿**、前端 vitest **78 用例**。
 > 编号说明：本节为**第六轮**独立编号（高 1-2 / 中 1-18 / 低项不编号），与下方第五轮存档无引用关系；条目中的「五 中-4」等指第五轮条目。
 
 ## 基线复核（全部属实）
@@ -132,7 +133,58 @@
 
 **未覆盖（本轮未审查，不表示无问题）**：`rag/chunking.py`、`tools/builtin.py` 其余工具（web_search/knowledge/memory 工具段 335-395、470-532）、`core/llm/embeddings.py`、`core/llm/fake.py`、`observability/metrics.py`、`logging.py`、`errors.py`（除 LLMContextLengthError 外）、`utils.py`（除 `parse_tool_arguments` 外）、`context.py`、`evals/dataset.py`、`cli.py`、`examples/*`、`datasets/*`、web 的 `KBView`/`ToolsView`/`App`/`styles.css`、Dockerfile/compose/ci.yml 的逐行核对（仅读了中-7 相关的中间件）。
 
-> 复现脚本：`/tmp/audit6/core/exp_*.py`、`/tmp/audit6/tools/*.py`、`/tmp/audit6/rag/s0*.py`、`/tmp/audit6/llm/r*.py`、`/tmp/audit6/server/mw_probe.py`（`.venv/bin/python -I` 运行）；前端用例 `/tmp/audit6/web/*.test.ts(x)`（`vitest run --config /tmp/audit6/web/vitest.config.ts --root /tmp/audit6/web`，9 条「期望行为」断言失败即对应上面 中-12/13/14 与前端低项）。本轮对仓库零改动，仅新增本节。
+> **证据说明（2026-12-02 更新）**：本轮原始复现脚本曾位于 `/tmp/audit6/{core,tools,rag,llm,server,web}/`（`.venv/bin/python -I` 运行的探针 + 前端 vitest 用例），**已随机器重启清理、不再存在**。持久化的复现证据是随修复一并提交的回归测试——下面按条目给出映射；每条测试在修复前源码（`1ea7293`）上运行的结果见第五节"修复质量复查"。
+>
+> | 条目 | 持久化回归测试（除注明外均在 `tests/test_round6_fixes.py`） |
+> |---|---|
+> | 高-1 工作区目录名 | `test_workspace_name_sanitized`、`test_python_execute_with_malicious_subject` |
+> | 高-2 supervisor 空子代理 | `test_start_run_supervisor_without_subagents_leaves_no_rows`、`test_chat_rejects_supervisor_without_subagents`、`test_apply_assets_rejects_empty_supervisor_subagents` |
+> | 中-1 批准执行可取消 / 已删会话不复活 | `test_delete_session_during_approval_execution` |
+> | 中-2 OCR 按需下载死锁 | `test_ocr_ensure_loaded_download_path_does_not_deadlock` |
+> | 中-3 replace_existing 嵌入失败保旧文档 | `test_replace_existing_keeps_old_document_when_embed_fails` |
+> | 中-4 沙箱输出读侧上限 | `test_sandbox_output_bounded_before_materialization` |
+> | 中-5 只读 SQL 单值上限 | `test_sql_single_huge_cell_rejected_at_sqlite_layer` |
+> | 中-6 工作区清理 | `test_clean_workspace_evicts_by_idle_time_not_rank`、`test_python_execute_cleanup_keeps_active_workspaces` |
+> | 中-7 root_path 下中间件 | `test_middlewares_honor_root_path` |
+> | 中-8 停车取消终态落库 | `test_cancel_parked_persists_terminal_event`、`test_cancel_parked_keeps_full_event_history` |
+> | 中-9 缓存引用 / KB 变更失效 | `test_cache_hit_carries_citations_and_kb_change_invalidates` |
+> | 中-10 上下文超长不重试不熔断 | `test_context_overflow_no_retry_no_breaker` |
+> | 中-11 跨源重定向剥离鉴权头 | `test_http_request_strips_api_key_headers_on_cross_origin_redirect` |
+> | 中-12/13/14 前端 ChatView | `web/src/test/chatViewFlow.test.tsx` |
+> | 中-15 Qdrant 空库 / 维度不符 | `test_qdrant_fresh_deployment_reads_empty_not_500`、`test_qdrant_dim_mismatch_after_restart_is_actionable` |
+> | 中-16 全库索引首建并发 | `test_all_index_incremental_add_during_first_build` |
+> | 中-17 文件工具 TOCTOU | `test_read_file_toctou_race_closed`、`test_open_verified_rejects_symlink_escape`、`test_write_file_no_follow_on_raced_symlink`、`test_file_tools_fall_back_when_proc_unavailable`、`test_list_dir_matches_legacy_ordering` |
+> | 中-18 DOCX 解压炸弹 | `test_docx_decompression_bomb_rejected` |
+> | 低项：流式解析 / LLM 杂项 | `test_null_delta_frame_is_skipped`、`test_empty_first_chunk_keeps_retry_window_open`、`test_empty_first_frame_model_name_is_preserved`、`test_null_delta_frame_keeps_finish_reason`、`test_usage_last_frame_wins_in_accumulator`、`test_capabilities_empty_set_respected`、`test_otel_bridge_without_exporter_stays_unavailable`、`test_extract_json_prefers_dict_over_leading_list`、`test_split_history_equivalent_and_bounded` |
+> | 低项：fallback 单次尝试 | `test_fallback_gets_single_attempt`（另 `tests/test_round5_fixes.py::test_fallback_models_receive_metrics` 随契约迁移） |
+> | 低项：沙箱孤儿补杀 / 监狱目录残留 | `test_net_only_mode_kills_setsid_orphans`、`test_sandbox_jail_dir_cleaned_up`（另 `tests/test_round2_core.py::test_jail_bootstrap_uses_unique_temp_dir` 随契约迁移） |
+> | 低项：OCR 加载失败半初始化 | `test_ocr_failed_load_resets_partial_state` |
+> | 低项：NaN 金额 / 未授权工具名泄露 | `test_nan_amount_rejected`、`test_unknown_tool_error_hides_unauthorized_names` |
+> | 低项：护栏 warn 模式静默 | `test_guardrail_warn_mode_emits_event_and_log` |
+> | 低项：memory 权限 / eval 记忆残留 / 锁回收 | `test_memory_endpoints_require_memory_permission`、`test_eval_runs_skip_memory_extraction_and_locks_recycled`、`test_eval_runner_leaves_no_memory_behind` |
+> | 低项：JWT claims 类型 / 工单属主 / MCP reload / LangGraph | `test_jwt_claims_type_errors_are_auth_errors`、`test_tickets_filtered_by_owner_when_ctx_present`、`test_mcp_reload_failure_keeps_old_tools_registered`、`test_langgraph_adapter_matches_native_semantics` |
+> | 低项：前端低项批 | `web/src/test/viewsLowBatch.test.tsx`、`web/src/test/apiLowBatch.test.tsx`、`web/src/test/chatStream.test.ts`、`web/src/test/markdown.test.ts` |
+
+## 五、修复质量复查（2026-12-02）
+
+> 方法：对当日全部修复做三项独立核验。①**变异复核**——每条新回归测试逐个放到**修复前**的源码（`1ea7293`，git worktree + `PYTHONPATH`）上运行，确认测试钉住的是缺陷行为，而不是"新函数/新参数不存在"这类新 API 报错，也不是在旧码上照样通过的空转断言；②手工端到端复跑沙箱 / 文件工具 / 流式等高风险路径；③逐笔重读修复 diff，找修复自身引入的回归与没修到位的地方。CHANGELOG 对应条目带"（质量复查）"标注。
+
+**变异复核结果**：
+- 后端 `tests/test_round6_fixes.py` 50 条 → 修复前源码上 **44 失败 / 2 挂死 / 4 通过**。2 条挂死即 OCR 死锁缺陷本身；4 条通过均为设计上的等价守卫（无 `/proc` 平台回退、`list_dir` 口径、`split_history` 等价性），以及"空首帧保留 model"——它针对的是修复阶段自己引入的回归，旧码本无此缺陷，对中间提交 `11a474a` 运行则失败。
+- 前端：修复阶段新增 8 条（ChatView 三项 + markdown/chatStream）在修复前源码上全部失败；复查补的低项批 16 条 → **13 失败**（全为行为差异：CRLF 流被判"提前关闭"、422 缺明细、禁存储 `SecurityError`、选中回跳、渲染期 TypeError），3 条为等价守卫。
+
+**复查发现并返工的问题**（修复自身引入的回归 / 修复不完整，共 6 笔）：
+1. **沙箱返工**（d55b133，修 低项"孤儿补杀"与 高-1）：孤儿补杀的 `/proc` 轮询（本机 242 进程实测 ≈10% 单核/次）与把 API 进程设成全局 child subreaper 的副作用 → 改为仅降级模式套一层独立收割包装器；监狱 bootstrap 的宿主路径不再字符串替换进 `sh -c` 源码而是经环境变量传入；管道读取改原始 fd + 增量 UTF-8 解码（跨块多字节字符不再变替换符，fd 不再二次关闭）。
+2. **高-1 兼容回归**（460534d）：初版字符白名单把邮箱式 / 租户式 subject 也哈希，升级后既有直调工作区文件"消失" → 收窄为路径段校验（空段 / `.` / `..` / 控制字符 / 超长才落哈希目录）。
+3. **文件工具 fd 复核返工**（11a474a，修 中-17）：无 `/proc` 平台被误判越界而全部失效（读码结论，本机 Linux 无法真机复现 macOS）；`os.fdopen` 接管后异常处理器二次关闭 fd；写路径竞态下 `O_CREAT` 先在链接目标处创建空文件 → 补 `O_NOFOLLOW`；`list_dir` 先截断后排序与原实现集合不同 → 先排序再截断。
+4. **流式两处 + 停车取消**（dc8a634，修 低项"流式解析两处"与 中-8）：被跳过的空首帧连带丢了只出现在首帧的 `model` 名；`"delta": null` 末帧连带丢了 `finish_reason="length"`（截断输出被当成正常结束）；停车取消的新建 emitter 用默认 `keep=1000` 重放，超长 run 的历史被截断后覆盖。
+5. **前端低项批三处补全**（7ea8c88）：`RunsView` 选中守卫只加在点击路径，5 秒轮询里 `await` 后仍直接 `setActive`；`EvalsView` 元素形状校验注释声称拦 `scores`/`tool_calls`，实际没查；`saveLastReport` 的 `localStorage.setItem` 无防御，禁存储时评测成功的 `SecurityError` 被当成评测失败弹错误条。
+6. **回归测试补强**（39a1022，只动测试）：修正 5 条空转 / 伪失败测试——EvalRunner 记忆测试从存活会话推导主体而 eval 会话跑完即删（旧码上也通过）；"空首帧保留 model"夹具第二帧也带 `model`；DOCX 炸弹改真实 64MB 阈值；沙箱输出上限与工作区测试在旧码上的失败从 `AttributeError`/`ImportError` 变为行为差异。新增 3 条真实路径测试（`python_execute` 清理保留活跃工作区、EvalRunner 零记忆残留、`/chat` 空子代理 422 走真实 ASGI 服务）与 LangGraph 适配器行为断言。
+
+**复查后仍未闭合 / 属读码结论的点**：
+- 文件工具在无 `/proc/self/fd` 平台（macOS）的行为只有"跳过复核、resolve 阶段越界检查仍生效"的读码结论与 mock 测试，未在真机验证。
+- `tests/test_round6_fixes.py` 中 3 条针对新函数 / 新参数的单元测试（`_open_verified`、`clean_workspace(max_age_hours=)`、`start_run(extract_memory=)`）在旧码上以新 API 报错失败；它们的行为面由对应的黑盒测试兜底（TOCTOU 109 次读到宿主文件、活跃工作区被清、`eval:<id>` 记忆残留）。
+- 第四节"未覆盖"清单不变：本轮复查只覆盖已修复项，不是新一轮审计。
 
 ---
 
