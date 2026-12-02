@@ -98,6 +98,21 @@ class RunRecord:
 
 
 @dataclass
+class PreparedRun:
+    """``prepare_run`` 的产物：run 行与用户消息已落库、事件扇出已挂，后台任务尚未启动。
+
+    SSE 端点在开流前拿到它，准备段的任何失败都能作为普通 HTTP 错误返回（全库核对七 中-1）。
+    """
+
+    run: RunRecord
+    session: SessionRecord
+    loop: Any
+    spec: AgentSpec
+    principal: Principal
+    content: str
+
+
+@dataclass
 class SessionRecord:
     id: str
     subject: str
@@ -404,6 +419,25 @@ class AgentRunner:
         # 会话追加写与 _persist_session/rename/archive 同锁（全库核对三 中-10）：
         # 锁内重读最新消息再追加——无锁时两个并发 start_run 各持陈旧副本互相
         # 整表覆盖，用户消息瞬间丢失；且陈旧 save_session 会抹掉停车 run 的协议。
+        prepared = await self.prepare_run(session_id, content, principal=principal, agent=agent, run_id=run_id)
+        return await self.launch(prepared, wait=wait, extract_memory=extract_memory)
+
+    async def prepare_run(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        principal: Principal | None = None,
+        agent: str | None = None,
+        run_id: str | None = None,
+    ) -> PreparedRun:
+        """``start_run`` 的前半段：校验 → 建循环 → 落 run 行与用户消息 → 挂事件扇出，**不启动后台任务**。
+
+        全部失败都在这里同步抛给调用方（全库核对七 中-1）：原实现整段跑在 SSE 端点的
+        后台任务里，create_run/save_session 抛错（database is locked 等）无人取回——
+        客户端拿到 200 text/event-stream 却 0 帧，挂到 600s 空闲超时；create_session
+        已先期落库留下空会话。端点开流前 ``await`` 本方法即可把失败变成普通 HTTP 错误。
+        """
         lock = self._session_locks.setdefault(session_id, asyncio.Lock())
         async with lock:
             session = await self.store.get_session(session_id)
@@ -434,15 +468,39 @@ class AgentRunner:
             loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
             await self.store.create_run(run)
             session.messages.append(user_message(content))
-            await self.store.save_session(session)
+            write_failure: Exception | None = None
+            try:
+                await self.store.save_session(session)
+            except Exception as exc:  # noqa: BLE001 - 收口后原样抛给调用方
+                write_failure = exc
+        if write_failure is not None:
+            # run 行已落库而用户消息写失败（DB 锁/断连）：按终态契约把 run 收口为 failed
+            #（带 run.failed 事件可重放）再把异常抛给调用方——否则这行永久 running，占据
+            # 会话并发槽直到进程重启的启动收口。必须在会话锁之外做：_fail_run 的快照
+            # 清理要拿同一把非重入锁，锁内调用即死锁。
+            await self._fail_run(run, loop, write_failure)
+            raise write_failure
         self._attach_event_buffer(loop, run)
         self._attach_fanout(loop.events, run.id)
         self._attach_audit(loop.events, run.id, session, effective)
+        return PreparedRun(run=run, session=session, loop=loop, spec=spec, principal=effective, content=content)
+
+    async def launch(self, prepared: PreparedRun, *, wait: bool = False, extract_memory: bool = True) -> RunRecord:
+        """``start_run`` 的后半段：为已准备好的 run 启动后台任务。"""
+        run = prepared.run
         task = asyncio.create_task(
-            self._execute(run, session, loop, spec, effective, content, extract_memory=extract_memory),
+            self._execute(
+                run,
+                prepared.session,
+                prepared.loop,
+                prepared.spec,
+                prepared.principal,
+                prepared.content,
+                extract_memory=extract_memory,
+            ),
             name=f"run:{run.id}",
         )
-        self._principals[run.id] = effective
+        self._principals[run.id] = prepared.principal
         self._tasks[run.id] = task
         # 完成（含异常）即从注册表移除：原实现只有 wait 路径清理，非阻塞
         # 发起的 run 会永久留在 _tasks（审计 P1-10）；principal 登记同步清理

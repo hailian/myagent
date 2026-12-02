@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import subprocess
@@ -351,3 +352,94 @@ def test_documented_env_names_bind(monkeypatch: pytest.MonkeyPatch, env_name: st
         assert getattr(settings.tools, path) is (value == "true")
     else:
         assert getattr(settings.tools, path) == ["python_execute"] or getattr(settings.tools, path) == ["calculator"]
+
+
+# ───────────────────────── 中-1：start_run 准备段异常不再让 SSE 静默挂起 ─────────────────────────
+
+
+async def test_chat_storage_error_before_run_returns_500_and_rolls_back_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """中-1（真实 uvicorn）：create_run 抛错——修复前 200 开流 0 帧、挂到 600s、留孤儿会话。"""
+    from tests.test_api import EDITOR_KEY, _live_server
+    from tests.test_api import make_settings as api_settings
+
+    async with _live_server(api_settings(tmp_path)) as (http, state):
+        original = state.store.create_run
+        calls = {"n": 0}
+
+        async def boom(run):  # noqa: ANN001, ANN202
+            calls["n"] += 1
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(state.store, "create_run", boom)
+        headers = {"X-API-Key": EDITOR_KEY}
+        r = await asyncio.wait_for(http.post("/api/v1/chat", json={"content": "你好"}, headers=headers), timeout=10)
+        assert r.status_code == 500, r.text
+        assert r.json()["error"]["code"] == "internal_error"
+        assert calls["n"] == 1
+        assert (await http.get("/api/v1/runs", headers=headers)).json()["runs"] == []
+        assert (await http.get("/api/v1/sessions", headers=headers)).json()["sessions"] == [], "本请求新建的会话必须回滚"
+        monkeypatch.setattr(state.store, "create_run", original)
+        # 对照：存储恢复后同一端点正常开流并收齐终态帧
+        frames = []
+        async with http.stream("POST", "/api/v1/chat", json={"content": "你好"}, headers=headers) as resp:
+            assert resp.status_code == 200
+            async for line in resp.aiter_lines():
+                frames.append(line)
+        assert any('"type": "run.completed"' in f or '"type":"run.completed"' in f for f in frames), frames[-5:]
+
+
+async def test_chat_user_message_write_failure_fails_the_run_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """中-1：run 行已落库而用户消息写失败——run 必须按终态契约收口为 failed（可重放 run.failed），
+    而不是永久 running 占并发槽。"""
+    from tests.test_api import EDITOR_KEY, _live_server
+    from tests.test_api import make_settings as api_settings
+
+    async with _live_server(api_settings(tmp_path)) as (http, state):
+        original = state.store.save_session
+
+        async def flaky(session):  # noqa: ANN001, ANN202
+            raise RuntimeError("database is locked")
+
+        headers = {"X-API-Key": EDITOR_KEY}
+        sid = (await http.post("/api/v1/sessions", json={"agent": "general"}, headers=headers)).json()["session"]["id"]
+        monkeypatch.setattr(state.store, "save_session", flaky)
+        r = await asyncio.wait_for(http.post("/api/v1/chat", json={"content": "你好", "session_id": sid}, headers=headers), timeout=10)
+        assert r.status_code == 500
+        monkeypatch.setattr(state.store, "save_session", original)
+        runs = (await http.get(f"/api/v1/runs?session_id={sid}", headers=headers)).json()["runs"]
+        assert len(runs) == 1 and runs[0]["status"] == "failed", runs
+        events = (await http.get(f"/api/v1/runs/{runs[0]['id']}/events", headers=headers)).json()
+        assert any(e.get("type") == "run.failed" for e in events["events"]), events
+        assert (await http.get(f"/api/v1/sessions/{sid}", headers=headers)).json()["session"]["messages"] == []
+
+
+async def test_prepare_run_value_error_maps_to_422(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """中-1：准备段的 ValueError（循环构造期的配置错误）按 422 回——不再是 500 或静默。"""
+    from tests.test_api import EDITOR_KEY, _live_server
+    from tests.test_api import make_settings as api_settings
+
+    async with _live_server(api_settings(tmp_path)) as (http, state):
+        import myagent.core.runtime.runner as runner_module
+
+        def bad_loop(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            raise ValueError("spec misconfigured: tools reference missing permission")
+
+        monkeypatch.setattr(runner_module, "build_loop", bad_loop)
+        headers = {"X-API-Key": EDITOR_KEY}
+        r = await asyncio.wait_for(http.post("/api/v1/chat", json={"content": "你好"}, headers=headers), timeout=10)
+        assert r.status_code == 422 and "misconfigured" in r.json()["error"]["message"]
+        assert (await http.get("/api/v1/sessions", headers=headers)).json()["sessions"] == []
+
+
+async def test_start_run_composes_prepare_and_launch(tmp_path: Path, settings):
+    """中-1：start_run 的既有契约不变（CLI/评测路径）——准备 + 启动两段组合，wait=True 内联跑完。"""
+    from tests.test_agent_kernel import REACT_SPEC, make_kernel, turn
+
+    runner, _ = make_kernel([turn("回答"), turn("回答2")], settings, specs=[REACT_SPEC])
+    session = await runner.create_session("alice", "cs")
+    run = await runner.start_run(session.id, "你好", principal=ADMIN, agent="cs", wait=True)
+    assert run.status.value == "completed" and run.output == "回答"
+    prepared = await runner.prepare_run(session.id, "再来", principal=ADMIN, agent="cs")
+    assert prepared.run.status.value == "running" and not any(t.get_name() == f"run:{prepared.run.id}" for t in asyncio.all_tasks())
+    done = await runner.launch(prepared, wait=True)
+    assert done.status.value == "completed"

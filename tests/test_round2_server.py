@@ -313,26 +313,45 @@ def test_chat_request_dead_field_removed():
 
 
 async def test_run_task_holds_strong_reference(tmp_path: Path):
-    """chat 发起的执行任务进入模块级强引用集合（全库核对二 低-32a④），完成后移除。"""
+    """chat 发起的执行任务被强引用持有（全库核对二 低-32a④），完成后移除。
+
+    机制迁移（全库核对七 中-1）：任务不再由 routers 的模块级集合持有——start_run 拆成
+    prepare_run + launch 后由 Runner._tasks 持有（done_callback 移除）。这里在 run 进行中
+    直接观察登记，流结束后确认已清理。"""
     import asyncio
 
-    from myagent.server import routers
     from tests.test_api import _live_server, make_settings, parse_sse
 
     settings = make_settings(tmp_path)
-    async with _live_server(settings) as (http, _state):
-        response = await http.post(
-            "/api/v1/chat", headers={"X-API-Key": EDITOR_KEY}, json={"content": "帮我算 12*8+5", "agent": "general"}
-        )
+    async with _live_server(settings) as (http, state):
+        runner = state.runner
+        seen: list[asyncio.Task] = []
+        original_launch = runner.launch
+
+        async def observing_launch(prepared, **kwargs):  # noqa: ANN001, ANN202
+            record = await original_launch(prepared, **kwargs)
+            task = runner._tasks.get(prepared.run.id)  # noqa: SLF001
+            if task is not None:  # run 尚未跑完时任务已在登记表里（强引用）
+                seen.append(task)
+            return record
+
+        runner.launch = observing_launch
+        try:
+            response = await http.post(
+                "/api/v1/chat", headers={"X-API-Key": EDITOR_KEY}, json={"content": "帮我算 12*8+5", "agent": "general"}
+            )
+        finally:
+            runner.launch = original_launch
         assert response.status_code == 200
         run_id = parse_sse(response.text)[-1]["run_id"]
         assert run_id, "应从 SSE 取到 run_id"
+        assert seen and all(t.get_name() == f"run:{run_id}" for t in seen), "执行期间任务应被 Runner._tasks 强引用"
         deadline = asyncio.get_running_loop().time() + 5
         while asyncio.get_running_loop().time() < deadline:
-            if not routers._background_tasks:  # noqa: SLF001
+            if run_id not in runner._tasks:  # noqa: SLF001
                 break
             await asyncio.sleep(0.05)
-        assert not routers._background_tasks, "任务完成后应从强引用集合移除"  # noqa: SLF001
+        assert run_id not in runner._tasks, "任务完成后应从登记表移除"  # noqa: SLF001
 
 
 # ───────────────────────── 低-32b：列迁移 callable default ─────────────────────────

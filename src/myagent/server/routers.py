@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -21,10 +22,6 @@ from ..errors import (
 from ..security.permissions import can_access_session, require
 from ..utils import new_id, resolve_asset
 from .deps import PrincipalDep, StateDep
-
-# run 执行任务的强引用（全库核对二 低-32a）：asyncio.create_task 只有弱引用，事件
-# 循环可能在任务完成前回收；完成后由 done_callback 移除，不泄漏。
-_background_tasks: set[asyncio.Task] = set()
 
 
 # ───────────────────────── request/response models ─────────────────────────
@@ -218,6 +215,7 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
             f"agent '{agent}' 是 supervisor 但未配置任何子代理；请在 agents.yaml 中为其配置可用的 subagents",
             details={"agent": agent},
         )
+    session_created_here = not body.session_id
     if not body.session_id:
         session = await state.runner.create_session(principal.subject, agent)
     # The endpoint owns id generation so it can subscribe *before* the run starts.
@@ -237,15 +235,29 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     await state.store.audit(
         actor=principal.subject, action="chat.send", resource=run_id, session_id=session.id, detail={"agent": agent}
     )
+    # 准备段在开流前同步完成（全库核对七 中-1）：create_run/save_session 等存储错误原先
+    # 只能在后台任务里死亡且无人取回——客户端拿到 200 text/event-stream 却 0 帧，挂到
+    # 600s 空闲超时，create_session 还留下孤儿会话。现在失败即回普通 HTTP 错误：
+    # 未落 run 行的（create_run 之前失败）回滚本请求新建的会话；ValueError/KeyError 是
+    # 配置/输入问题按 422/404 回，其余交给全局 500 处理器（日志留栈）。
+    try:
+        prepared = await state.runner.prepare_run(session.id, body.content, principal=principal, agent=agent, run_id=run_id)
+    except Exception as exc:
+        state.runner.unsubscribe(run_id, queue)
+        if session_created_here and not await state.runner.list_runs(session.id):
+            with contextlib.suppress(Exception):
+                await state.runner.delete_session(session.id)
+        if isinstance(exc, ValueError):
+            raise InvalidInputError(str(exc)) from exc
+        if isinstance(exc, KeyError):
+            raise HTTPException(404, detail="session not found") from exc
+        raise
+    # 订阅已建立、准备已完成：开流前就启动后台任务——响应尚未开始客户端就断开时 run 照常
+    # 执行并持久化（事件经扇出进已订阅队列，不丢帧）。
+    await state.runner.launch(prepared)
 
     async def event_stream():
         try:
-            # Subscribe already done; now start the run (events flow into `queue`).
-            task = asyncio.create_task(
-                state.runner.start_run(session.id, body.content, principal=principal, agent=agent, run_id=run_id)
-            )
-            _background_tasks.add(task)
-            task.add_done_callback(_background_tasks.discard)
             idle = 0.0
             while True:
                 try:
