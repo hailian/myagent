@@ -233,6 +233,13 @@ class OpenAICompatLLM(BaseLLM):
                     continue
                 choice = chunk.choices[0]
                 delta = choice.delta
+                if delta is None:
+                    # 个别兼容层发 "delta": null 的帧（全库核对六 低项）：跳过而不是
+                    # AttributeError('NoneType' has no attribute 'content')——那会把
+                    # 已收完的正常流判成失败。
+                    if chunk_usage is not None:
+                        yield LLMChunk(usage=chunk_usage, model=chunk.model)
+                    continue
                 content = delta.content or ""
                 reasoning = _reasoning_of(delta)
                 if splitter and content:

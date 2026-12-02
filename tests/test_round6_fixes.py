@@ -8,11 +8,16 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import httpx2
 import pytest
 
 from myagent.core.agents.spec import AgentSpec
+from myagent.core.llm.base import ChatParams, StreamAccumulator
 from myagent.core.llm.fake import turn
+from myagent.core.llm.openai_compat import OpenAICompatLLM
 from myagent.core.runtime.runner import RunStatus
+from myagent.core.types import Message, Role, user_message
+from myagent.errors import LLMError
 from myagent.security.permissions import Principal
 
 from .test_agent_kernel import REACT_SPEC, get_order, make_kernel
@@ -1052,7 +1057,6 @@ async def test_fallback_gets_single_attempt(settings, monkeypatch):
 
     from myagent.config import ModelSpec
     from myagent.core.llm import router as router_mod
-    from myagent.core.types import user_message
     from myagent.errors import LLMError
 
     monkeypatch.setattr(router_mod, "OpenAICompatLLM", _StubProvider)
@@ -1071,3 +1075,75 @@ async def test_fallback_gets_single_attempt(settings, monkeypatch):
             break
     calls = {m.model: m.calls for m in llm.chain}
     assert calls["fallback-m"] == 1, calls
+
+
+# ───────────────────────── 低：流式解析两处（空首帧窗口 / delta null） ─────────────────────────
+
+
+class _ScriptedStreamTransport(httpx2.AsyncBaseTransport):
+    """按脚本回放原始 SSE 帧的传输层；帧播完即模拟连接中断。"""
+
+    def __init__(self, frames: list[bytes], *, abort: bool = True):
+        self.frames = frames
+        self.requests = 0
+        self.abort = abort
+
+    async def handle_async_request(self, request):
+        self.requests += 1
+        frames = list(self.frames)
+        abort = self.abort
+
+        async def stream():
+            for frame in frames:
+                yield frame
+            if abort:
+                raise httpx2.RemoteProtocolError("peer closed connection without send")
+
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=stream())
+
+
+_ROLE_FRAME = b'data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":None}]}\n\n'.replace(
+    b"None", b"null"
+)
+
+
+async def test_empty_first_chunk_keeps_retry_window_open():
+    """低项：role-only 空首帧 + 断连——用户尚未见到任何 token，重试窗口必须仍然
+    打开（修复前空首帧即关闭窗口，只请求 1 次；首帧前断连是 3 次）。"""
+    from myagent.core.llm.resilient import ResilientLLM
+    transport = _ScriptedStreamTransport([_ROLE_FRAME])
+    provider = OpenAICompatLLM(
+        model="m",
+        api_key="k",
+        base_url="http://mock/v1",
+        http_client=httpx2.AsyncClient(transport=transport),
+    )
+    llm = ResilientLLM(provider, retry=None)  # 默认 3 次尝试
+    with pytest.raises(LLMError):
+        async for _ in llm.stream([Message(role=Role.USER, content="hi")], ChatParams()):
+            pass
+    assert transport.requests == 3, f"空首帧后断连应重试满 3 次：{transport.requests}"
+    await llm.aclose()
+
+
+async def test_null_delta_frame_is_skipped():
+    """低项：末帧 "delta": null 的兼容层不再触发 AttributeError——流正常收尾。"""
+    finish = b'data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+    null_delta = b'data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":null,"finish_reason":null}]}\n\n'
+    content = b'data: {"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}\n\n'
+    done = b"data: [DONE]\n\n"
+    transport = _ScriptedStreamTransport([_ROLE_FRAME, content, null_delta, finish, done], abort=False)
+    llm = OpenAICompatLLM(
+        model="m",
+        api_key="k",
+        base_url="http://mock/v1",
+        http_client=httpx2.AsyncClient(transport=transport),
+    )
+
+    accumulator = StreamAccumulator()
+    async for chunk in llm.stream([Message(role=Role.USER, content="hi")], ChatParams()):
+        accumulator.add(chunk)
+    # 修复前：null 帧让解析抛 AttributeError、已收到的 hello 被判失败
+    assert "".join(accumulator.content_parts) == "hello"
+    assert accumulator.finish_reason == "stop"
+    await llm.aclose()

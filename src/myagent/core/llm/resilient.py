@@ -71,6 +71,14 @@ def _transport_error_types() -> tuple[type[BaseException], ...]:
 _TRANSPORT_ERRORS = _transport_error_types()
 
 
+def _is_empty_chunk(chunk: Any) -> bool:
+    """role-only 占位帧判定（全库核对六 低项）：无内容/无推理/无工具调用/
+    无 finish/无 usage 的帧不构成"用户可见的首包"。"""
+    return not (
+        chunk.delta_content or chunk.delta_reasoning or chunk.tool_calls or chunk.finish_reason or chunk.usage
+    )
+
+
 def is_deterministic_failure(exc: BaseException) -> bool:
     """确定性失败（全库核对六 中-10）：请求本身有问题——超上下文、不支持的参数。
 
@@ -318,8 +326,14 @@ class ResilientLLM(BaseLLM):
                 started = time.perf_counter()
                 try:
                     # Only a failure *before* the first chunk may be retried.
+                    # 空首帧不算"首包"（全库核对六 低项）：常见兼容层先发 role-only
+                    # 占位块（content=""）再断连——用户尚未见到任何 token，此时把
+                    # 重试窗口关掉等于把可重试的连接故障当 mid_stream 处理（实测
+                    # 首帧前断连重试 3 次、空首帧后断连只请求 1 次）。
                     async with asyncio.timeout(self.timeout):
                         first = await agen.__anext__()
+                        while _is_empty_chunk(first):
+                            first = await agen.__anext__()
                 except StopAsyncIteration:
                     source = agen  # empty stream: nothing to replay
                     break

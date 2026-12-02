@@ -61,6 +61,8 @@
 
 - **fallback 恢复"单次尝试"约定**（低）：`build_llm` 递归构造——每个 fallback 又是带完整重试（默认 3 次）与独立熔断器的 ResilientLLM，外层 docstring 承诺的 *Each fallback model gets a single attempt* 被内层放大：503 时实测主 3 次 + fallback 3 次；双层熔断叠加后真实错误被 `no model available (circuit open)` 掩盖。现在 fallback 构造为裸 `OpenAICompatLLM`（提取 `_openai_llm_from_spec` 复用）：外层 wrapper 对所有位置统一计时/计 metrics/发事件（五 低-10 的接线不变），`_breaker_for` 挂在裸实例上仍有独立熔断。回归测试：chat/stream 两路径下 503 → 主 3 次 + fallback 恰好 1 次。
 
+- **流式解析两处兼容性收口**（低，一并提交）：①**空首帧关闭重试窗口**——常见兼容层先发 role-only 占位块（`content:""`）再断连：resilient 把这个空帧当成"首包"，用户尚未见到任何 token 就把可重试的连接故障按 `mid_stream` 处理（实测首帧前断连重试 3 次、空首帧后断连只请求 1 次）。现在空帧（无内容/无推理/无工具/无 finish/无 usage）跳过不计首包。②**`"delta": null` 帧**——个别兼容层末帧发 null delta，`delta.content` 直接 `AttributeError`，把已收完的正常流判成失败。现在该帧跳过（仅透传其 usage）。回归测试：自建 abort transport 下空首帧+断连重试满 3 次；null-delta 流正常收尾（content=hello、finish=stop）。
+
 #### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
 
 > 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
