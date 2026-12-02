@@ -1328,3 +1328,45 @@ async def test_tickets_filtered_by_owner_when_ctx_present(settings):
     # 无 ctx（直调兼容）：全量可见
     seen_all = await business.list_tickets.run({}, None)
     assert "alice 的工单" in seen_all.output and "bob 的工单" in seen_all.output
+
+
+# ───────────────────────── 低：MCP reload 失败不摘旧工具 ─────────────────────────
+
+
+async def test_mcp_reload_failure_keeps_old_tools_registered(settings):
+    """低项：reload 先重连后摘旧——远端不可达时旧工具保持注册、异常向上（路由映射）。"""
+    import asyncio
+
+    from myagent.config import MCPServerConfig
+    from myagent.core.tools.base import ToolRegistry
+    from myagent.core.tools.mcp_client import MCPManager, MCPServerConnection, MCPTool
+
+    registry = ToolRegistry()
+    connection = MCPServerConnection.__new__(MCPServerConnection)  # 跳过 __init__ 的传输装配
+    connection.config = MCPServerConfig(name="srv", transport="stdio", command="false")  # command=false 必然失败
+    connection.name = "srv"
+    connection.status = "connected"
+    connection.error = None
+    connection.tools = {}
+    connection.last_connected_at = None
+    connection._session = None
+    connection._host = None
+    connection._stop = None
+    connection._lock = asyncio.Lock()
+
+    old_tool = MCPTool(
+        connection,
+        SimpleNamespace(name="srv_tool", description="d", input_schema={"type": "object"}, annotations=None),
+        name="srv_tool",
+    )
+    connection.tools = {"srv_tool": old_tool}
+    registry.register(old_tool, replace=True)
+
+    manager = MCPManager(registry)
+    manager.connections = {"srv": connection}
+    try:
+        await manager.reload("srv")
+        raise AssertionError("refresh 应当失败（command=false）")
+    except Exception:
+        pass
+    assert registry.get("srv_tool") is old_tool, "reload 失败后旧工具必须仍在注册表"

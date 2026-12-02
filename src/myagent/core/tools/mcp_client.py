@@ -290,9 +290,13 @@ class MCPManager:
 
     async def reload(self, name: str) -> list[MCPTool]:
         connection = self.connections[name]
-        for tool in connection.tools.values():
-            self.registry.unregister(tool.name)
-        tools = await connection.refresh()
+        # 先重连成功、再摘旧工具（全库核对六 低项）：原先先 unregister 全部工具再
+        # refresh——远端暂时不可达时异常直接落 500，且该服务器的工具在重连成功前
+        # 全部消失（schema 不可见、run 里的引用失效）。
+        old_names = [tool.name for tool in connection.tools.values()]
+        tools = await connection.refresh()  # 失败时 registry 未动，异常由路由映射
+        for stale in old_names:
+            self.registry.unregister(stale)
         self._register(tools)
         return tools
 
