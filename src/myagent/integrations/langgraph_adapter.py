@@ -19,8 +19,9 @@ from typing import Annotated, Any, TypedDict
 
 from ..core.agents.loops import LoopServices
 from ..core.agents.spec import AgentSpec
+from ..errors import ApprovalRequired, LLMBudgetExceededError
 from ..core.llm.base import ChatParams, StreamAccumulator
-from ..core.tools.base import ToolContext
+from ..core.tools.base import ToolContext, ToolResult
 from ..core.types import Message, Role, Usage, tool_message
 from ..security.permissions import Principal
 from ..utils import extract_json, truncate_text
@@ -59,6 +60,7 @@ class LangGraphReActAgent:
         graph.add_conditional_edges("model", self._route, {"tools": "tools", END: END})
         graph.add_edge("tools", "model")
         self.graph = graph.compile()
+        self._approved: set[str] = set()  # run(approved=…) 经实例透传给 _tools_node
 
     # ───────────────────────── nodes ─────────────────────────
     def _system_messages(self) -> list[Message]:
@@ -74,11 +76,17 @@ class LangGraphReActAgent:
         if llm.supports_tools:
             params = params.merge(_params_with_tools(self.services.registry.to_openai(self.principal, self.spec.tools)))
         accumulator = StreamAccumulator()
+        # 只取最后一次 usage（全库核对六 低项，与 loops.call_model 同口径）：逐帧
+        # 累计回报的兼容层（Ollama/vLLM）原先按 chunk 数成倍计入（实测 10/3 记成
+        # 30/9——token 与成本双倍）。每次模型调用只加一份。
+        final_usage = Usage()
         async for chunk in llm.stream(messages, params):
-            self.usage = self.usage + (chunk.usage or Usage())
+            if chunk.usage:
+                final_usage = chunk.usage
             accumulator.add(chunk)
+        self.usage = self.usage + final_usage
         message = accumulator.message(agent=self.spec.name)
-        message.metadata["usage"] = message.usage
+        message.metadata["usage"] = final_usage
         return {"messages": [message], "steps": state.get("steps", 0) + 1, "usage": self.usage}
 
     async def _tools_node(self, state: AgentState) -> AgentState:
@@ -86,9 +94,15 @@ class LangGraphReActAgent:
         if not last.tool_calls:
             return {"tool_trace": state.get("tool_trace", [])}
         ctx = ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
+        ctx.approved = set(self._approved)  # run(approved=…) 透传（全库核对六 低项：原先无效）
         trace: list[dict[str, Any]] = []
         for call in last.tool_calls:
-            result = await self.services.registry.invoke(call, ctx=ctx)
+            try:
+                result = await self.services.registry.invoke(call, ctx=ctx)
+            except ApprovalRequired as exc:
+                # 对照原生循环：LangGraph 拓扑无审批停车/恢复通道——降级为失败结果
+                # 回传模型自行解释（原实现 ApprovalRequired 击穿整图、run 直接炸）
+                result = ToolResult.failed(f"approval required: {exc}")
             trace.append({"tool": call.name, "success": result.success, "output": result.output[:500]})
             state["messages"].append(tool_message(call.id, result.output, name=call.name, success=result.success))
         return {"messages": [], "tool_trace": trace}
@@ -102,8 +116,7 @@ class LangGraphReActAgent:
     # ───────────────────────── public API ─────────────────────────
     async def run(self, user_input: str, *, approved: set[str] | None = None) -> dict[str, Any]:
         """Run to completion; returns the final message and telemetry."""
-        ctx = ToolContext(principal=self.principal, agent=self.spec.name, services=self.services.container)
-        ctx.approved = approved or set()
+        self._approved = set(approved or ())  # 透传给 _tools_node（原先参数被忽略）
         started = time.perf_counter()
         final_state = await self.graph.ainvoke(
             {
@@ -117,6 +130,12 @@ class LangGraphReActAgent:
         )
         messages: list[Message] = final_state["messages"]
         final = next((m for m in reversed(messages) if m.role is Role.ASSISTANT and not m.is_tool_call_request), messages[-1])
+        # 步数耗尽且没有最终回答（停在工具调用上）：对照原生循环抛预算错误——
+        # 原先静默返回空 output，调用方无从区分"模型答了空话"与"预算截断"
+        if final_state.get("steps", 0) >= self.max_steps and (
+            final.is_tool_call_request or not final.content
+        ):
+            raise LLMBudgetExceededError(f"run exceeded the {self.max_steps}-step budget (langgraph adapter)")
         return {
             "output": final.content,
             "messages": messages,
@@ -289,7 +308,11 @@ class LangGraphSupervisorAgent:
             agent = LangGraphReActAgent(
                 self.services, self.subagents[name], principal=self.principal, max_steps=self.subagents[name].max_steps
             )
-            result = await agent.run(instruction or state["goal"])
+            try:
+                result = await agent.run(instruction or state["goal"])
+            except Exception as exc:  # noqa: BLE001 - 对照原生 fanout：单专家失败降级为错误报告，不拖垮整批
+                report = {"agent": name, "report": f"（{name} 执行失败：{exc}）", "citations": []}
+                return report, {"to": name, "round": 1, "parallel": True}
             report = {"agent": name, "report": result["output"], "citations": []}
             handoff = {"to": name, "round": 1, "parallel": True}
             return report, handoff

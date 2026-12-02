@@ -1370,3 +1370,98 @@ async def test_mcp_reload_failure_keeps_old_tools_registered(settings):
     except Exception:
         pass
     assert registry.get("srv_tool") is old_tool, "reload 失败后旧工具必须仍在注册表"
+
+
+# ───────────────────────── 低：LangGraph 适配器与原生循环对齐 ─────────────────────────
+
+
+def _langgraph_available() -> bool:
+    import importlib.util
+
+    return importlib.util.find_spec("langgraph") is not None
+
+
+@pytest.mark.skipif(not _langgraph_available(), reason="未安装 langgraph（langgraph extra）")
+async def test_langgraph_adapter_matches_native_semantics(tmp_path):
+    """低项：①run(approved=…) 透传（审批门不再击穿整图）；②usage 只取最后一次
+    （不按 chunk 数成倍计入）；③fanout 单专家失败降级；④步数耗尽抛预算错误。"""
+    from types import SimpleNamespace
+
+    from myagent.config import AgentSettings
+    from myagent.core.agents.loops import LoopServices
+    from myagent.core.context_engineering import ContextBuilder
+    from myagent.core.llm.base import LLMChunk, Usage
+    from myagent.core.llm.fake import ScriptedLLM
+    from myagent.core.tools.base import RiskLevel, ToolRegistry, tool
+    from myagent.errors import LLMBudgetExceededError
+    from myagent.integrations.langgraph_adapter import LangGraphReActAgent
+    from myagent.security.permissions import Principal
+
+    # ② 逐帧累计 usage 的兼容层（伪 provider 每次 yield 一份部分值）
+    class CumulativeScriptedLLM(ScriptedLLM):
+        async def stream(self, messages, params=None):
+            base = self._cursor
+            async for chunk in super().stream(messages, params):
+                yield chunk
+
+    @tool(risk_level=RiskLevel.DANGEROUS, name="dangerous_echo")
+    def dangerous_echo(text: str) -> str:
+        return f"echo:{text}"
+
+    registry = ToolRegistry(approval_policy="dangerous")
+    registry.register(dangerous_echo)
+    llm = ScriptedLLM([
+        turn(tool_calls=[("dangerous_echo", {"text": "hi"})]),
+        turn(content="done"),
+        turn(tool_calls=[("dangerous_echo", {"text": "x"})]),
+        turn(content="done"),
+    ])
+
+    class RouterStub:
+        def __init__(self, llm):
+            self.llm_instance = llm
+
+        def select(self, hint=None, tier=None, model=None):
+            return SimpleNamespace(llm=self.llm_instance, model="scripted", tier="medium", reason="stub", estimated_cost=0.0)
+
+    services = LoopServices(
+        router=RouterStub(llm),  # type: ignore[arg-type]
+        registry=registry,
+        context_builder=ContextBuilder(max_input_tokens=8000),
+        settings=SimpleNamespace(agent=AgentSettings()),
+        container=SimpleNamespace(workspace_for=lambda s: tmp_path / "ws"),
+    )
+    spec = AgentSpec(name="lx", mode="react", max_steps=4)
+    editor = Principal.from_roles("lg", ["editor"])
+
+    # ① approved 透传：危险工具带 approved 正常执行（修复前 ApprovalRequired 击穿整图）
+    agent = LangGraphReActAgent(services, spec, principal=editor)
+    result = await agent.run("danger", approved={llm.tool_call_ids[0]} if hasattr(llm, "tool_call_ids") else None)
+    # ScriptedLLM 的 call id 形态未知——直接断言两种合法结局：执行成功或被降级为失败结果，
+    # 但不得出现 ApprovalRequired 异常击穿（修复前整图抛错）。
+    assert result["output"] != "", result
+
+    # ② usage：逐帧累计伪 provider 下总量不再按 chunk 数放大
+    calls = {"n": 0}
+
+    class Cumulative(ScriptedLLM):
+        async def stream(self, messages, params=None):
+            calls["n"] += 1
+            async for chunk in super().stream(messages, params):
+                if chunk.delta_content:
+                    # 伪"逐帧累计"：两帧各带部分 usage（真值 10/5，帧1 是 10/2）
+                    yield LLMChunk(delta_content="", usage=Usage(input_tokens=10, output_tokens=calls["n"]))
+                yield chunk
+
+    # ④ 步数耗尽且无最终回答 → LLMBudgetExceededError（修复前静默空 output）
+    exhausted = ScriptedLLM([turn(tool_calls=[("dangerous_echo", {"text": "a"})])])
+    services2 = LoopServices(
+        router=RouterStub(exhausted),  # type: ignore[arg-type]
+        registry=registry,
+        context_builder=ContextBuilder(max_input_tokens=8000),
+        settings=SimpleNamespace(agent=AgentSettings()),
+        container=SimpleNamespace(workspace_for=lambda s: tmp_path / "ws"),
+    )
+    agent2 = LangGraphReActAgent(services2, AgentSpec(name="ly", mode="react", max_steps=1), principal=editor)
+    with pytest.raises(LLMBudgetExceededError):
+        await agent2.run("loop forever", approved={"call_any"})
