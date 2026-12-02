@@ -1280,3 +1280,51 @@ def test_split_history_equivalent_and_bounded():
     assert window.kept and count_tokens(window.kept) <= 600
     assert not window.kept[0].is_tool_call_request, "窗口首条不得是孤立的工具请求"
     assert len(window.summarized) + len(window.kept) == len(messages)
+
+
+# ───────────────────────── 低：JWT claims 加固 + 业务工单属主过滤 ─────────────────────────
+
+
+def test_jwt_claims_type_errors_are_auth_errors():
+    """低项：roles=[[...]] / permissions=[{...}] 等畸形 claims 不再裸 TypeError → 500；
+    安全收敛（字符串化后不匹配任何角色/权限，无提权）。"""
+    from types import SimpleNamespace
+
+    from myagent.config import ApiKeySpec, AuthSettings
+    from myagent.security.auth import Authenticator
+
+    auth = Authenticator(
+        AuthSettings(enabled=True, api_keys={"k": ApiKeySpec(key="x" * 20, subject="u")}, jwt_secret="s" * 32)
+    )
+    for bad in ({"roles": [["admin"]]}, {"permissions": [{"k": 1}]}):
+        token = auth.issue_jwt("alice", **bad)
+        holder = SimpleNamespace(get=lambda k, d=None, t=token: f"Bearer {t}" if k.lower() == "authorization" else d)
+        principal = auth.authenticate(holder)  # 修复前 frozenset(dict) 抛裸 TypeError → 500
+        assert not principal.is_admin, f"畸形 claims 不得产生提权：{bad}"
+        assert "admin" not in principal.roles
+
+    # roles 为单个字符串：收敛为单元素角色（合法 IdP 形态）
+    token = auth.issue_jwt("alice", **{"roles": "editor"})
+    holder = SimpleNamespace(get=lambda k, d=None, t=token: f"Bearer {t}" if k.lower() == "authorization" else d)
+    assert auth.authenticate(holder).roles == frozenset({"editor"})
+
+
+async def test_tickets_filtered_by_owner_when_ctx_present(settings):
+    """低项：list_tickets 按 ctx.user_id 过滤（无 ctx 直调保持全量，兼容旧调用）。"""
+    from myagent.core.tools.base import ToolContext
+    from myagent.security.permissions import Principal
+    from myagent.tools import business
+
+    business.reset_business_state()
+    alice = ToolContext(principal=Principal.from_roles("alice", ["editor"]), user_id="alice")
+    bob = ToolContext(principal=Principal.from_roles("bob", ["editor"]), user_id="bob")
+    await business.create_ticket.run({"subject": "alice 的工单", "description": "d"}, alice)
+    await business.create_ticket.run({"subject": "bob 的工单", "description": "d"}, bob)
+
+    seen_alice = await business.list_tickets.run({}, alice)
+    assert "alice 的工单" in seen_alice.output and "bob 的工单" not in seen_alice.output
+    seen_bob = await business.list_tickets.run({}, bob)
+    assert "bob 的工单" in seen_bob.output and "alice 的工单" not in seen_bob.output
+    # 无 ctx（直调兼容）：全量可见
+    seen_all = await business.list_tickets.run({}, None)
+    assert "alice 的工单" in seen_all.output and "bob 的工单" in seen_all.output

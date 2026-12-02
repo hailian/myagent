@@ -133,7 +133,7 @@ def process_refund(order_id: str, amount: float, confirmed_item: str, reason: st
 
 
 @tool(risk_level=RiskLevel.WRITE, name="create_ticket", category="business")
-def create_ticket(subject: str, description: str = "", priority: str = "normal") -> ToolResult:
+def create_ticket(subject: str, description: str = "", priority: str = "normal", ctx: ToolContext = None) -> ToolResult:  # type: ignore[assignment]
     """创建人工工单（转人工）。priority: low | normal | high | urgent。"""
     if priority not in ("low", "normal", "high", "urgent"):
         return ToolResult.failed("priority 必须是 low/normal/high/urgent")
@@ -144,6 +144,9 @@ def create_ticket(subject: str, description: str = "", priority: str = "normal")
         "description": description[:500],
         "priority": priority,
         "created": time.time(),
+        # 属主（全库核对六 低项）：list_tickets 按 user_id 过滤；无 ctx 时留空
+        # （兼容既有直调/测试），视为公共工单。
+        "owner": (ctx.user_id or "") if ctx is not None else "",
     }
     _TICKETS.append(ticket)
     return ToolResult.ok(f"工单 {ticket_id} 已创建（{priority}），人工客服会尽快跟进。", data=ticket)
@@ -177,11 +180,19 @@ def create_calendar_event(title: str, start: str = "", duration_minutes: int = 3
 
 
 @tool(risk_level=RiskLevel.READ, name="list_tickets", category="business", annotations=ToolAnnotations(read_only_hint=True))
-def list_tickets() -> ToolResult:
-    """列出当前工单（演示内部系统的只读查询）。"""
-    if not _TICKETS:
+def list_tickets(ctx: ToolContext = None) -> ToolResult:  # type: ignore[assignment]
+    """列出当前工单（演示内部系统的只读查询）。
+
+    ctx 在场时按属主过滤（全库核对六 低项）：全局 `_TICKETS` 是进程级演示状态，
+    任何主体原先都能看到全部工单（含他人提交的敏感内容）。无 ctx（直调兼容/
+    既有测试）保持全量可见。
+    """
+    tickets = _TICKETS
+    if ctx is not None and ctx.user_id:
+        tickets = [t for t in _TICKETS if t.get("owner") in ("", ctx.user_id)]
+    if not tickets:
         return ToolResult.ok("（暂无工单）", data=[])
-    return ToolResult.ok(json_dumps(_TICKETS, indent=2), data=_TICKETS)
+    return ToolResult.ok(json_dumps(tickets, indent=2), data=tickets)
 
 
 def business_tools() -> list:

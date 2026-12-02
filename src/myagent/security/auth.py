@@ -49,13 +49,24 @@ class Authenticator:
             )
         except jwt.PyJWTError as exc:
             raise AuthenticationError(f"invalid bearer token: {exc.__class__.__name__}") from exc
-        roles = claims.get("roles") or []
-        perms = claims.get("permissions") or []
-        known_roles = [role for role in roles if role in ROLE_PERMISSIONS]
+        roles_value = claims.get("roles") or []
+        perms_value = claims.get("permissions") or []
+        # claims 类型加固（全库核对六 低项）：roles/permissions 非字符串集合时原先
+        # frozenset(...) 抛裸 TypeError → 500；字符串角色收敛为单元素列表。
+        if isinstance(roles_value, str):
+            roles_value = [roles_value]
+        if isinstance(perms_value, str):
+            perms_value = [perms_value]
+        try:
+            role_names = frozenset(str(item) for item in roles_value)
+            perm_names = frozenset(str(item) for item in perms_value)
+        except TypeError as exc:
+            raise AuthenticationError("invalid bearer token: roles/permissions must be collections of strings") from exc
+        known_roles = [role for role in role_names if role in ROLE_PERMISSIONS]
         return Principal(
             subject=str(claims["sub"]),
             roles=frozenset(known_roles),
-            permissions=frozenset(perms),
+            permissions=perm_names,
             auth_method="jwt",
             expires_at=claims.get("exp"),
         )
