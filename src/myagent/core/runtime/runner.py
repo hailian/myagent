@@ -764,7 +764,14 @@ class AgentRunner:
                 # Persist *before* fanning out: the client may POST its decision the
                 # moment the event arrives, and the endpoint must already see the parked status.
                 await self.store.update_run(run)
-                await loop.events.emit(
+                # approval.required 先 stage 入列、与事件一并落库**之后**才 flush（全库核对七
+                # 在线验证）：原实现 emit 即推流、事件表在其后的第二次 update_run 才提交——
+                # 客户端"见帧即 approve"与该提交并发时，decide_approval 的 get_run 读到
+                # 截断事件表，恢复 emitter 的 seq 种子偏低，恢复期所有 seq ≤ 停车已落库
+                # max 的事件被 update_run 的 seq>stored_max 过滤器静默丢弃（含批准执行的
+                # tool.call/tool.result 执行证据；真实 GLM 在线验证实测复现：run_events
+                # 只剩 parking 段与恢复的尾部 delta，批准执行的执行段永久丢失）。
+                staged = loop.events.stage(
                     EventType.APPROVAL_REQUIRED,
                     {
                         "tool": exc.tool_call.name,
@@ -775,12 +782,21 @@ class AgentRunner:
                 )
                 run.events = self._collect_events(run, loop)
                 await self.store.update_run(run)
+                await loop.events.flush(staged)
             except asyncio.CancelledError:
                 # 停车写入窗口被 request_cancel 的 task.cancel() 打断（全库核对四
                 # 中-6）。按取消意图终态化——终态写入自身再做二次取消兜底（全库
                 # 核对五 中-1：处理器内的 await 原先无兜底，第二次 cancel 会把任务
                 # 带异常击落、DB 楔在 running）。
+                pending = run.pending_call
                 await self._write_cancelled_terminal(run, loop, reason="cancelled while parking", clear_pending=True)
+                # 停车写入窗口的取消同样要补闭合消息（全库核对七 在线验证）：补遗-22/
+                # 中-5 的闭合消息原先只在 _cancel_parked 写——客户端"见帧即取消"与
+                # 停车分支的事件落库并发时取消走 task.cancel()，绕过 _cancel_parked，
+                # 会话里留下未答复的 assistant(tool_calls)（ReAct）或无任何取消痕迹
+                # （supervisor），下一轮模型重新发起被取消的危险操作（真实 GLM 实测：
+                # 取消后追问 259/7，模型并行重发 process_refund 并二次停车）。
+                await self._append_park_closure(run, pending)
                 await self._cleanup_snapshots_best_effort(run.session_id)
                 self._drop_principal(run.id)
                 return
@@ -1106,6 +1122,13 @@ class AgentRunner:
         # 并发/重复审批恰好一个生效。
         if not await self.store.transition_run_status(run.id, RunStatus.WAITING_APPROVAL.value, RunStatus.RUNNING.value):
             raise ValueError(f"run '{run_id}' is not waiting for approval (claimed by a concurrent request)")
+        # 认领后重读事件（全库核对七 在线验证）：停车分支的事件落库与本次读取并发时
+        # （客户端未按 SSE 帧时序、直接对停车态 approve 等），读到的可能是截断事件表
+        # ——恢复 emitter 的 seq 种子偏低后，恢复期事件与已落库 seq 撞号，被 update_run
+        # 的 seq>stored_max 过滤器静默丢弃（含批准执行的 tool.call/tool.result 执行证据）。
+        fresh = await self.store.get_run(run.id)
+        if fresh is not None and len(fresh.events) > len(run.events):
+            run.events = fresh.events
         try:
             subagents = {name: self.agents.get(name) for name in spec.subagents}
             loop = build_loop(self.services, spec, EventEmitter(run.id, keep=len(run.events) + 200), subagents)
@@ -1308,7 +1331,14 @@ class AgentRunner:
                 # Persist *before* fanning out: the client may POST its decision the
                 # moment the event arrives, and the endpoint must already see the parked status.
                 await self.store.update_run(run)
-                await loop.events.emit(
+                # approval.required 先 stage 入列、与事件一并落库**之后**才 flush（全库核对七
+                # 在线验证）：原实现 emit 即推流、事件表在其后的第二次 update_run 才提交——
+                # 客户端"见帧即 approve"与该提交并发时，decide_approval 的 get_run 读到
+                # 截断事件表，恢复 emitter 的 seq 种子偏低，恢复期所有 seq ≤ 停车已落库
+                # max 的事件被 update_run 的 seq>stored_max 过滤器静默丢弃（含批准执行的
+                # tool.call/tool.result 执行证据；真实 GLM 在线验证实测复现：run_events
+                # 只剩 parking 段与恢复的尾部 delta，批准执行的执行段永久丢失）。
+                staged = loop.events.stage(
                     EventType.APPROVAL_REQUIRED,
                     {
                         "tool": exc.tool_call.name,
@@ -1319,6 +1349,7 @@ class AgentRunner:
                 )
                 run.events = self._collect_events(run, loop)
                 await self.store.update_run(run)
+                await loop.events.flush(staged)
             except asyncio.CancelledError:
                 # 二次停车写入窗口被取消（全库核对四 中-6）。按取消意图终态化——
                 # 终态写入自身再做二次取消兜底（全库核对五 中-1，首轮路径同款）。
@@ -1407,6 +1438,42 @@ class AgentRunner:
             tool_call_id=pending.id,
         )
 
+    async def _append_park_closure(self, run: RunRecord, pending: ToolCall | None) -> None:
+        """停车取消（含停车写入窗口被 task.cancel 打断的路径）共用的闭合消息落库。
+
+        补遗-22 / 中-5 / 在线验证补充：经每会话锁追加，失败不影响终态化。
+        """
+        if pending is None:
+            return
+        lock = self._session_locks.setdefault(run.session_id, asyncio.Lock())
+        # 带退避重试（全库核对七 在线验证）：取消与停车分支的事件落库并发时，被取消的
+        # update_run 仍持有 SQLite 写锁——原实现的单次尝试 + 静默吞掉会让闭合消息在
+        # "database is locked" 里永久丢失（真实 GLM 在线验证实测：取消说明没落库，
+        # 下一轮模型重新发起被取消的退款并二次停车）。
+        for attempt in range(3):
+            lock_taken = False
+            try:
+                await asyncio.sleep(0.2 * attempt)
+                async with lock:
+                    lock_taken = True
+                    session = await self.store.get_session(run.session_id)
+                    if session is None:
+                        return
+                    session.messages.append(self._closure_message(pending, session.messages))
+                    await self.store.save_session(session)
+                    return
+            except (Exception, asyncio.CancelledError):  # noqa: BLE001 - 闭合尽力而为，重试后仍失败仅告警
+                logger.warning(
+                    "park closure append attempt %d failed for session %s (run %s)",
+                    attempt + 1,
+                    run.session_id,
+                    run.id,
+                    exc_info=attempt == 2,
+                )
+                if lock_taken:
+                    return  # 锁内已失败：重试需重新走锁，交给下一轮
+                await asyncio.sleep(0.2)
+
     async def _cancel_parked(self, run_id: str) -> bool:
         """停车 run 取消：原子认领（waiting_approval → cancelled），与并发审批互斥。
 
@@ -1431,13 +1498,7 @@ class AgentRunner:
         # （实测：取消退款停车后问"259/7 等于几"，真实 GLM 重新发起同一退款并
         # 二次停车）。经每会话锁追加，失败不影响终态化。
         if pending is not None:
-            lock = self._session_locks.setdefault(run.session_id, asyncio.Lock())
-            async with lock:
-                with contextlib.suppress(Exception):
-                    session = await self.store.get_session(run.session_id)
-                    if session is not None:
-                        session.messages.append(self._closure_message(pending, session.messages))
-                        await self.store.save_session(session)
+            await self._append_park_closure(run, pending)
         # keep 覆盖全部历史事件（质量复查）：EventEmitter 默认 keep=1000，重放超长
         # run 的历史时会把最早的事件挤出环形缓冲——下方 `run.events = list(emitter.events)`
         # 就会用截断后的序列覆盖 run.events（与 decide_approval 处 keep=len+200 同口径）

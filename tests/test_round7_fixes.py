@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
 import subprocess
@@ -17,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from myagent.config import Settings
+from myagent.core.llm.fake import turn
 from myagent.core.llm.pricing import Pricing
 from myagent.core.tools.base import ToolContext, ToolRegistry, ToolResult, tool
 from myagent.errors import ToolPermissionDeniedError
@@ -1559,3 +1561,179 @@ def test_dead_symbols_stay_removed():
     assert not hasattr(DatabaseStore, "feedback_stats")
     assert not hasattr(KnowledgeService, "list_chunks")
     assert not hasattr(VectorStore, "rename_document")
+
+
+# ───────────────────────── 在线验证补充：两个停车/审批竞态的真实缺陷 ─────────────────────────
+
+
+async def _db_supervisor_runner(tmp_path: Path, script):
+    """DatabaseStore 上的 supervisor 停车环境（真实 GLM 在线验证的离线复现基座）。"""
+    from types import SimpleNamespace
+
+    from myagent.core.agents.loops import LoopServices
+    from myagent.core.agents.spec import AgentRegistry, AgentSpec
+    from myagent.core.context_engineering import ContextBuilder
+    from myagent.core.llm.fake import ScriptedLLM
+    from myagent.core.runtime.runner import AgentRunner
+    from myagent.core.tools.base import ToolRegistry
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+    from myagent.tools.business import reset_business_state
+    from tests.test_agent_kernel import REACT_SPEC, get_order, process_refund
+
+    reset_business_state()
+    settings = make_settings(tmp_path)
+    settings.ensure_dirs()
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    llm = ScriptedLLM(script, pricing=None)
+    registry = ToolRegistry(approval_policy="dangerous")
+    registry.register_all([get_order, process_refund])
+    services = LoopServices(
+        router=SimpleNamespace(llm=lambda *_a, **_k: llm, select=lambda *_a, **_k: SimpleNamespace(llm=llm, model="scripted", spec_name="default", tier="medium", reason="stub", estimated_cost=0.0)),
+        registry=registry,
+        context_builder=ContextBuilder(max_input_tokens=8_000, keep_last=12),
+        memory=None,
+        knowledge=None,
+        settings=settings,
+        container=SimpleNamespace(settings=settings, workspace_for=lambda sid: settings.sandbox_dir / sid),
+    )
+    supervisor = AgentSpec(name="sup", mode="supervisor", system_prompt="主管", subagents=[REACT_SPEC.name], max_steps=8)
+    agents = AgentRegistry()
+    agents.register(supervisor)
+    agents.register(REACT_SPEC)
+    runner = AgentRunner(services, agents, approval_policy="dangerous", max_seconds_per_run=60, store=store)
+    return runner, store, engine, settings
+
+
+def _db_status(db_url: str, run_id: str) -> str:
+    import sqlite3
+
+    path = db_url.split("///", 1)[1]
+    conn = sqlite3.connect(path)
+    row = conn.execute("select status from runs where id = ?", (run_id,)).fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def _db_events(db_url: str, run_id: str) -> list[tuple[int, str, dict]]:
+    import sqlite3
+
+    path = db_url.split("///", 1)[1]
+    conn = sqlite3.connect(path)
+    rows = conn.execute("select seq, type, data_json from run_events where run_id = ? order by seq", (run_id,)).fetchall()
+    conn.close()
+    return [(seq, typ, json.loads(data)) for seq, typ, data in rows]
+
+
+async def _wait_db_status(db_url: str, run_id: str, status: str, timeout: float = 15.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if _db_status(db_url, run_id) == status:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"run 未在 {timeout}s 内进入 {status}（当前 {_db_status(db_url, run_id)}）")
+
+
+_REFUND_ARGS = {"order_id": "ORD20240001", "amount": 1299.0, "confirmed_item": "无线降噪耳机"}
+_PLAN = json.dumps({"agent": "cs", "instruction": "办理退款"}, ensure_ascii=False)
+
+
+async def test_cancel_during_parking_window_still_writes_closure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """在线验证发现：客户端"见帧即取消"与停车分支的事件落库并发 → task.cancel() 走协作取消
+    （"cancelled while parking" 分支）→ 绕过 _cancel_parked 的闭合消息——在线实测取消后追问，
+    真实 GLM 并行重发 process_refund 并二次停车。修复后该分支同样补闭合消息。"""
+    from myagent.tools import business  # 模块级演示订单状态：用 reset_business_state 清理
+    runner, store, engine, settings = await _db_supervisor_runner(
+        tmp_path,
+        [
+            turn(content=_PLAN),
+            turn(tool_calls=[("process_refund", dict(_REFUND_ARGS))]),  # 子代理发起退款 → 停车
+        ],
+    )
+    try:
+        original_update_run = store.update_run
+
+        async def slow_parking_update(record):  # noqa: ANN001, ANN202
+            if record.status.value == "waiting_approval" and any(e.type == "approval.required" for e in record.events):
+                await asyncio.sleep(0.4)  # 模拟事件落库在途——取消请求正好落进这个窗口
+            return await original_update_run(record)
+
+        monkeypatch.setattr(store, "update_run", slow_parking_update)
+        session = await runner.create_session("alice", "sup")
+        run = await runner.start_run(session.id, "帮我把订单 ORD20240001 办理退款。", principal=ADMIN, wait=False)
+        await _wait_db_status(settings.database_url, run.id, "waiting_approval")
+        assert await runner.request_cancel(run.id) is True
+        await _wait_db_status(settings.database_url, run.id, "cancelled")
+
+        events = _db_events(settings.database_url, run.id)
+        assert events and events[-1][1] == "run.cancelled", events[-3:]
+        # 闭合消息带退避重试：与被取消的 in-flight update_run 的写锁竞争可能延迟数秒
+        import sqlite3
+
+        path = settings.database_url.split("///", 1)[1]
+        deadline = asyncio.get_running_loop().time() + 8.0
+        notes = 0
+        while asyncio.get_running_loop().time() < deadline:
+            conn = sqlite3.connect(path)
+            notes = conn.execute(
+                "select count(*) from messages where session_id = ? and metadata_json like '%cancel_note%'", (session.id,)
+            ).fetchone()[0]
+            conn.close()
+            if notes:
+                break
+            await asyncio.sleep(0.25)
+        assert notes == 1, "取消说明必须最终落库（supervisor 路径无配对请求 → USER 位平台记录）"
+    finally:
+        business.reset_business_state()
+        await engine.dispose()
+
+
+async def test_approval_race_keeps_resumed_execution_events(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """在线验证发现：approve 与停车分支的事件落库并发时，decide_approval 的 get_run 读到截断
+    事件表 → 恢复 emitter 的 seq 种子偏低 → 恢复期事件（含批准执行的 tool.call/tool.result）
+    被 seq>stored_max 过滤器静默丢弃（在线实测：批准执行段在 run_events 里永久丢失）。
+    修复：认领后重读事件；停车分支 stage→落库→flush。"""
+    from myagent.tools import business
+
+    runner, store, engine, settings = await _db_supervisor_runner(
+        tmp_path,
+        [
+            turn(content=_PLAN),
+            turn(tool_calls=[("process_refund", dict(_REFUND_ARGS))]),  # 停车
+            turn("退款已完成。"),  # 恢复后的收尾回答
+            turn('{"final": true}'),  # supervisor 决定收口
+            turn("综合各专家结果：退款已办理。"),  # 整合回答
+        ],
+    )
+    try:
+        session = await runner.create_session("alice", "sup")
+        run = await runner.start_run(session.id, "帮我把订单 ORD20240001 办理退款。", principal=ADMIN, wait=False)
+        await _wait_db_status(settings.database_url, run.id, "waiting_approval")
+
+        # 模拟竞态：decide_approval 的首次 get_run 读到截断事件表（少最后 2 条——
+        # 即停车分支尚未提交的 tool.call 与 approval.required）
+        original_get_run = store.get_run
+        truncated = {"armed": True, "fired": False}
+
+        async def truncating_get_run(run_id, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+            record = await original_get_run(run_id, *args, **kwargs)
+            if record is not None and truncated["armed"] and record.status.value == "waiting_approval" and len(record.events) >= 2:
+                truncated["armed"] = False
+                truncated["fired"] = True
+                record.events = record.events[:-2]
+            return record
+
+        monkeypatch.setattr(store, "get_run", truncating_get_run)
+        await runner.decide_approval(run.id, "approve")
+        await _wait_db_status(settings.database_url, run.id, "completed")
+        assert truncated["fired"], "竞态模拟必须生效"
+
+        events = _db_events(settings.database_url, run.id)
+        results = [e for e in events if e[1] == "tool.result" and e[2].get("tool") == "process_refund"]
+        assert results and results[0][2].get("success") is True, "批准执行的 tool.result 必须落库（旧码上被撞号过滤）"
+        approval_seq = next(seq for seq, typ, _d in events if typ == "approval.required")
+        assert results[0][0] > approval_seq, "恢复执行的事件 seq 必须接在 approval.required 之后（不撞号）"
+    finally:
+        business.reset_business_state()
+        await engine.dispose()
