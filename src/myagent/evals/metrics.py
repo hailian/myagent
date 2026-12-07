@@ -17,6 +17,7 @@ from ..core.llm.base import ChatParams
 from ..core.provenance import find_markers
 from ..core.types import Message, Role
 from ..utils import truncate_text
+from .quality import QUALITY_KEYS
 
 
 @dataclass
@@ -207,6 +208,25 @@ class LLMJudge:
         return {"score": None, "rationale": "judge returned no score"}
 
 
+def quality_means(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """从逐用例 scores 行聚合质量均值（新报告与 DB 回放的历史报告同口径）。
+
+    只对有分的用例求均值（score=None 的 N/A 不参与）；键按 ``QUALITY_KEYS`` 序，
+    无分的键不出现——调用方按键存在性渲染。
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for key in QUALITY_KEYS:
+        values = [
+            entry["score"]
+            for row in rows
+            for entry in [(row.get("scores") or {}).get(key)]
+            if isinstance(entry, dict) and isinstance(entry.get("score"), (int, float))
+        ]
+        if values:
+            out[key] = {"avg": round(sum(values) / len(values), 3), "cases": len(values)}
+    return out
+
+
 def failed_metric_names(scores: dict[str, Any]) -> list[str]:
     """一条用例里**确定性断言**失败的指标名。
 
@@ -245,6 +265,8 @@ def aggregate(results: list[CaseResult], *, dataset: str = "", agent: str = "", 
         "total_cost_usd": round(sum(r.cost_usd for r in results), 6),
         "avg_judge_score": round(sum(judge_scores) / len(judge_scores), 3) if judge_scores else None,
         "avg_grounding_score": round(sum(grounding_scores) / len(grounding_scores), 3) if grounding_scores else None,
+        # 论点级质量均值（faithfulness/各召回；只对有分的用例求均值，见 quality_means）
+        "quality": quality_means([{"scores": result.scores} for result in results]),
         "metric_failures": metric_failures,
         "wall_seconds": round(time.time() - started, 2) if started else None,
         "results": [result.public() for result in results],
@@ -271,6 +293,9 @@ def compare_reports(current: dict[str, Any], baseline: dict[str, Any]) -> dict[s
     delta_latency = current["avg_latency_ms"] - baseline.get("avg_latency_ms", 0)
     delta_cost = current["total_cost_usd"] - baseline.get("total_cost_usd", 0)
     delta_pass_rate = current["pass_rate"] - baseline.get("pass_rate", 0)
+    # 质量均值 delta：从两侧 results 行现算（DB 回放的历史报告没有预聚合 quality 也适用）
+    quality_current = quality_means(current.get("results", []))
+    quality_baseline = quality_means(baseline.get("results", []))
     return {
         "baseline_eval_id": baseline.get("eval_id"),
         "current_eval_id": current.get("eval_id"),
@@ -289,9 +314,26 @@ def compare_reports(current: dict[str, Any], baseline: dict[str, Any]) -> dict[s
             "baseline": baseline.get("total_cost_usd"),
             "delta": round(delta_cost, 6),
         },
+        "quality": {
+            key: {
+                "current": quality_current[key]["avg"],
+                "baseline": quality_baseline[key]["avg"],
+                "delta": round(quality_current[key]["avg"] - quality_baseline[key]["avg"], 3),
+            }
+            for key in QUALITY_KEYS
+            if key in quality_current and key in quality_baseline
+        },
         "transitions": transitions,
         "verdict": ("improved" if delta_pass_rate > 0 else "regressed" if delta_pass_rate < 0 else "unchanged"),
     }
 
 
-__all__ = ["CaseResult", "LLMJudge", "aggregate", "compare_reports", "failed_metric_names", "score_case"]
+__all__ = [
+    "CaseResult",
+    "LLMJudge",
+    "aggregate",
+    "compare_reports",
+    "failed_metric_names",
+    "quality_means",
+    "score_case",
+]

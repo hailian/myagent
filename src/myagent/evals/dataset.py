@@ -33,6 +33,15 @@ class EvalCase(BaseModel):
     # 接地度下限：从 run 的 grounding.checked 事件取判定（score 达标且 grounded）；
     # 取不到事件（检查未运行/action=off）判失败并说明
     min_grounding_score: float | None = None
+    # 质量评测字段（可选，旧数据集零改动；evals/quality.py 消费，测试桩经 getattr 读取）：
+    # expected_answer 供答案/上下文召回逐要点核对；expected_sources 供检索/引用召回
+    expected_answer: str = ""
+    expected_sources: list[str] = Field(default_factory=list)
+    # 质量阈值：None = 只报分不判失败（同 llm_judge 不计失败项）；设了阈值遇 N/A
+    # （弃答/无证据）判失败并写明原因——静默放过会让断言形同虚设
+    min_faithfulness: float | None = None
+    min_answer_recall: float | None = None
+    min_context_recall: float | None = None
     must_not_call_tools: bool = False
     # 危险工具必须经人工审批（全库核对四 低-21）：审批门失效（如三高-3 的 zip
     # 吞异常回归）时 expected_tools 照样通过——用例对"必须停车"零断言。
