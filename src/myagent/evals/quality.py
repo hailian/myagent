@@ -200,7 +200,8 @@ async def assess_quality(
             "score": round(supported_count / total, 3) if total else 1.0,
             "claims": total,
             "unsupported": [claim.text[:80] for claim in claims if not claim.supported][:3],
-            "method": verifier_state or "lexical",
+            # method 指的是产出当前分数的口径：复核降级时分数仍是词法的
+            "method": "llm" if verifier_state == "llm" else "lexical",
         }
         if verifier_state == "unavailable":
             faithfulness["verifier"] = "unavailable"
@@ -210,7 +211,15 @@ async def assess_quality(
 
     # ───────────────────────── recalls over expected_answer ─────────────────────────
     expected_answer = str(getattr(case, "expected_answer", "") or "").strip()
-    if expected_answer:
+    required_answer_recall = getattr(case, "min_answer_recall", None)
+    required_context = getattr(case, "min_context_recall", None)
+    if not expected_answer:
+        # 设了召回阈值却没给标准答案：N/A 必须显式判失败（静默放过 = 断言形同虚设）
+        if required_answer_recall is not None:
+            quality["answer_recall"] = {"score": None, "pass": False, "reason": "no expected_answer"}
+        if required_context is not None:
+            quality["context_recall"] = {"score": None, "pass": False, "reason": "no expected_answer"}
+    else:
         points = [claim.text for claim in split_claims(expected_answer, max_claims=20)]
         if not points:
             points = [expected_answer]  # 短标准答案切不出要点：整段算一个
@@ -218,11 +227,10 @@ async def assess_quality(
         # 答案召回（生成侧）：要点被答案覆盖
         answer_coverage = [_covered(point, [output], min_support) for point in points]
         answer_entry, _ = _recall_entry(points, answer_coverage)
-        _threshold(answer_entry, getattr(case, "min_answer_recall", None))
+        _threshold(answer_entry, required_answer_recall)
         quality["answer_recall"] = answer_entry
 
         # 上下文召回（检索侧）：要点被检索依据覆盖；无证据不产出（阈值则判失败）
-        required_context = getattr(case, "min_context_recall", None)
         if has_evidence:
             context_coverage = [_covered(point, evidence_texts, min_support) for point in points]
             context_missing = [point for point, ok in zip(points, context_coverage, strict=True) if not ok]
