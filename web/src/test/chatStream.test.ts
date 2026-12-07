@@ -82,3 +82,58 @@ describe("completeDelta（六 低项）", () => {
     expect(stream[2].role).toBe("assistant");
   });
 });
+
+// ───────────────────────── grounding.checked 落流（提交 6） ─────────────────────────
+import { applyGroundingEvent } from "../lib/grounding";
+import { groundingBadge } from "../lib/grounding";
+
+describe("applyGroundingEvent（grounding.checked 更新直播气泡）", () => {
+  it("content 替换最后一个 assistant 气泡正文（block/annotate/重答）", () => {
+    const stream: StreamBubble[] = [
+      { role: "assistant", content: "根据资料，签收后 30 天内可无理由退货 [1]。" },
+    ];
+    applyGroundingEvent(stream, { content: "抱歉，这个回答未能通过与检索资料的核对。", grounded: false, score: 0.2 });
+    expect(stream[0].content).toBe("抱歉，这个回答未能通过与检索资料的核对。");
+    expect(stream[0].grounding?.grounded).toBe(false);
+  });
+
+  it("citations 挂到最后一个 assistant 气泡", () => {
+    const stream: StreamBubble[] = [{ role: "assistant", content: "结论 [1]。" }];
+    applyGroundingEvent(stream, {
+      citations: [{ index: 1, title: "退货政策", source: "", page: null, score: 0.9, cited: true }],
+      score: 1, grounded: true,
+    });
+    expect(stream[0].citations?.length).toBe(1);
+    expect(stream[0].grounding?.score).toBe(1);
+  });
+
+  it("没有 assistant 气泡时不动流", () => {
+    const stream: StreamBubble[] = [{ role: "user", content: "问" }];
+    applyGroundingEvent(stream, { content: "x", score: 1 });
+    expect(stream.length).toBe(1);
+    expect(stream[0].content).toBe("问");
+  });
+
+  it("多气泡（多智能体分段）取最后一个 assistant", () => {
+    const stream: StreamBubble[] = [
+      { role: "assistant", content: "子代理输出", agentTag: "kb_qa" },
+      { role: "tool", content: "", toolName: "x" },
+      { role: "assistant", content: "主管整合", agentTag: "sup" },
+    ];
+    applyGroundingEvent(stream, { content: "主管整合（已重答）", score: 1, grounded: true, regenerated: true });
+    expect(stream[2].content).toBe("主管整合（已重答）");
+    expect(stream[0].content).toBe("子代理输出");
+  });
+});
+
+describe("groundingBadge", () => {
+  it("接地/弃答/未通过三种徽标文案", () => {
+    expect(groundingBadge({ score: 1, grounded: true })?.tone).toBe("ok");
+    expect(groundingBadge({ score: 1, grounded: true, abstained: true })?.text).toContain("如实弃答");
+    const warn = groundingBadge({ score: 0.4, grounded: false, reasons: ["fabricated_numbers"], action: "block" });
+    expect(warn?.tone).toBe("warn");
+    expect(warn?.text).toContain("编造数字");
+    expect(warn?.text).toContain("已拦截");
+    expect(groundingBadge(undefined)).toBeNull();
+  });
+});

@@ -1187,6 +1187,10 @@ class AgentRunner:
                 )
                 if grounding_result.original_output:
                     payload["output"] = grounding_result.original_output
+                    if final_content != grounding_result.original_output:
+                        # 动作后的最终正文（annotate 追加清单 / block 提示语 / 重问新答案）：
+                        # 控制台用它替换直播气泡——不能回放 output（那是改写前的原答案）
+                        payload["content"] = final_content
             grounding_staged = loop.events.stage(EventType.GROUNDING_CHECKED, payload)
         staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
         run.events = self._collect_events(run, loop)

@@ -11,6 +11,8 @@ import { renderMarkdown } from "../lib/markdown";
 import { findParkedApproval } from "../lib/approval";
 import { eventBelongsToCurrentSession } from "../lib/sessionScope";
 import { appendDelta, completeDelta } from "../lib/chatStream";
+import { applyGroundingEvent, groundingBadge, type GroundingInfo } from "../lib/grounding";
+import { prepareCitationTokens, restoreCitationTokens } from "../lib/citations";
 import { activateOnEnterSpace } from "../lib/a11y";
 
 interface ChatMessage {
@@ -23,6 +25,7 @@ interface ChatMessage {
   toolOk?: boolean;
   toolCallId?: string;
   citations?: Citation[];
+  grounding?: GroundingInfo;
 }
 
 // 外链加固：模型输出/知识库内容里的 <a> 统一新窗口 + noopener（防 reverse-tabnabbing）
@@ -220,6 +223,9 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
                 const last = stream[stream.length - 1];
                 if (last && last.role === "assistant") last.citations = data.citations as Citation[];
               }
+            } else if (type === "grounding.checked") {
+              // 接地检查完成：替换正文（block/annotate/重答）+ 挂解析后的引用与接地度
+              applyGroundingEvent(stream, data as Record<string, unknown>);
             } else if (type === "handoff") {
               stream.push({ role: "assistant", content: `—— 转交专家 ${data.to} ——`, agentTag: "handoff" });
             } else if (type === "run.failed") {
@@ -419,6 +425,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
             reasoning={message.reasoning || undefined}
             agentTag={message.agent || undefined}
             citations={(message.metadata?.citations as Citation[] | undefined) || undefined}
+            grounding={(message.metadata?.grounding as GroundingInfo | undefined) || undefined}
           />,
         );
       } else if (message.role === "user") {
@@ -531,6 +538,7 @@ export function ChatView({ agents }: { agents: AgentInfo[] }) {
               toolArgs={message.toolArgs}
               toolOk={message.toolOk}
               citations={message.citations}
+              grounding={message.grounding}
               streaming={busy}
             />
           ))}
@@ -579,6 +587,7 @@ function MessageBubble(props: {
   toolArgs?: string;
   toolOk?: boolean;
   citations?: Citation[];
+  grounding?: GroundingInfo;
   streaming?: boolean;  // 流式进行中：思考展开 + 打字光标
 }) {
   if (props.role === "tool") {
@@ -594,6 +603,38 @@ function MessageBubble(props: {
       </div>
     );
   }
+  const citations = props.citations ?? [];
+  const validIndexes = new Set(citations.map((c) => c.index));
+  const prepared = prepareCitationTokens(props.content || "", validIndexes);
+  const html = restoreCitationTokens(renderMarkdown(prepared.text), prepared.tokens, citations);
+  const citedList = citations.filter((c) => c.cited !== false);
+  const otherList = citations.filter((c) => c.cited === false);
+  const badge = groundingBadge(props.grounding);
+  const unsupported = (props.grounding?.claims ?? []).filter((c) => c.supported === false);
+  const scroll_to_citation = (index: number) => {
+    document.getElementById(`cite-src-${index}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+  const source_entry = (c: Citation) => (
+    <span key={c.index} id={`cite-src-${c.index}`} className="citation-entry">
+      <code
+        role="button"
+        tabIndex={0}
+        title={c.snippet || c.title}
+        onClick={() => scroll_to_citation(c.index)}
+        onKeyDown={activateOnEnterSpace(() => scroll_to_citation(c.index))}
+      >
+        [{c.index}]
+      </code>{" "}
+      {c.kind === "web" && c.source ? (
+        <a href={c.source} target="_blank" rel="noopener noreferrer">{c.title || c.source}</a>
+      ) : (
+        <span>{c.title}</span>
+      )}
+      {c.page ? ` · 第 ${c.page} 页` : ""}
+      {c.source && c.kind !== "web" ? ` (${c.source})` : ""}
+      {";"}
+    </span>
+  );
   return (
     <div className={`msg ${props.role}`}>
       {props.agentTag && <div className="agent-tag">{props.agentTag}</div>}
@@ -606,22 +647,37 @@ function MessageBubble(props: {
       {props.role === "assistant" ? (
         <div
           className={`markdown-body ${props.streaming ? "streaming" : ""}`}
-          dangerouslySetInnerHTML={{ __html: renderMarkdown(props.content || "") }}
+          dangerouslySetInnerHTML={{ __html: html }}
         />
       ) : (
         props.content
       )}
-      {props.citations && props.citations.length > 0 && (
+      {badge && <div className={`grounding-badge ${badge.tone === "ok" ? "ok" : "warn"}`}>{badge.text}</div>}
+      {unsupported.length > 0 && (
+        <details className="grounding-claims">
+          <summary>未找到依据的结论（{unsupported.length}）</summary>
+          <ul>
+            {unsupported.map((claim, i) => (
+              <li key={i}>
+                {claim.text}
+                {claim.fabricated_numbers && claim.fabricated_numbers.length > 0 && (
+                  <span className="fabricated">（编造数字：{claim.fabricated_numbers.join("、")}）</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {citations.length > 0 && (
         <div className="citations">
           来源：
-          {props.citations.map((c) => (
-            <span key={c.index}>
-              {" "}
-              <code>[{c.index}]</code>
-              {c.title}
-              {c.source ? ` (${c.source})` : ""};
-            </span>
-          ))}
+          {citedList.map(source_entry)}
+          {otherList.length > 0 && (
+            <details className="citation-others">
+              <summary>其他检索命中（{otherList.length}）</summary>
+              {otherList.map(source_entry)}
+            </details>
+          )}
         </div>
       )}
     </div>

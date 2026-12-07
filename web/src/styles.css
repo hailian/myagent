@@ -248,6 +248,20 @@ body {
 }
 .citations { margin-top: 8px; font-size: 12px; color: var(--muted); }
 .citations code { color: var(--accent); }
+/* 正文引用角标（lib/citations.ts 两段式渲染的产物）：可点定位到来源条目 */
+sup.cite { cursor: pointer; color: var(--accent); font-size: 0.78em; padding: 0 1px; }
+sup.cite-invalid { color: var(--danger, #d97706); text-decoration: line-through; cursor: help; }
+.citation-entry { margin-right: 6px; }
+.citation-others summary { cursor: pointer; color: var(--muted); margin-top: 2px; }
+.citation-others[open] summary { margin-bottom: 2px; }
+/* 接地度徽标（grounding.checked / metadata.grounding） */
+.grounding-badge { margin-top: 4px; font-size: 11px; border-radius: 6px; padding: 1px 8px; display: inline-block; }
+.grounding-badge.ok { color: var(--ok, #059669); background: color-mix(in oklab, var(--ok, #059669) 10%, transparent); }
+.grounding-badge.warn { color: var(--amber, #d97706); background: color-mix(in oklab, var(--amber, #d97706) 12%, transparent); }
+.grounding-claims { margin-top: 4px; font-size: 12px; color: var(--muted); }
+.grounding-claims summary { cursor: pointer; }
+.grounding-claims ul { margin: 4px 0 0; padding-left: 18px; }
+.grounding-claims .fabricated { color: var(--amber, #d97706); }
 
 .tool-card {
   align-self: flex-start;

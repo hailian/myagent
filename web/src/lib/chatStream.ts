@@ -1,4 +1,5 @@
 import type { Citation } from "../api";
+import type { GroundingInfo } from "./grounding";
 
 export interface StreamBubble {
   role: "user" | "assistant" | "tool";
@@ -10,6 +11,7 @@ export interface StreamBubble {
   toolCallId?: string;
   toolOk?: boolean;
   citations?: Citation[];
+  grounding?: GroundingInfo;
 }
 
 /**

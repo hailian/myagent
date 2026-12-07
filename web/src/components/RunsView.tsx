@@ -157,6 +157,7 @@ function EventRow({ event }: { event: RunEvent }) {
   const interesting = new Set([
     "message.completed", "tool.call", "tool.result", "approval.required",
     "plan.created", "plan.updated", "handoff", "guardrail.blocked", "cache.hit", "run.failed", "retrieval",
+    "grounding.checked",
   ]);
   if (!interesting.has(event.type) && !TERMINAL.has(event.type)) return null;
   let payload = "";
@@ -166,7 +167,15 @@ function EventRow({ event }: { event: RunEvent }) {
   else if (event.type === "handoff") payload = `转交 ${event.data.to}: ${String(event.data.instruction || "").slice(0, 120)}`;
   else if (event.type === "plan.created") payload = (event.data.steps as { title: string }[] | undefined)?.map((s) => s.title).join(" → ") || "";
   else if (event.type === "approval.required") payload = `${event.data.tool} 需要审批`;
-  else payload = JSON.stringify(event.data).slice(0, 220);
+  else if (event.type === "grounding.checked") {
+    const grounded = event.data.grounded;
+    const score = typeof event.data.score === "number" ? event.data.score.toFixed(2) : "-";
+    const invalid = (event.data.invalid_markers as number[] | undefined) ?? [];
+    const reasons = (event.data.reasons as string[] | undefined)?.join("、") || "";
+    payload = `接地 ${score}${grounded === true ? " ✓" : grounded === false ? " ✗" : ""}${reasons ? ` · ${reasons}` : ""}${
+      invalid.length ? ` · 越界编号 ${invalid.join(",")}` : ""
+    }`;
+  } else payload = JSON.stringify(event.data).slice(0, 220);
   return (
     <div className="event">
       <div className="head">

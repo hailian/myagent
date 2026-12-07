@@ -60,6 +60,18 @@ export interface Citation {
   source: string;
   page?: number | null;
   score: number;
+  // 后端台账扩展字段（EvidencePool / resolve_citations 回填；旧后端/旧缓存缺省）
+  document_id?: string;
+  chunk_id?: string;
+  snippet?: string;
+  kind?: string; // kb | web
+  cited?: boolean;
+  spans?: number[][];
+  support?: number | null;
+  vector_score?: number | null;
+  lexical_score?: number | null;
+  fused_score?: number | null;
+  rerank_score?: number | null;
 }
 
 export interface ToolInfo {
