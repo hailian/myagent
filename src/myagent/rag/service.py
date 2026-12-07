@@ -547,8 +547,30 @@ def build_knowledge(
     store = build_vector_store(settings)
     rerank_cfg = settings.rerank
     reranker = None
-    if llm is not None and rerank_cfg.enabled:
-        reranker = LLMReranker(llm, max_candidates=getattr(rerank_cfg, "max_candidates", 20))
+    if rerank_cfg.enabled:
+        provider = getattr(rerank_cfg, "provider", "llm")
+        if provider == "cross_encoder":
+            from .retriever import CrossEncoderReranker, cross_encoder_available
+
+            if not cross_encoder_available():
+                from ..errors import RerankError
+
+                raise RerankError(
+                    "MYAGENT_RERANK__PROVIDER=cross_encoder 需要 sentence-transformers（当前未安装）。"
+                    '请先 pip install -e ".[rerank]"（CPU 部署建议先装 CPU 版 torch），'
+                    "或改回 MYAGENT_RERANK__PROVIDER=llm。"
+                )
+            cache_dir = getattr(rerank_cfg, "cache_dir", None)
+            reranker = CrossEncoderReranker(
+                getattr(rerank_cfg, "model", "BAAI/bge-reranker-base"),
+                max_candidates=getattr(rerank_cfg, "max_candidates", 20),
+                max_length=getattr(rerank_cfg, "max_length", 512),
+                batch_size=getattr(rerank_cfg, "batch_size", 16),
+                cache_dir=str(cache_dir) if cache_dir else str(Path(settings.data_dir) / "models" / "reranker"),
+                metrics=metrics,
+            )
+        elif llm is not None:
+            reranker = LLMReranker(llm, max_candidates=getattr(rerank_cfg, "max_candidates", 20))
     retrieval = getattr(settings, "retrieval", None)
     retrieval_kwargs = (
         {

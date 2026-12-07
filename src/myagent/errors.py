@@ -183,6 +183,13 @@ class InvalidDocumentError(RetrievalError):
     status_code = 422
 
 
+class RerankError(RetrievalError):
+    """重排器装配/推理失败（缺可选依赖、模型加载失败且冷却后仍不可用）。"""
+
+    code = "rerank_error"
+    status_code = 503
+
+
 class EmbeddingError(AppError):
     """本地嵌入模型加载/推理失败（如离线环境缺模型权重）。"""
 

@@ -39,6 +39,10 @@ rag = ["pypdf>=4.0", "python-docx>=1.1", "beautifulsoup4>=4.12", "jieba>=0.42"]
 # 扫描版 PDF 的 OCR 回退：官方 PP-OCRv6 small ONNX 权重 + onnxruntime（纯 CPU，
 # 无 paddle 运行时），页面栅格化用 pymupdf，DB 后处理用 OpenCV
 ocr = ["onnxruntime>=1.18", "pymupdf>=1.24", "opencv-python-headless>=4.10"]
+# 本地 cross-encoder 重排（RerankSettings.provider=cross_encoder）：拉起 torch——
+# CPU 部署建议先装 CPU 版 torch（https://pytorch.org/get-started/locally/）再装本 extra；
+# 权重（bge-reranker-base 约 1.1GB）首次使用自动从 hf-mirror 下载
+rerank = ["sentence-transformers>=3.0"]
 # Libraries made available inside the data-analysis sandbox.
 data = ["pandas>=2.0", "matplotlib>=3.8"]
 postgres = ["asyncpg>=0.29"]

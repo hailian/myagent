@@ -8,6 +8,7 @@ reorders the fused candidates when accuracy matters more than latency.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import re
@@ -462,4 +463,122 @@ def _safe_parse(content: str) -> Any:
         return None
 
 
-__all__ = ["BM25Index", "HybridRetriever", "LLMReranker", "RetrievedChunk", "route_query", "rrf_fuse", "weighted_fuse"]
+def cross_encoder_available() -> bool:
+    """sentence-transformers 是否可导入（build_knowledge 装配期探测，不加载模型）。"""
+    try:
+        import sentence_transformers  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+class CrossEncoderReranker:
+    """本地交叉编码器重排（sentence-transformers，ONNX/torch 皆可）。
+
+    惰性加载模型（首次 rerank 才下载/加载权重，HF 端点临时指向 hf-mirror 后恢复，
+    同 FastEmbedEmbedder 的做法）；推理经 asyncio.Lock + to_thread 不阻塞事件循环
+    （AGENTS 约定）。失败降级：告警 + rerank_fallback_total 计数 + 回落融合序，
+    冷却期内不再尝试加载（镜像不可达时不让每次检索都卡在下载超时上），冷却后自动重试。
+    ``model_factory`` 供测试注入假模型（需有 ``predict(pairs, batch_size=...)``）。
+    """
+
+    def __init__(
+        self,
+        model: str = "BAAI/bge-reranker-base",
+        *,
+        max_candidates: int = 20,
+        max_length: int = 512,
+        batch_size: int = 16,
+        cache_dir: str | None = None,
+        cooldown_seconds: float = 60.0,
+        metrics: Any | None = None,
+        model_factory: Callable[[], Any] | None = None,
+    ) -> None:
+        self.model_name = model
+        self.max_candidates = max_candidates
+        self.max_length = max_length
+        self.batch_size = batch_size
+        self.cache_dir = cache_dir
+        self.cooldown_seconds = cooldown_seconds
+        self.metrics = metrics
+        self._model_factory = model_factory
+        self._model: Any | None = None
+        self._lock = asyncio.Lock()
+        self._cooldown_until = 0.0
+
+    def _default_factory(self) -> Any:
+        import os
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _hf_mirror():
+            # HF_ENDPOINT 只为首次下载服务；加载完成后恢复——避免把进程内所有
+            # HuggingFace 下载永久导向第三方镜像（同 FastEmbedEmbedder 的坑）
+            set_by_us = "HF_ENDPOINT" not in os.environ
+            os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+            try:
+                yield
+            finally:
+                if set_by_us:
+                    os.environ.pop("HF_ENDPOINT", None)
+
+        def _load() -> Any:
+            from sentence_transformers import CrossEncoder
+
+            with _hf_mirror():
+                return CrossEncoder(self.model_name, max_length=self.max_length)
+
+        return _load
+
+    async def _ensure_model(self) -> Any:
+        if self._model is None:
+            factory = self._model_factory or self._default_factory()
+            self._model = await asyncio.to_thread(factory)
+        return self._model
+
+    async def rerank(self, query: str, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        import time
+
+        candidates = chunks[: self.max_candidates]
+        if len(candidates) < 2:
+            return chunks
+        if time.monotonic() < self._cooldown_until:
+            return chunks  # 冷却期内直接回落融合序
+        try:
+            model = await self._ensure_model()
+            async with self._lock:  # one ONNX/torch inference at a time
+                pairs = [[query, chunk.text] for chunk in candidates]
+                scores = await asyncio.to_thread(
+                    lambda: model.predict(pairs, batch_size=self.batch_size, show_progress_bar=False)
+                )
+            ordered = sorted(zip(candidates, (float(s) for s in scores), strict=True), key=lambda item: item[1], reverse=True)
+            reranked = [chunk for chunk, _ in ordered] + chunks[len(candidates) :]
+            for chunk, score in ordered:
+                chunk.rerank_score = score
+                chunk.score = score
+            self._cooldown_until = 0.0
+            return reranked
+        except Exception as exc:  # noqa: BLE001 - reranking is best-effort
+            self._cooldown_until = time.monotonic() + self.cooldown_seconds
+            logger.warning(
+                "cross-encoder rerank failed (%s: %.80s) — falling back to fused order for %.0fs",
+                exc.__class__.__name__,
+                str(exc),
+                self.cooldown_seconds,
+            )
+            if self.metrics is not None:
+                self.metrics.incr("rerank_fallback_total", {"provider": "cross_encoder"})
+            return chunks
+
+
+__all__ = [
+    "BM25Index",
+    "CrossEncoderReranker",
+    "HybridRetriever",
+    "LLMReranker",
+    "RetrievedChunk",
+    "route_query",
+    "rrf_fuse",
+    "weighted_fuse",
+]

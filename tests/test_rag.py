@@ -853,6 +853,117 @@ async def test_min_score_keeps_lexical_only_hits(tmp_path: Path, embedder: FakeE
     assert hits[0].vector_score is None and hits[0].lexical_score is not None
 
 
+# ───────────────────────── cross-encoder reranker ─────────────────────────
+class _FakeCEModel:
+    """predict 按查询-文本相关性返回 0-1 分（真模型的形状兼容替身）。"""
+
+    def __init__(self, relevance: dict[str, float]) -> None:
+        self.relevance = relevance
+
+    def predict(self, pairs, batch_size: int = 16, show_progress_bar: bool = False):  # noqa: ARG002
+        return [self.relevance.get(text, 0.0) for _query, text in pairs]
+
+
+async def test_cross_encoder_reranker_orders_and_scores():
+    """按相关度分重排并写 rerank_score；score 同步为模型分（供质量门使用）。"""
+    from myagent.rag.retriever import CrossEncoderReranker
+
+    reranker = CrossEncoderReranker(model_factory=lambda: _FakeCEModel({"内容1": 0.2, "内容2": 0.95, "内容3": 0.5}))
+    chunks = [_rc(1), _rc(2), _rc(3)]
+    reranked = await reranker.rerank("查询", chunks)
+    assert [c.chunk_id for c in reranked] == ["c2", "c3", "c1"]
+    assert reranked[0].rerank_score == 0.95 and reranked[0].score == 0.95
+
+
+async def test_cross_encoder_fallback_and_cooldown():
+    """加载/推理失败：回落融合序 + 冷却期内不重试加载，冷却后自动重试。"""
+    import time
+
+    from myagent.rag.retriever import CrossEncoderReranker
+
+    attempts = {"count": 0}
+
+    def _broken_factory():
+        attempts["count"] += 1
+        raise RuntimeError("model download failed")
+
+    reranker = CrossEncoderReranker(model_factory=_broken_factory, cooldown_seconds=0.3)
+    chunks = [_rc(1), _rc(2), _rc(3)]
+    assert await reranker.rerank("查询", chunks) == chunks, "失败应回落融合序"
+    assert attempts["count"] == 1
+    await reranker.rerank("查询", chunks)
+    assert attempts["count"] == 1, "冷却期内不得重试加载"
+    time.sleep(0.35)
+    await reranker.rerank("查询", chunks)
+    assert attempts["count"] == 2, "冷却后应自动重试"
+
+
+async def test_cross_encoder_single_candidate_noop():
+    from myagent.rag.retriever import CrossEncoderReranker
+
+    attempts = {"count": 0}
+
+    def _factory():
+        attempts["count"] += 1
+        return _FakeCEModel({})
+
+    reranker = CrossEncoderReranker(model_factory=_factory)
+    chunks = [_rc(1)]
+    assert await reranker.rerank("查询", chunks) == chunks
+    assert attempts["count"] == 0, "候选不足 2 个不触发模型加载"
+
+
+def _rerank_weights_available() -> bool:
+    """真实推理用例守卫：sentence-transformers 可导入且本地已有 bge-reranker-base 权重快照。"""
+    try:
+        import sentence_transformers  # noqa: F401
+    except ImportError:
+        return False
+    snapshots = Path("data/models/reranker/models--BAAI--bge-reranker-base/snapshots")
+    return snapshots.exists() and any(snapshots.iterdir())
+
+
+@pytest.mark.skipif(not _rerank_weights_available(), reason="需要 rerank extra + bge-reranker-base 本地权重")
+async def test_cross_encoder_real_inference():
+    """真实模型推理（默认 skip）：相关性排序与 0-1 分数区间。"""
+    from myagent.rag.retriever import CrossEncoderReranker
+
+    reranker = CrossEncoderReranker(cache_dir="data/models/reranker")
+    chunks = [
+        RetrievedChunk(chunk_id="c1", document_id="d", kb="kb", title="t", source="", text="退货需在签收后 7 天内申请", score=0.1),
+        RetrievedChunk(chunk_id="c2", document_id="d", kb="kb", title="t", source="", text="会员积分 12 个月有效", score=0.2),
+    ]
+    reranked = await reranker.rerank("怎么申请退货", chunks)
+    assert reranked[0].chunk_id == "c1"
+    assert 0.0 <= reranked[0].rerank_score <= 1.0
+
+
+async def test_build_knowledge_cross_encoder_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """provider=cross_encoder 装配：缺依赖抛可操作 RerankError；有依赖装配出惰性重排器。"""
+    import myagent.rag.retriever as retriever_mod
+    from myagent.config import Settings
+    from myagent.errors import RerankError
+    from myagent.rag.service import build_knowledge
+
+    monkeypatch.setenv("MYAGENT_RERANK__ENABLED", "true")
+    monkeypatch.setenv("MYAGENT_RERANK__PROVIDER", "cross_encoder")
+    monkeypatch.setenv("MYAGENT_RERANK__MODEL", "BAAI/bge-reranker-base")
+    monkeypatch.setenv("MYAGENT_RERANK__BATCH_SIZE", "8")
+    settings = Settings(environment="test", data_dir=tmp_path / "data", _env_file=None)
+    monkeypatch.setattr(retriever_mod, "cross_encoder_available", lambda: False)
+    with pytest.raises(RerankError) as exc_info:
+        build_knowledge(settings, FakeEmbedder(64))
+    assert 'pip install -e ".[rerank]"' in str(exc_info.value)
+    # 依赖可用：装配成功且不加载模型（惰性），参数透传
+    monkeypatch.setattr(retriever_mod, "cross_encoder_available", lambda: True)
+    kb = build_knowledge(settings, FakeEmbedder(64))
+    assert isinstance(kb.reranker, retriever_mod.CrossEncoderReranker)
+    assert kb.reranker.model_name == "BAAI/bge-reranker-base"
+    assert kb.reranker.batch_size == 8
+    assert kb.reranker.cache_dir == str(tmp_path / "data" / "models" / "reranker")
+    assert kb.reranker._model is None  # 惰性：装配期不加载权重
+
+
 async def test_delete_document_removes_chunks_and_index(kb: KnowledgeService):
     doc = await kb.ingest_text(POLICY_MD, title="售后政策")
     stats = await kb.stats("default")
