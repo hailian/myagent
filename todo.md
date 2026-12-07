@@ -21,7 +21,7 @@
 - 工具层：RBAC + 风险分级审批门（含逐工具审批覆盖，办公写操作先确认为真）、SSRF 防护 HTTP（对端 IP 复检）、沙箱内文件工具、四重命名空间 Python 沙箱（网络隔离 + 文件系统监狱 + pidns）、只读 SQL、业务工具、MCP 双向桥（无注解远端工具默认 DANGEROUS）
 - RAG：多格式解析（含扫描版 PDF 自动 OCR，权重下载原子落盘 + TOFU 哈希固定）、结构感知分块、混合检索（BM25 真实接线 + 向量 RRF，异维块经词法腿降级；融合参数可调 + 逐路归一化加加权和技术 + 编号型查询规则路由）、重排（LLM 清单式 / 本地 cross-encoder 二选一，候选池与 top_k 解耦 + 部分排列合并 + 纠正重试）、相关度质量门（各腿分数保留 + min_score 过滤）、引用溯源（含页码；run 级证据台账统一编号 + 正文 [n] 解析与句级归属 + 答案级接地检查/弃答路径/flag-annotate-block，2026-12-07 批，de7c569..f9bd2c4）
 - 平台：FastAPI（SSE 对话/审批同流，终态事件与状态原子落库）、审批原子认领（并发双审批不再双执行危险工具）、SQLAlchemy 异步仓储（轻量列迁移）、审计脱敏、评测框架、Prometheus 指标、Trace、TS/React 控制台（API key 默认 sessionStorage）、CLI
-- 测试：592 用例（本机 590 通过 + 1 条 cross-encoder 真实推理缺权重自动跳过 + 1 条时序敏感的审批竞态用例，本机与 HEAD 基线上均偶发、与本批无关）lint 全绿（覆盖率门槛 78；本机禁网口径 91.4%）；控制台另有 100 个 vitest 用例 + eslint；2026-11-29 真实 GLM 回归通过（见 P2 评测扩展子项）；2026-11-30 全库核对四批共 107 项缺陷全部修复（四批分别见末尾「全库核对」四节，每条附修复 hash）
+- 测试：614 用例（本机 612 通过 + 1 条 cross-encoder 真实推理缺权重自动跳过 + 1 条时序敏感的审批竞态用例，本机与 HEAD 基线上均偶发、与本批无关）lint 全绿（覆盖率门槛 78；本机禁网口径 91.4%）；控制台另有 104 个 vitest 用例 + eslint；2026-11-29 真实 GLM 回归通过（见 P2 评测扩展子项）；2026-11-30 全库核对四批共 107 项缺陷全部修复（四批分别见末尾「全库核对」四节，每条附修复 hash）
 
 ## P1 生产可用性
 
@@ -57,6 +57,7 @@
   - [x] customer_service 数据集接入真实模型回归 —— 已完成：真实 GLM（glm-5.3-flash coding 端点）跑通 4 用例 **3/4（75%）**，失败项为 judge 阈值判定（judge 对无来源核实的订单细节给 0.5 分<0.6，合理严格而非缺陷）；同日顺带实证全链路：工具调用（get_order/knowledge_search/create_ticket）、业务守卫（金额不符拒退——899 元申请被按实付 259 元纠正）、审批停车（approval.required **实时帧**推送）→ 批准 → process_refund 执行 → 带引用输出的退款确认；模型主动文本核对后才调 DANGEROUS 工具（好行为）；fastembed 本地 BGE 检索真实工作（异维历史块降级 BM25 警告符合设计）（2026-11-29）
   - [x] 评测历史趋势对比 —— 已完成：evals/metrics.py::compare_reports + GET /evals/compare + CLI eval-compare（71d951f，与父项同一提交，子项漏勾）
   - [x] LLM judge 在真实模型下跑通并校准阈值 —— 已完成：回归抓出两个真实缺陷并修复——①单条 system 消息数组被 GLM 拒绝（实测 400 "messages 参数非法"）→ 拆 system（规则）+ user（待评内容）并补消息形状断言测试（097ed40）；②max_tokens=200 被推理模型的思考 token 吃光致 JSON 截断（实测 finish=length，content='{"score": 0.'）→ 提至 1024（完整输出仅 ~275 tok）（5d3147b）；修复后 4/4 用例出分（0.5/0.85/0.9/0.9）带理由、阈值 0.6 联动判定正常（2026-11-29）
+  - [x] 论点级质量指标（faithfulness/召回，对照 Enterprise-RAG-System 评估体系）—— 已完成：evals/quality.py::assess_quality 逐用例产出 faithfulness（复用运行期接地检查逐结论判定、提问词不计入依据）与 answer/context_recall（expected_answer 拆要点分生成侧/检索侧）、source/citation_recall（expected_sources 分检索到/被引用）；默认只报分不判失败（无 pass 键同 llm_judge），设 min_faithfulness/min_answer_recall/min_context_recall 才成断言且 N/A 判失败并写明原因；ClaimVerifier（use_judge 同一条 LLM）逐结论双向复核——可下调词法假阳性（运行期语义层只上调防误拦）、编造数字不翻案、两轮无判定降级保留词法分；core 新增 grounding.lexical_support 公开复用点与 runner keep_evidence/take_evidence 取证钩子（引用 dict 只带 snippet，复核需要正文）；质量条目随 score_json 落库、aggregate/compare_reports/GET /evals/{id}/CLI 全链路可见、控制台质量卡片+逐用例质量列+对比 delta；数据集确定性用例补 expected_answer；回归 22 条（tests/test_eval_quality.py）+ 前端 4 条（dbdace0、4972458、09bbb08、前端批）
 - [x] **控制台** —— 已完成：评测对比面板、会话重命名、历史工具卡片（02146c4）+ 历史消息工具卡片（assistant(tool_calls) 与 tool 结果按 call_id 合并成卡，success 随消息 metadata 持久化）+ 评测报告持久化（localStorage 保留上次报告 + 点击历史行回看任意一次报告）+ PDF 上传进度条（XHR onprogress）：
   - [x] 历史消息的工具调用卡片渲染（当前工具卡片仅流式阶段显示）
   - [x] 会话重命名入口（后端已有 PATCH，前端缺）

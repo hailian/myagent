@@ -65,7 +65,7 @@ make test                     # 全量测试（离线，无需网络）
 
 ![知识库](docs/images/console-kb.png)
 
-**评测**：数据集评测报告——通过率/平均延迟/总成本与逐用例断言、工具调用、延迟明细；历史评测可回看对比。
+**评测**：数据集评测报告——通过率/平均延迟/总成本与逐用例断言、工具调用、延迟明细；论点级质量均值（忠实度/答案召回/上下文召回，逐用例可展开未支撑结论与遗漏要点）；历史评测可回看对比。
 
 ![评测报告](docs/images/console-evals.png)
 
@@ -95,7 +95,7 @@ make test                     # 全量测试（离线，无需网络）
 
 ### 评测与可观测
 
-- **评测**：JSON 评测集（内容断言/工具召回/引用义务与实际引用/弃答义务/接地度下限/延迟成本预算）+ LLM 评审员（带被引来源片段核依据）；运行器走与生产同一条 Runner 路径；报告持久化 + 控制台可视化（`evals/`、`datasets/`）
+- **评测**：JSON 评测集（内容断言/工具召回/引用义务与实际引用/弃答义务/接地度下限/延迟成本预算）+ 论点级质量指标（faithfulness 忠实度复用运行期接地检查逐结论判定且不含提问词；answer/context_recall 按标准答案 `expected_answer` 拆要点分生成侧/检索侧；source/citation_recall 按黄金来源 `expected_sources` 分检索到/被引用；默认只报分，设 `min_*` 阈值才成断言；开 LLM 评审时逐结论双向复核可下调）+ LLM 评审员（带被引来源片段核依据）；运行器走与生产同一条 Runner 路径；报告持久化 + 控制台可视化（`evals/`、`datasets/`）
 - **指标**：Prometheus 文本端点 `/metrics`（LLM 延迟/Token/成本、工具成功率、检索延迟与零召回率、缓存命中、接地检查与接地度分布）
 - **追踪**：run/tool span 经 OTLP 桥接导出 OpenTelemetry（可配 endpoint）；控制台时间线为运行事件时间轴（LLM/工具分项耗时；trace_json 持久化未启用）
 
@@ -156,7 +156,7 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 make coverage    # 测试 + 覆盖率报告（门槛 78%；本机禁网口径约 91.4%（`make coverage`），CI 口径随可选依赖跳过略有漂移）
 ```
 
-23 个测试文件、592 用例（本机 590 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例，本机与上一基线 HEAD 上均偶发、与本批改动无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、重排鲁棒性、质量门、cross-encoder 降级）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率。控制台前端另有 100 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度）+ eslint。
+24 个测试文件、614 用例（本机 612 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例，本机与上一基线 HEAD 上均偶发、与本批改动无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、重排鲁棒性、质量门、cross-encoder 降级）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率与论点级质量指标（忠实度/召回、LLM 复核降级）。控制台前端另有 104 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度、评测质量展示）+ eslint。
 
 ```bash
 cd web && npm test && npm run lint   # 或 make web-test / make web-lint
@@ -209,6 +209,7 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 - 语义缓存命中的回答直接回放（不重新接地）——KB 更新依赖既有失效机制（KB 变更清缓存）兜底；跨轮（多轮会话）来源编号不保证稳定——每轮重新编号，映射随每条消息的 citations 自带
 - `annotate`/`block` 对正文的改写发生在 `message.completed` 之后：已流出的 delta 无法撤回，控制台以 `grounding.checked` 的最终正文整段替换（与输出护栏同一边界，见「安全设计」）
 - 评测的 `must_abstain` 断言前提是知识库确为空——有历史数据的环境会命中旧文档作答，按部署环境显式启用
+- 评测质量指标（`evals/quality.py`）沿用运行期词法口径：忠实度不含用户提问词（提问算依据会垫高词面召回），无数字的结论词面召回 ≥ `MIN_SUPPORT` 即判有支撑——强改写仍需开 `use_judge` 拿逐结论双向复核；缓存命中 run 无证据台账（命中不重接地的既有边界）、审批停车未收尾的 run 不产出忠实度；`expected_answer`/`expected_sources` 与 `min_*` 阈值全可选，阈值未经真实语料校准
 - RAG 检索为进程内暴力扫描：每次查询把 KB 全部块（文本+向量）读入内存做 NumPy 余弦 + BM25 融合，无 ANN 索引、无 top-k 下推——千块级 KB 适用。Qdrant 后端（`vector_store.backend=qdrant`）只把向量**存储**外置，检索路径仍是全量拉取后本地打分（无服务端检索下推），不改变该规模上限；更大规模需自行加召回下推或接带 ANN 的检索服务
 - 扫描版 PDF 的 OCR 依赖官方 PP-OCRv6 small ONNX 权重（首次使用自动从 hf-mirror 下载到 `data/models/ppocrv6/`，约 30MB）；纯图片型手写字/艺术字识别精度有限
 - 本地 cross-encoder 重排（`MYAGENT_RERANK__PROVIDER=cross_encoder`）依赖 sentence-transformers（`pip install -e ".[rerank]"`，拉起 torch——CPU 部署建议先装 CPU 版 torch 再装本 extra）；`bge-reranker-base` 权重约 1.1GB，首次重排自动从 hf-mirror 下载到 `data/models/reranker/`，加载/推理失败自动回落融合序（60s 冷却后重试），不阻断检索

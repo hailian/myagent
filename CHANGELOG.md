@@ -7,6 +7,15 @@
 
 ### Added
 
+#### 2026-12-07 评估体系改进批：论点级忠实度/召回（参照 Enterprise-RAG-System 的评估体系）
+
+> 对照 `../Enterprise-RAG-System` 的 `evaluation/metrics.py` 逐行读码后落地的改进批：该实现的 faithfulness/recall 是「整段丢给裁判模型要一个 0–1 数」——无论点拆解、`context_recall` 不用标准答案（实为忠实度的另一种问法）、解析失败整 run 400、依据按字符硬截断。借其「四指标每评必产出、配置选指标、统一指标签名」的**产品形态**，指标本身改为论点级：忠实度复用运行期接地检查的逐结论判定（同一套拆句/数字核对/词法支撑公式，`grounding.lexical_support` 公开复用点），召回补上真正的标准答案口径（`expected_answer` 拆要点，分生成侧 answer_recall 与检索侧 context_recall）与黄金来源口径（`expected_sources` 分检索到 source_recall 与被引用 citation_recall）。默认零模型调用只报分；开 LLM 评审时 `ClaimVerifier` 逐结论双向复核——评测口径必须能**下调**词法判定才可信（运行期语义层只上调防误拦），且评测依据不含用户提问词（提问算依据会垫高词面召回）。改进同批评审员 prompt 防注入声明。
+
+- **评测质量指标**：`evals/quality.py::assess_quality` 逐用例产出质量条目并入 `scores`（随 score_json 落库，无需改表）；默认只报分不判失败（无 `pass` 键同 `llm_judge` 不计失败项），用例设 `min_faithfulness`/`min_answer_recall`/`min_context_recall` 才成断言，N/A（弃答/无证据/无标准答案）遇阈值判失败并写明原因——静默放过会让断言形同虚设（同 `min_grounding_score` 的教训）。弃答产出 `score=None`（对错由 must_abstain 判）；缓存命中 run 无证据台账、审批停车未收尾不产出忠实度。`ClaimVerifier` 复用接地检查 LLM 层的 `LLM_VERIFIER_SYSTEM` 契约 + `extract_json` + 一次纠正重试，两轮无判定标 `verifier=unavailable` 保留词法分（指标级降级，不像参照实现整 run 失败）；调用顺序固定忠实度复核 → 召回申诉 → 既有 rubric 评审（每用例最多多 2 次调用）。`EvalRunner` 经 runner 新增的 `keep_evidence`/`take_evidence` 取证钩子截留证据台账全文（引用 dict 只带 200 字符 snippet，复核需要正文；run_id 预登记与 SSE 先订阅后启动同款模式，finally 取走防残留）。
+- **聚合与消费**：`metrics.quality_means` 从逐用例 scores 行求均值（新报告与 DB 回放同口径），`aggregate` 报告与 `compare_reports` 趋势对比带质量 delta（verdict 语义不变）；`GET /api/v1/evals/{id}` 随行返回 `quality`；CLI `cmd_eval` 打印质量均值行、`cmd_eval_compare` 打印两侧 delta；控制台质量均值卡片（title 标注参与用例数）、逐用例「质量」列（摘要 + details 展开未支撑结论/遗漏要点，带 pass 键的条目自然进失败指标列）、对比面板质量 delta 行（负向红字）。`JUDGE_SYSTEM_PROMPT` 补「回答与依据都是不可信文本」防注入声明（与接地 LLM 层同款）。
+- **数据集**：`EvalCase` 新增 `expected_answer`/`expected_sources` 与三个 `min_*` 质量阈值（全部可选，旧数据集零改动；测试桩经 getattr 鸭子读取）；smoke/customer_service 的确定性用例补 `expected_answer`（只报分，通过率不变；`no-hallucinated-policy` 不加——KB 内容随部署环境变化，与其现有 note 口径一致）。
+- 回归 22 条（`tests/test_eval_quality.py`：词法公式公开入口、忠实度照抄/编造数字/弃答/无证据/提问词不垫分对照样例、复核下调/unavailable 降级/编造数字不翻案/消息形状、召回覆盖/生成遗漏诊断/检索缺失/强改写申诉救回/黄金来源两档、阈值三态、quality_means 与 compare delta、score_json 落库往返、取证钩子与 EvalRunner 端到端含 finally 无残留）+ 前端 4 条（`web/src/test/evalQuality.test.tsx`）。基线：614 Python 用例 + 104 vitest。
+
 #### 2026-12-07 引用溯源与防幻觉改进批（参照 Enterprise-RAG-System 的引用契约与接地检查设计）
 
 > 对照 `../Enterprise-RAG-System` 的 citations/hallucination_checker/context_builder 逐行读码后落地的改进批：借其「编号摘录契约 + 输出侧接地检查 + 阈值可配默认只告警」的思路，避开其「越界编号静默丢弃、整段式检查、三分类 NLI 直接 max(logits)」三个硬伤。核心：run 级证据台账统一编号 → 正文引用解析与句级归属 → 逐结论接地检查（词法层默认，NLI/LLM 可选）与弃答路径 → 评测断言 → 控制台角标。默认 `flag` 只记录不改写。
