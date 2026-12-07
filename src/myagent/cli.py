@@ -281,6 +281,11 @@ async def cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
         f"{report['passed']}/{report['cases']} 通过 ({report['pass_rate']:.0%})"
     )
     print(f"平均延迟 {report['avg_latency_ms']}ms | 总成本 ${report['total_cost_usd']:.4f}")
+    # 论点级质量均值（faithfulness/各召回；只统计有分的用例，N/A 不参与）
+    quality = report.get("quality") or {}
+    if quality:
+        summary = " | ".join(f"{key} {value['avg']}（{value['cases']}例）" for key, value in quality.items())
+        print(f"质量: {summary}")
     for result in report["results"]:
         mark = "✓" if result["passed"] else "✗"
         failed = failed_metric_names(result["scores"])  # judge 条目无 pass 键，不计为失败项
@@ -331,6 +336,9 @@ async def cmd_eval_compare(args: argparse.Namespace, settings: Settings) -> int:
         f"平均延迟: {latency['baseline']:.0f}ms → {latency['current']:.0f}ms (Δ{latency['delta']:+.0f}ms)"
     )
     print(f"成本: ${comparison['total_cost_usd']['baseline']:.4f} → ${comparison['total_cost_usd']['current']:.4f}")
+    # 质量均值 delta（两侧都有的键才输出；负向为退化）
+    for key, item in (comparison.get("quality") or {}).items():
+        print(f"质量·{key}: {item['baseline']} → {item['current']} (Δ{item['delta']:+.3f})")
     for key, label in (("fixed", "修复"), ("regressed", "退化"), ("still_failing", "仍失败")):
         if comparison["transitions"][key]:
             print(f"  {label}: {', '.join(comparison['transitions'][key])}")

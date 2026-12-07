@@ -702,7 +702,11 @@ async def eval_results(eval_id: str, state: StateDep, principal: PrincipalDep):
     require(principal, "eval:run")
     if state.store is None:
         return {"results": []}
-    return {"results": await state.store.get_eval_results(eval_id)}
+    results = await state.store.get_eval_results(eval_id)
+    # 质量均值随行返回（条目存于 score_json，无需改表；无质量条目的历史评测 quality 为空）
+    from ..evals.metrics import quality_means
+
+    return {"results": results, "quality": quality_means(results)}
 
 
 @admin_router.get("/audit")
