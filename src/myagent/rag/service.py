@@ -43,6 +43,7 @@ class KnowledgeService:
         bm25_k1: float = 1.5,
         bm25_b: float = 0.75,
         router: str = "off",
+        rerank_top_n: int | None = None,
     ) -> None:
         self.ocr = ocr
         self.store = store
@@ -58,6 +59,8 @@ class KnowledgeService:
         )
         # BM25 参数下沉到索引构造（_kb_index/_ensure_all_index 共用）
         self._bm25_params: dict[str, float] = {"k1": bm25_k1, "b": bm25_b}
+        # 重排后保留数上限（None = 跟随请求 top_k；来自 RerankSettings.top_n）
+        self._rerank_top_n: int | None = rerank_top_n
         self.reranker = reranker
         self.metrics = metrics
         self._index_by_kb: dict[str, BM25Index] = {}
@@ -362,10 +365,13 @@ class KnowledgeService:
         # 规则路由先判：编号型查询只走词法腿（BM25 精确命中不被两腿都在场的
         # 常见词兄弟块反超），且省一次查询嵌入
         query_vec = None if self.retriever.route(query) == "lexical" else await self.embedder.embed_one(query)
+        # 候选池与 top_k 解耦：重排器要看足够多的融合候选才有排序价值——原先检索
+        # 池恒 max(top_k, 8)，top_k=5 时重排器只见 8 个候选、融合末位的优质块永远
+        # 进不了重排视野。池大小 = max(top_k, reranker.max_candidates)。
+        will_rerank = self.reranker is not None and rerank is not False
+        pool = max(top_k, getattr(self.reranker, "max_candidates", 0)) if will_rerank else top_k
         # BM25 全库打分 + 余弦矩阵是 CPU 密集（AGENTS 约定走离载，全库核对二 低-32）
-        hits = await _to_thread(
-            functools.partial(self.retriever.search, query, chunks, query_vec, top_k=max(top_k, 8), bm25=bm25_index)
-        )
+        hits = await _to_thread(functools.partial(self.retriever.search, query, chunks, query_vec, top_k=pool, bm25=bm25_index))
         # resolve document titles/sources
         documents: dict[str, Document] = {}
         for hit in hits:
@@ -377,16 +383,22 @@ class KnowledgeService:
                 hit.title, hit.source = doc.title, doc.source or doc.metadata.get("filename", "")
             else:
                 hit.title, hit.source = "(已删除文档)", ""
-        results = hits[:top_k] if self.reranker is None or rerank is False else await self._maybe_rerank(query, hits, top_k)
+        if not will_rerank:
+            results = hits[:top_k]
+        else:
+            # _maybe_rerank 返回全量重排序；top_n（若配置）是重排后保留上限
+            ranked = await self._maybe_rerank(query, hits)
+            limit = min(top_k, self._rerank_top_n) if self._rerank_top_n else top_k
+            results = ranked[:limit]
         if self.metrics is not None:
             self.metrics.observe("retrieval_latency_seconds", {"kb": kb or "all"}, time.perf_counter() - started)
         return results
 
-    async def _maybe_rerank(self, query: str, hits: list[RetrievedChunk], top_k: int) -> list[RetrievedChunk]:
-        reranker = self.reranker
-        if isinstance(reranker, LLMReranker):
-            hits = await reranker.rerank(query, hits)
-        return hits[:top_k]
+    async def _maybe_rerank(self, query: str, hits: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        """鸭子类型调用重排器（任何带 ``async rerank(query, chunks)`` 的对象）。"""
+        if self.reranker is None:
+            return hits
+        return await self.reranker.rerank(query, hits)
 
     async def _all_kbs(self) -> list[str]:
         def _kbs() -> list[str]:
@@ -518,7 +530,10 @@ def build_knowledge(
     字段时回落历史硬编码值。
     """
     store = build_vector_store(settings)
-    reranker = LLMReranker(llm) if (llm is not None and settings.rerank.enabled) else None
+    rerank_cfg = settings.rerank
+    reranker = None
+    if llm is not None and rerank_cfg.enabled:
+        reranker = LLMReranker(llm, max_candidates=getattr(rerank_cfg, "max_candidates", 20))
     retrieval = getattr(settings, "retrieval", None)
     retrieval_kwargs = (
         {
@@ -540,6 +555,7 @@ def build_knowledge(
         reranker=reranker,
         metrics=metrics,
         ocr=ocr_settings(settings),
+        rerank_top_n=getattr(rerank_cfg, "top_n", None),
         **retrieval_kwargs,
     )
 

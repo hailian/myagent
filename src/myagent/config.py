@@ -180,7 +180,12 @@ class RetrievalSettings(BaseModel):
 class RerankSettings(BaseModel):
     enabled: bool = False
     provider: Literal["llm"] = "llm"
-    top_n: int = 5
+    # 进入重排的融合候选上限（检索池 = max(请求 top_k, max_candidates)）；top_n 是
+    # 重排后保留数上限（None = 跟随请求 top_k）——两者与请求 top_k 解耦：重排器
+    # 要看足够多的候选才有排序价值，原先检索池恒 max(top_k, 8)，top_k=5 时重排器
+    # 只见 8 个候选且 top_n 从未生效（死配置）。
+    max_candidates: int = Field(default=20, ge=2)
+    top_n: int | None = Field(default=None, ge=1)
 
 
 class MemorySettings(BaseModel):

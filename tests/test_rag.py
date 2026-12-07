@@ -12,7 +12,7 @@ from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.errors import PermissionDeniedError, RetrievalError
 from myagent.rag.chunking import Chunk, chunk_text, chunk_with_metadata
 from myagent.rag.parsers import guess_title, parse_file
-from myagent.rag.retriever import BM25Index, HybridRetriever, LLMReranker, route_query, rrf_fuse, weighted_fuse
+from myagent.rag.retriever import BM25Index, HybridRetriever, LLMReranker, RetrievedChunk, route_query, rrf_fuse, weighted_fuse
 from myagent.rag.service import KnowledgeService
 from myagent.rag.store import Document, StoredChunk, VectorStore
 from myagent.security.permissions import Principal
@@ -668,6 +668,91 @@ async def test_search_rerank_with_llm(tmp_path: Path, embedder: FakeEmbedder):
     hits = await kb.search("退货", top_k=2, rerank=True)
     assert len(hits) == 2
     assert hits[0].score == 1.0 and hits[1].score == 0.5  # reranker order applied
+
+
+class _QueuedLLM:
+    """按队列回放响应并记录每次收到的消息（重排鲁棒性测试用）。"""
+
+    def __init__(self, responses: list[str]) -> None:
+        self.responses = list(responses)
+        self.prompts: list[list[str]] = []
+
+    async def chat(self, messages):
+        from myagent.core.types import Message
+
+        self.prompts.append([m.content for m in messages])
+        return Message(role="assistant", content=self.responses.pop(0))
+
+
+def _rc(index: int) -> RetrievedChunk:
+    return RetrievedChunk(chunk_id=f"c{index}", document_id="d", kb="kb", title="t", source="", text=f"内容{index}", score=0.1)
+
+
+async def test_llm_rerank_partial_permutation_merges():
+    """部分排列合并：模型只给出部分/含噪编号时按可用序前缀 + 融合序接续，
+    不再要求完整排列（缺一个编号整体丢弃重排结果的旧行为废除）。"""
+    chunks = [_rc(i) for i in range(1, 5)]
+    reranked = await LLMReranker(_QueuedLLM(['{"order": [3, 1]}'])).rerank("查询", chunks)
+    assert [c.chunk_id for c in reranked] == ["c3", "c1", "c2", "c4"]
+    noisy = await LLMReranker(_QueuedLLM(['{"order": [3, 99, 1, 1, 2, 4]}'])).rerank("查询", chunks)
+    assert [c.chunk_id for c in noisy] == ["c3", "c1", "c2", "c4"]  # 越界剔除、重复取首次
+
+
+async def test_llm_rerank_corrective_retry():
+    """弱模型兜底：首轮输出不可用 → 带上一轮原文纠正再问一次（至多 2 次调用）。"""
+    llm = _QueuedLLM(["抱歉，我需要再想一想。", '{"order": [2, 1]}'])
+    reranked = await LLMReranker(llm).rerank("查询", [_rc(1), _rc(2)])
+    assert [c.chunk_id for c in reranked] == ["c2", "c1"]
+    assert len(llm.prompts) == 2, "纠正重试应恰好 2 次调用"
+    corrective_round = llm.prompts[1]
+    assert any("抱歉，我需要再想一想。" in m for m in corrective_round), "纠正轮必须带上模型首轮原文"
+    assert "JSON" in corrective_round[-1]
+
+
+async def test_llm_rerank_retry_exhausted_keeps_fused_order():
+    """两次都不可用：回落融合序，且不再有第 3 次调用。"""
+    llm = _QueuedLLM(["嗯。", "还是不会排序。"])
+    chunks = [_rc(1), _rc(2), _rc(3)]
+    reranked = await LLMReranker(llm).rerank("查询", chunks)
+    assert [c.chunk_id for c in reranked] == ["c1", "c2", "c3"]
+    assert len(llm.prompts) == 2
+
+
+async def test_rerank_pool_decoupled_from_top_k(tmp_path: Path, embedder: FakeEmbedder):
+    """候选池与 top_k 解耦：融合末位的块（top_k=5 时原先永远进不了重排视野）
+    经重排脚本可跃居第 1。12 个块、top_k=2。"""
+    kb2 = KnowledgeService(VectorStore(tmp_path / "kb2.db"), embedder)
+    for i in range(1, 13):
+        await kb2.ingest_text(f"售后条款第{i}条：关于售后事项{i}号的处理流程与时效说明。", title=f"条款{i}", kb="kb")
+    full = await kb2.search("售后事项", top_k=20, rerank=False)
+    assert len(full) == 12
+    last_id = full[-1].chunk_id  # 融合末位：旧代码候选池 max(top_k,8) 时它进不了重排视野
+    script_order = list(range(len(full), 0, -1))  # 1 基编号全倒序 → 融合末位排第 1
+    llm = ScriptedLLM([turn(json.dumps({"order": script_order}))])
+    kb2.reranker = LLMReranker(llm)
+    hits = await kb2.search("售后事项", top_k=2, rerank=True)
+    assert len(hits) == 2
+    assert hits[0].chunk_id == last_id, f"融合末位块应经重排跃居第 1：{[h.chunk_id for h in hits]}"
+
+
+async def test_rerank_settings_max_candidates_and_top_n(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """RerankSettings.max_candidates / top_n 经 build_knowledge 生效（top_n 原为死配置）。"""
+    from myagent.config import Settings
+    from myagent.rag.service import build_knowledge
+
+    monkeypatch.setenv("MYAGENT_RERANK__ENABLED", "true")
+    monkeypatch.setenv("MYAGENT_RERANK__MAX_CANDIDATES", "5")
+    monkeypatch.setenv("MYAGENT_RERANK__TOP_N", "3")
+    settings = Settings(environment="test", data_dir=tmp_path / "data", _env_file=None)
+    kb = build_knowledge(settings, FakeEmbedder(64), llm=object())
+    assert kb.reranker is not None and kb.reranker.max_candidates == 5
+    assert kb._rerank_top_n == 3
+    # 缺省：max_candidates=20、top_n 不设限
+    monkeypatch.delenv("MYAGENT_RERANK__MAX_CANDIDATES", raising=False)
+    monkeypatch.delenv("MYAGENT_RERANK__TOP_N", raising=False)
+    kb2 = build_knowledge(Settings(environment="test", data_dir=tmp_path / "d2", _env_file=None), FakeEmbedder(64), llm=object())
+    assert kb2.reranker is not None and kb2.reranker.max_candidates == 20
+    assert kb2._rerank_top_n is None
 
 
 async def test_delete_document_removes_chunks_and_index(kb: KnowledgeService):
