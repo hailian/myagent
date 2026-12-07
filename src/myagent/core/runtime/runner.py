@@ -233,6 +233,10 @@ class AgentRunner:
         self._subscribers: dict[str, list[asyncio.Queue]] = {}
         # run → 发起者 principal（恢复时取回；终态随 done_callback 清理）
         self._principals: dict[str, Principal] = {}
+        # 评测取证钩子：keep_evidence 预登记的 run 收尾时保留证据台账全文（evals 复核用
+        # ——引用 dict 只带 snippet，正文 Source.text 不落库）；take_evidence 取走即清
+        self._evidence_keep: set[str] = set()
+        self._evidence: dict[str, EvidencePool] = {}
         # 会话持久化互斥（全库核对二 中-11）：_persist_session 的"读库→合并→写回"
         # 三步无锁时，同会话并发 run 的收尾互相踩——后写者读到旧基线、按前缀不
         # 符走全量重写，先写者的尾部消息被静默抹掉。每会话一把 asyncio.Lock。
@@ -523,6 +527,19 @@ class AgentRunner:
     def _drop_principal(self, run_id: str) -> None:
         """非停车终态时回收 principal 登记（停车 run 的登记要留到审批恢复）。"""
         self._principals.pop(run_id, None)
+
+    def keep_evidence(self, run_id: str) -> None:
+        """评测取证钩子：预登记的 run 收尾时保留证据台账全文（evals/quality 复核用）。
+
+        与 SSE「先订阅后启动」同款 run_id 预登记模式——台账正文不落库（引用 dict 只带
+        200 字符 snippet），要复核就必须在收尾时截留；未登记的 run 不保留，零开销。
+        """
+        self._evidence_keep.add(run_id)
+
+    def take_evidence(self, run_id: str) -> EvidencePool | None:
+        """取走并清除保留的证据台账（评测侧 finally 调用，防进程内累积）。"""
+        self._evidence_keep.discard(run_id)
+        return self._evidence.pop(run_id, None)
 
     async def _clear_recovery_snapshots(self, session_id: str) -> None:
         """终态化时清掉本会话的循环恢复快照（全库核对三 高-1）。
@@ -1039,6 +1056,10 @@ class AgentRunner:
     ) -> None:
         """两个执行路径（首轮/审批恢复）共用的成功收尾：输出护栏、终态持久化、
         记忆抽取、应答缓存、OTel 导出——恢复分支此前缺后四者（todo 恢复分支对齐）。"""
+        if run.id in self._evidence_keep:
+            # 评测取证（evals/runner 经 keep_evidence 预登记）：两条成功路径（首轮/审批恢复）
+            # 都在此收口，台账全文截留一处即可——引用 dict 只带 snippet，评测侧复核需要正文
+            self._evidence[run.id] = evidence
         guardrail = self.services.guardrail
         cache = getattr(self.services.container, "cache", None) if self.services.container is not None else None
         final_content = result.final.content

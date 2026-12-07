@@ -220,6 +220,15 @@ class _Evidence:
     per_source_tokens: dict[int, set[str]]
 
 
+def _evidence_from_texts(texts: list[str], per_source_tokens: dict[int, set[str]] | None = None) -> _Evidence:
+    tokens: set[str] = set()
+    for text in texts:
+        tokens |= content_tokens(text)
+    return _Evidence(
+        texts=texts, tokens=tokens, normalized_blob=normalize(" ".join(texts)), per_source_tokens=per_source_tokens or {}
+    )
+
+
 def _build_evidence(pool: EvidencePool, query: str, cited_only_sources: list[int] | None = None) -> _Evidence:
     texts: list[str] = []
     per_source_tokens: dict[int, set[str]] = {}
@@ -234,10 +243,7 @@ def _build_evidence(pool: EvidencePool, query: str, cited_only_sources: list[int
         texts.append(extra)
     if query.strip():
         texts.append(query)
-    tokens: set[str] = set()
-    for text in texts:
-        tokens |= content_tokens(text)
-    return _Evidence(texts=texts, tokens=tokens, normalized_blob=normalize(" ".join(texts)), per_source_tokens=per_source_tokens)
+    return _evidence_from_texts(texts, per_source_tokens)
 
 
 def _lexical_support(claim: Claim, evidence: _Evidence) -> tuple[float, list[str]]:
@@ -260,6 +266,14 @@ def _lexical_support(claim: Claim, evidence: _Evidence) -> tuple[float, list[str
             number_ratio = 1.0 if not numbers else (len(numbers) - len(missing)) / len(numbers)
             score = 0.6 * recall + 0.4 * number_ratio
     return score, missing
+
+
+def lexical_support(claim_text: str, texts: list[str]) -> tuple[float, list[str]]:
+    """词法支撑度公开入口：结论文本对一组依据文本打分（评测侧召回与运行期同一公式，不另写打分）。
+
+    归一化包含 1.0；否则 0.6×内容词召回率 + 0.4×数字命中率；返回 ``(score, 缺失数字列表)``。
+    """
+    return _lexical_support(Claim(text=claim_text, start=0, end=len(claim_text)), _evidence_from_texts(texts))
 
 
 CITATION_STRIP_RE = re.compile(r"\[\d+(?:\s*[,，-]\s*\d+)*\]")
@@ -693,5 +707,6 @@ __all__ = [
     "annotate_answer",
     "build_regenerate_messages",
     "check_grounding",
+    "lexical_support",
     "split_claims",
 ]
