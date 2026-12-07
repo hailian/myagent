@@ -33,9 +33,16 @@ class AgentSpec(BaseModel):
     use_memory: bool = True
     use_knowledge: bool = False
     knowledge_top_k: int = 5
+    # 接地检查分档：None 时按 use_knowledge 推导（use_knowledge→strict，其余
+    # advisory）；strict 额外做零召回"未找到"提示与 no_evidence 判定（grounding.py）
+    grounding: Literal["strict", "advisory", "off"] | None = None
     subagents: list[str] = Field(default_factory=list)  # for supervisor mode
     output_style: str = ""  # appended formatting instructions
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def grounding_level(self) -> str:
+        """有效接地分档（字段缺省时按 use_knowledge 推导）。"""
+        return self.grounding or ("strict" if self.use_knowledge else "advisory")
 
     def merged(self, **overrides: Any) -> AgentSpec:
         data = self.model_dump()
@@ -208,6 +215,7 @@ class AgentRegistry:
                 "max_steps",
                 "use_knowledge",
                 "use_memory",
+                "grounding",
                 "subagents",
                 "tools",
             )

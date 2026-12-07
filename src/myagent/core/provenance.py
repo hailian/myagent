@@ -331,9 +331,17 @@ class EvidencePool:
     def get(self, index: int) -> Source | None:
         return self._sources.get(index)
 
+    def sources(self) -> list[Source]:
+        """台账全部来源（按编号序；接地支撑判定与引用清单共用）。"""
+        return sorted(self._sources.values(), key=lambda s: s.index)
+
+    def support_texts(self) -> list[str]:
+        """本 run 登记的工具输出（接地支撑文本）。"""
+        return list(self._support_texts)
+
     def citations(self) -> list[dict[str, Any]]:
         """台账全部来源的引用清单（按编号序；cited/spans 由正文解析回填）。"""
-        return [self.citation(source) for source in sorted(self._sources.values(), key=lambda s: s.index)]
+        return [self.citation(source) for source in self.sources()]
 
     def citation(self, source: Source) -> dict[str, Any]:
         return {
@@ -357,7 +365,7 @@ class EvidencePool:
 
     def evidence_texts(self) -> list[str]:
         """接地支撑判定用的全部依据文本：来源正文 + 工具输出。"""
-        texts = [source.text for source in self._sources.values() if source.text]
+        texts = [source.text for source in self.sources() if source.text]
         return [*texts, *self._support_texts]
 
     def render(self, sources: list[Source]) -> str:

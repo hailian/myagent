@@ -995,6 +995,53 @@ class AgentRunner:
             # 引用随最终消息持久化：控制台刷新/重开会话后对话里的引用不再消失
             # （原先 metadata.citations 全库零写入点，ChatView 历史读到的恒为空）
             result.final.metadata["citations"] = run.citations
+        # 答案级接地检查（防幻觉）：action=off 或代理 off 时不检查；advisory 无证据跳过
+        grounding_result = None
+        applied_action = "flag"
+        grounded_blocked = False
+        checker = getattr(self.services, "grounding", None)
+        if checker is None:
+            # 未装配检查器（内核测试/嵌入 runner）用默认词法检查器；显式 off 的部署不兜底
+            grounding_settings = (
+                getattr(self.services.settings, "grounding", None) if self.services.settings is not None else None
+            )
+            if grounding_settings is None or getattr(grounding_settings, "action", "flag") != "off":
+                from ..grounding import GroundingChecker
+
+                checker = GroundingChecker(grounding_settings)
+        if checker is not None and final_content and evidence is not None:
+            level = spec.grounding_level()
+            has_evidence = bool(evidence.evidence_texts())
+            if level != "off" and (level == "strict" or has_evidence):
+                grounding_result = await checker.check(
+                    final_content, evidence, level=level, query=content, agent=spec.name
+                )
+                applied_action = str(getattr(checker, "action", "flag") or "flag")
+                if not grounding_result.grounded and not grounding_result.abstained:
+                    original_answer = final_content
+                    if applied_action == "block":
+                        from ..grounding import UNGROUNDED_MESSAGE
+
+                        final_content = UNGROUNDED_MESSAGE
+                        result.final.content = final_content
+                        grounded_blocked = True  # 未接地的回答不落缓存（会把编造内容回放成事实）
+                    elif applied_action == "annotate" and level == "strict":
+                        from ..grounding import annotate_answer
+
+                        final_content = annotate_answer(original_answer, resolution, grounding_result)
+                        result.final.content = final_content
+                    if applied_action in ("block", "annotate"):
+                        grounding_result.original_output = original_answer
+        if grounding_result is not None:
+            result.final.metadata["grounding"] = {
+                "score": grounding_result.score,
+                "grounded": grounding_result.grounded,
+                "abstained": grounding_result.abstained,
+                "reasons": grounding_result.reasons,
+                "action": applied_action,
+                "method": grounding_result.method,
+            }
+        run.output = final_content
         run.handoffs = result.handoffs
         run.plan = result.plan
         run.routed_model = result.routed_model
@@ -1016,14 +1063,37 @@ class AgentRunner:
         # 两个契约同时成立。
         grounding_staged = None
         if run.citations or resolution is not None:
-            grounding_staged = loop.events.stage(
-                EventType.GROUNDING_CHECKED,
-                {
-                    "citations": run.citations,
-                    "cited_indexes": list(resolution.cited_indexes) if resolution is not None else [],
-                    "invalid_markers": sorted(set(resolution.invalid_markers)) if resolution is not None else [],
-                },
-            )
+            payload: dict[str, Any] = {
+                "citations": run.citations,
+                "cited_indexes": list(resolution.cited_indexes) if resolution is not None else [],
+                "invalid_markers": sorted(set(resolution.invalid_markers)) if resolution is not None else [],
+            }
+            if grounding_result is not None:
+                payload.update(
+                    {
+                        "score": grounding_result.score,
+                        "grounded": grounding_result.grounded,
+                        "abstained": grounding_result.abstained,
+                        "reasons": grounding_result.reasons,
+                        "method": grounding_result.method,
+                        "action": applied_action,
+                        "uncited_claims": grounding_result.uncited_claims,
+                        "misattributed": grounding_result.misattributed,
+                        # 逐结论明细（供控制台"未支撑结论"展开与评测回放；文本截断防载荷膨胀）
+                        "claims": [
+                            {
+                                "text": claim.text[:120],
+                                "support": claim.support,
+                                "supported": claim.supported,
+                                "fabricated_numbers": claim.fabricated_numbers,
+                            }
+                            for claim in grounding_result.claims
+                        ],
+                    }
+                )
+                if grounding_result.original_output:
+                    payload["output"] = grounding_result.original_output
+            grounding_staged = loop.events.stage(EventType.GROUNDING_CHECKED, payload)
         staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
         run.events = self._collect_events(run, loop)
         await self.store.update_run(run)
@@ -1055,10 +1125,11 @@ class AgentRunner:
                     run.usage = {**run.usage, **budget.usage.model_dump()}
                     with contextlib.suppress(Exception):
                         await self.store.update_run(run)
-            if cache is not None and final_content and budget.tool_calls == 0:
+            if cache is not None and final_content and budget.tool_calls == 0 and not grounded_blocked:
                 # 动作型回答不落缓存（全库核对三 中-8）：发生过工具调用的 run，其
                 # 回答常含副作用陈述（"工单 T2000 已创建"）——缓存命中会跳过工具
-                # 执行并把上次的副作用陈述回放成事实。只有纯模型回答才缓存。
+                # 执行并把上次的副作用陈述回放成事实。只有纯模型回答才缓存；
+                # 被接地检查 block 的回答同样不缓存（编造内容不得回放成事实）。
                 with contextlib.suppress(Exception):
                     await cache.put(
                         spec.name,

@@ -175,6 +175,7 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
     # LoopServices: the kernel-facing view over the container.
     from ..core.agents.loops import LoopServices
     from ..core.context_engineering import ContextBuilder, LLMSummarizer
+    from ..core.grounding import GroundingChecker
 
     summarizer = LLMSummarizer(router.llm()) if settings.memory.summarize and not settings.offline else None
     builder = ContextBuilder(
@@ -182,6 +183,13 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
         keep_last=settings.context.keep_last,
         tool_result_max_tokens=settings.context.tool_result_max_tokens,
         summarizer=summarizer,
+    )
+    # 接地检查器（防幻觉）：action=off 时 None——引用解析照常，结论检查关闭
+    grounding_settings = getattr(settings, "grounding", None)
+    grounding_checker = (
+        None
+        if grounding_settings is None or grounding_settings.action == "off"
+        else GroundingChecker(grounding_settings, metrics=metrics, llm=router.llm() if not settings.offline else None)
     )
     loop_services = LoopServices(
         router=router,
@@ -193,6 +201,7 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
         container=services,
         metrics=metrics,
         guardrail=guardrail,
+        grounding=grounding_checker,
     )
     runner = AgentRunner(
         loop_services,

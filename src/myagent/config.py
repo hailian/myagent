@@ -246,6 +246,28 @@ class CacheSettings(BaseModel):
     redis_url: str | None = None  # 设置后启用 Redis 二级缓存（多副本共享；不可达自动降级内存）
 
 
+class GroundingSettings(BaseModel):
+    """答案级接地检查（防幻觉）：默认 flag 只记录不改写，阈值未经真实语料校准。
+
+    动作：flag=只记元数据/事件/指标；annotate=严格代理剥离越界编号并文末追加
+    未依据清单；block=未接地回答替换为固定提示（原答案留在事件供审计，不落缓存）；
+    off=仍解析引用但不做结论检查。provider=nli/llm 为可选语义层（失败回落词法）。
+    """
+
+    action: Literal["flag", "annotate", "block", "off"] = "flag"
+    # 接地度下限（有依据结论占比）；单条结论的词法支撑度下限
+    min_score: float = Field(default=0.6, ge=0, le=1)
+    min_support: float = Field(default=0.45, ge=0, le=1)
+    provider: Literal["lexical", "nli", "llm"] = "lexical"
+    # nli：本地 sentence-transformers 交叉编码器（复用 rerank extra；中英双语、
+    # 约 430MB、MIT，含中文 XNLI 评测），蕴含列下标从模型 config.label2id 读取
+    nli_model: str = "MoritzLaurer/multilingual-MiniLMv2-L6-mnli-xnli"
+    nli_threshold: float = Field(default=0.5, ge=0, le=1)
+    # 未接地且非弃答时带未支撑结论清单重问一次（多一次模型调用；预算不足不重试）
+    regenerate: bool = False
+    max_claims: int = Field(default=40, ge=1)  # 单次检查的结论数上限
+
+
 class ToolsSettings(BaseModel):
     # 内置/业务工具允许清单（全库核对七 中-4 接线）：None/[] = 全部；MCP 工具不受它限制
     enabled: list[str] | None = None
@@ -414,6 +436,7 @@ class Settings(BaseSettings):
     context: ContextSettings = Field(default_factory=ContextSettings)
     agent: AgentSettings = Field(default_factory=AgentSettings)
     cache: CacheSettings = Field(default_factory=CacheSettings)
+    grounding: GroundingSettings = Field(default_factory=GroundingSettings)
     tools: ToolsSettings = Field(default_factory=ToolsSettings)
     mcp_servers: list[MCPServerConfig] = Field(default_factory=list)
     auth: AuthSettings = Field(default_factory=AuthSettings)

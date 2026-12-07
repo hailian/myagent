@@ -63,6 +63,7 @@ class LoopServices:
     container: Any | None = None  # AppServices handed to ToolContext.services
     metrics: Any | None = None
     guardrail: Any | None = None
+    grounding: Any | None = None  # GroundingChecker（core/grounding.py；None 时 runner 用默认词法检查器）
 
 
 @dataclass
@@ -296,6 +297,15 @@ class BaseLoop:
         return result, (time.monotonic() - started) * 1000
 
     # ───────────────────────── recall ─────────────────────────
+    def grounding_rules(self) -> str:
+        """按代理分档返回引用/诚实规则（off 返回空串；最终作答路径统一追加）。"""
+        level = self.spec.grounding_level()
+        if level == "off":
+            return ""
+        from ..grounding import ADVISORY_RULE, STRICT_RULE
+
+        return STRICT_RULE if level == "strict" else ADVISORY_RULE
+
     async def memory_block(self, subject: str, query: str) -> str:
         if not (self.spec.use_memory and self.services.memory):
             return ""
@@ -312,8 +322,16 @@ class BaseLoop:
             hits = await self.services.knowledge.search(query, principal=ctx.principal, top_k=self.spec.knowledge_top_k)
         except Exception:  # noqa: BLE001 - 检索故障不阻断对话，但必须留痕（严格引用代理静默无知识作答曾无迹可循）
             logger.warning("knowledge search failed (query=%.80s) — continuing without knowledge block", query, exc_info=True)
-            return "", []
+            hits = []
         if not hits:
+            # 空召回可观测：零召回率是防幻觉的核心运营指标
+            if self.services.metrics is not None:
+                self.services.metrics.incr("retrieval_empty_total", {"agent": self.spec.name})
+            if self.spec.grounding_level() == "strict":
+                # 严格代理零召回给显式"未找到"资料块（纯数据陈述；怎么作答由系统
+                # 提示的 strict 规则约束）——原先静默返回空串，弃答完全靠模型自觉。
+                # 措辞避开【x】记号（context_engineering 围栏注释：演示模型靠它识别专家块）
+                return "知识库检索结果：未找到与当前问题相关的资料。", []
             return "", []
         # 登记进 run 级证据台账再渲染：与 knowledge_search / web_search 共用一套编号
         # （原先召回块自己从 [1] 编号，kb_qa 同时启用工具时正文 [n] 无法判定指谁）
@@ -389,6 +407,7 @@ class ReActLoop(BaseLoop):
         parts.append(TOOL_RULES)
         if self.spec.output_style:
             parts.append(self.spec.output_style)
+        parts.append(self.grounding_rules())
         return [Message(role=Role.SYSTEM, content="\n\n".join(p for p in parts if p), metadata={"subject": subject})]
 
 
@@ -696,7 +715,11 @@ class PlanExecuteLoop(BaseLoop):
         return message
 
     def _system(self) -> list[Message]:
+        from ..grounding import KEEP_INDEX_RULE
+
         parts = [self.spec.system_prompt or PERSONA_FALLBACK, self.spec.output_style]
+        parts.append(self.grounding_rules())
+        parts.append(KEEP_INDEX_RULE)  # 子代理引用已按全局台账编号，综合时不得重新编号
         return [Message(role=Role.SYSTEM, content="\n\n".join(p for p in parts if p))]
 
 
@@ -1089,13 +1112,16 @@ class SupervisorLoop(BaseLoop):
             # 台账传给兜底循环：直答路径的引用不丢（原先只返回 .final，citations 恒空）
             return (await fallback.run(state, _StubContext(pool), budget, subject=subject)).final
         digest = "\n\n".join(f"【{r['agent']}】{r['report']}" for r in reports)
+        from ..grounding import KEEP_INDEX_RULE
+
         messages, _cb, _s, _ids = await self.services.context_builder.build(
             system=[
                 Message(
                     role=Role.SYSTEM,
                     content=(
                         f"{self.spec.system_prompt or PERSONA_FALLBACK}\n\n"
-                        "整合规则：以用户视角直接回答，不要提及'子代理'或'报告'等内部过程。"
+                        "整合规则：以用户视角直接回答，不要提及'子代理'或'报告'等内部过程。\n"
+                        f"{self.grounding_rules()}\n{KEEP_INDEX_RULE}"
                     ),
                 )
             ],
