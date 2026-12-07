@@ -78,7 +78,7 @@ make test                     # 全量测试（离线，无需网络）
 - **API**：SSRF 防护的 HTTP 工具（私网/元数据地址拦截、逐跳重定向校验）
 - **数据库**：只读 SQL 工具——单语句 SELECT 白名单 + SQLite authorizer 双保险
 - **搜索**：Tavily / 静态语料后端可插拔
-- **RAG 知识库**：文档解析（MD/PDF/DOCX/HTML）→ 结构感知分块 → 混合检索（BM25+向量 RRF 融合）→ LLM 重排 → 引用溯源（`rag/`）
+- **RAG 知识库**：文档解析（MD/PDF/DOCX/HTML，含扫描件 OCR 回退）→ 结构感知分块 → 混合检索（BM25+向量，RRF / 逐路归一化加权和两档融合可调）→ 规则查询路由（编号型查询只走词法腿）→ 重排（LLM 清单式 / 本地 cross-encoder 二选一）→ 相关度质量门（`min_score` 过滤，各腿分数随命中返回）→ 引用溯源（`rag/`）
 - **MCP**：客户端桥接 stdio/Streamable HTTP 远端服务器（含重连与注解→风险级映射），服务端把平台工具反向暴露为 MCP server（`core/tools/mcp_client.py`、`mcp_server.py`）
 - **扫描版 PDF OCR**：无文本层的扫描件自动回退到 OCR——官方 PP-OCRv6 small ONNX 权重（纯 CPU、无 paddle 运行时，`rag/ocr_ppocrv6.py`），pymupdf 栅格化 + DB 检测 + CTC 识别，`MYAGENT_OCR__ENABLED=auto` 默认在文本层少于 30 字符时触发（装 `myagent[ocr]` extra 启用）；rec 整页批量推理、det 短边按文字密度自适应（736→1280，密集小字页提检出率）、扫描件倾斜自动校正（`MYAGENT_OCR__DESKEW=false` 可关）
 - **企业内部系统**：订单/工单等业务工具（`tools/business.py`）演示内部系统集成模式
@@ -156,7 +156,7 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 make coverage    # 测试 + 覆盖率报告（门槛 78%；本机禁网口径约 91.4%（`make coverage`），CI 口径随可选依赖跳过略有漂移）
 ```
 
-21 个测试文件、507 用例，全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量；评测通过率。控制台前端另有 84 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段）+ eslint。
+21 个测试文件、540 用例（本机 539 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、重排鲁棒性、质量门、cross-encoder 降级）；评测通过率。控制台前端另有 89 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示）+ eslint。
 
 ```bash
 cd web && npm test && npm run lint   # 或 make web-test / make web-lint
@@ -195,6 +195,8 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 | `MYAGENT_TOOLS__TAVILY_API_KEY` | 启用联网搜索 |
 | `MYAGENT_DATABASE_URL` | SQLite（默认）/ PostgreSQL |
 | `MYAGENT_MEMORY__*` / `CONTEXT__*` / `CACHE__*` / `AGENT__*` | 记忆/上下文预算/缓存/预算与审批策略 |
+| `MYAGENT_RETRIEVAL__*` | 混合检索：`FUSION`（rrf/weighted）、`RRF_K`、`VECTOR_WEIGHT`/`LEXICAL_WEIGHT`、`CANDIDATE_K`（每路召回数）、`BM25_K1`/`BM25_B`、`ROUTER`（rules=编号型查询只走词法腿，默认；off）、`MIN_SCORE`（相关度下限，0=关闭） |
+| `MYAGENT_RERANK__*` | 重排：`ENABLED`（默认 false）、`PROVIDER`（llm=清单式 / cross_encoder=本地交叉编码器，后者需 `pip install -e ".[rerank]"`）、`MODEL`、`MAX_CANDIDATES`（进入重排的融合候选上限，默认 20）、`TOP_N`（重排后保留上限，缺省跟随请求 top_k）、`BATCH_SIZE`、`CACHE_DIR` |
 | `MYAGENT_RATE_LIMIT__*` / `MYAGENT_CACHE__REDIS_URL` | 限流（每分钟 general/chat 配额、每会话并发 run 上限）与应答缓存的 Redis 共享层（多副本；不可达自动回退进程内） |
 | `MYAGENT_OPS_PUBLIC` | `true` 时豁免 `/metrics` `/docs` `/redoc` `/openapi.json` 的认证（仅限网关/网络隔离的可信边界，如 Prometheus 无凭据抓取）；默认 false 一律需认证 |
 | `MYAGENT_ENVIRONMENT` | `development`（默认）/ `test` / `production`——production 启动时逐项拒绝不安全配置（弱 key、debug、CORS `*`、审计/限流关闭、默认沙箱目录、弱 JWT secret），**生产部署必须显式设置** |
@@ -204,6 +206,7 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 
 - RAG 检索为进程内暴力扫描：每次查询把 KB 全部块（文本+向量）读入内存做 NumPy 余弦 + BM25 融合，无 ANN 索引、无 top-k 下推——千块级 KB 适用。Qdrant 后端（`vector_store.backend=qdrant`）只把向量**存储**外置，检索路径仍是全量拉取后本地打分（无服务端检索下推），不改变该规模上限；更大规模需自行加召回下推或接带 ANN 的检索服务
 - 扫描版 PDF 的 OCR 依赖官方 PP-OCRv6 small ONNX 权重（首次使用自动从 hf-mirror 下载到 `data/models/ppocrv6/`，约 30MB）；纯图片型手写字/艺术字识别精度有限
+- 本地 cross-encoder 重排（`MYAGENT_RERANK__PROVIDER=cross_encoder`）依赖 sentence-transformers（`pip install -e ".[rerank]"`，拉起 torch——CPU 部署建议先装 CPU 版 torch 再装本 extra）；`bge-reranker-base` 权重约 1.1GB，首次重排自动从 hf-mirror 下载到 `data/models/reranker/`，加载/推理失败自动回落融合序（60s 冷却后重试），不阻断检索
 
 - token 计数优先 tiktoken o200k_base 精确 BPE（首次加载需联网下载编码文件，失败自动回退启发式估算——偏高约 25-45%，保守方向对上下文裁剪安全）；接真实模型时以 usage 字段为准
 - 语义缓存阈值针对真实 embedding 调优（0.93）；fastembed 本地 BGE 下同样建议先离线验证命中质量

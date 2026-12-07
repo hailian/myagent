@@ -19,9 +19,9 @@
 - LLM 层：OpenAI 兼容流式 Provider、重试/熔断/降级链、模型路由、Embedding（fastembed 本地 BGE / openai 可切换，hash 方案已移除）
 - Agent 内核：ReAct / Plan-and-Execute / Supervisor(Handoff) 三种循环，Runner 支持 SSE 事件流、人工审批暂停恢复、预算硬约束、协作取消
 - 工具层：RBAC + 风险分级审批门（含逐工具审批覆盖，办公写操作先确认为真）、SSRF 防护 HTTP（对端 IP 复检）、沙箱内文件工具、四重命名空间 Python 沙箱（网络隔离 + 文件系统监狱 + pidns）、只读 SQL、业务工具、MCP 双向桥（无注解远端工具默认 DANGEROUS）
-- RAG：多格式解析（含扫描版 PDF 自动 OCR，权重下载原子落盘 + TOFU 哈希固定）、结构感知分块、混合检索（BM25 真实接线 + 向量 RRF，异维块经词法腿降级）、LLM 重排、引用溯源（含页码）
+- RAG：多格式解析（含扫描版 PDF 自动 OCR，权重下载原子落盘 + TOFU 哈希固定）、结构感知分块、混合检索（BM25 真实接线 + 向量 RRF，异维块经词法腿降级；融合参数可调 + 逐路归一化加加权和技术 + 编号型查询规则路由）、重排（LLM 清单式 / 本地 cross-encoder 二选一，候选池与 top_k 解耦 + 部分排列合并 + 纠正重试）、相关度质量门（各腿分数保留 + min_score 过滤）、引用溯源（含页码）
 - 平台：FastAPI（SSE 对话/审批同流，终态事件与状态原子落库）、审批原子认领（并发双审批不再双执行危险工具）、SQLAlchemy 异步仓储（轻量列迁移）、审计脱敏、评测框架、Prometheus 指标、Trace、TS/React 控制台（API key 默认 sessionStorage）、CLI
-- 测试：507 离线测试全绿，lint 全绿（覆盖率门槛 78；本机禁网口径 91.4%）；控制台另有 84 个 vitest 用例 + eslint；2026-11-29 真实 GLM 回归通过（见 P2 评测扩展子项）；2026-11-30 全库核对四批共 107 项缺陷全部修复（四批分别见末尾「全库核对」四节，每条附修复 hash）
+- 测试：540 用例（本机 539 通过 + 1 条 cross-encoder 真实推理缺权重自动跳过）全绿，lint 全绿（覆盖率门槛 78；本机禁网口径 91.4%）；控制台另有 89 个 vitest 用例 + eslint；2026-11-29 真实 GLM 回归通过（见 P2 评测扩展子项）；2026-11-30 全库核对四批共 107 项缺陷全部修复（四批分别见末尾「全库核对」四节，每条附修复 hash）
 
 ## P1 生产可用性
 
@@ -103,7 +103,7 @@
 - [x] Redis 二级缓存 —— 已完成：SemanticCache 两级（内存 LRU → RedisCacheBackend，命中回填内存层，不可达静默降级内存；双副本共享往返 + 故障降级测试）（d903914）
 - [x] OTel 导出实测 —— 已完成：OTelBridge 注入式 exporter + 回溯时间戳导出；runner 终态事件流→span 导出接线（内存 exporter 端到端测试；f94de19）。真实 collector 对接仅差配置 endpoint
 - [x] Qdrant / pgvector 向量库后端 —— 已完成：QdrantVectorStore（local/remote 双模式，接口与 SQLite 版对齐）+ build_vector_store 工厂按 vector_store.backend 切换（905d6f4）；pgvector 待需要时扩展 —— 后续 pgvector 实现与验证需 PostgreSQL 实例
-- [ ] Reranker 接入真实 cross-encoder 服务（当前为 LLM 清单式重排；离线无法验证，需 cross-encoder 模型服务）
+- [x] Reranker 接入真实 cross-encoder 服务 —— 已完成：`RerankSettings.provider=cross_encoder` 走本地 sentence-transformers `CrossEncoder`（默认 BAAI/bge-reranker-base 中英双语，新增 `rerank` extra；权重约 1.1GB 首次重排自动从 hf-mirror 下载到 data/models/reranker/），惰性加载 + 推理离载 + 失败回落融合序（60s 冷却防每次检索卡下载超时），`rerank_score` 与质量门/控制台打通；离线测试注入假模型、真实推理 skipif（dbf6208）。HTTP /v1/rerank 类服务如需接入：`_maybe_rerank` 已鸭子化（任何带 `async rerank(query, chunks)` 的对象均可），实现同协议重排器即可（dbf6208）
 - [x] 知识库文档更新去重策略 —— 已完成：同 kb+title 入库即更新（replace_existing 默认 True，False 恢复追加；全链路 CLI/API 透传）（aa45961）
 - [ ] 多模态：图片理解入口（图片作为会话附件）
 - [ ] 管理台：用户/Key 管理界面（当前靠环境变量配置）
