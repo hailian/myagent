@@ -69,7 +69,9 @@ def make_kernel(
         memory=memory,
         knowledge=knowledge,
         settings=settings,
-        container=_ContainerStub(settings),
+        # knowledge 同步进容器：knowledge_search 工具经 ctx.services 取服务，
+        # 内核测试要能同时覆盖自动召回块与工具两条路径
+        container=_ContainerStub(settings, knowledge=knowledge),
     )
     agent_registry = AgentRegistry()
     for spec in specs or []:

@@ -7,6 +7,12 @@
 
 ### Added
 
+#### 2026-12-07 引用溯源与防幻觉改进批（参照 Enterprise-RAG-System 的引用契约与接地检查设计）
+
+> 对照 `../Enterprise-RAG-System` 的 citations/hallucination_checker/context_builder 逐行读码后落地的改进批：借其「编号摘录契约 + 输出侧接地检查 + 阈值可配默认只告警」的思路，避开其「越界编号静默丢弃、整段式检查、三分类 NLI 直接 max(logits)」三个硬伤。核心：run 级证据台账统一编号 → 正文引用解析与句级归属 → 逐结论接地检查（词法层默认，NLI/LLM 可选）与弃答路径 → 评测断言 → 控制台角标。默认 `flag` 只记录不改写。
+
+- **证据台账（EvidencePool）——三套来源统一编号，引用随消息持久化**：`core/provenance.py` 新增 run 级 `EvidencePool`（挂在 `ToolContext.evidence`，runner 创建）：召回块（`loops.knowledge_block`）、`knowledge_search`、`web_search` 一律先登记再按台账编号渲染——原先三套来源各自从 [1] 编号（kb_qa 默认同时启用前两者，正文 [n] 无法判定指谁）；同一 chunk/URL 跨调用复用编号（kb 按 chunk_id、web 按 URL 去重，批内同键折叠）。工具引用不再是死数据：`run_tools`/`_execute_step` 读取 `ToolResult` 的引用回传 tool 消息与 `tool.result` 事件（原先全库无人读取——且 `ToolResult.ok(metadata={...})` 的写法把清单嵌套进 `metadata["metadata"]`，改为平铺 `citations=` kwargs）；工具输出经 `add_support` 登记为接地支撑文本。三个循环的 `LoopResult.citations` 统一取台账：PlanExecute 主回答不再恒空（原先初始化后从未 extend）、Supervisor 聚合不再出现多份 index=1（原先 dict 相等去重而各子代理独立编号）、无报告直答兜底的引用不再丢失（`_StubContext` 携带台账）。审批停车时 `run.citations` 随 update_run 落库、恢复时 `_tool_context` 按 `adopt` 接回原编号（原先停车 citations 恒空）。`Citation` 模型扩展 kind/cited/spans/support 与四个各腿分数字段（全带默认值，旧格式 dict 兼容）；`_finalize_success` 把引用写进最终 assistant 消息 metadata 随会话持久化——控制台刷新/重开会话后对话里的引用不再消失（原先 `Message.metadata["citations"]` 全库零写入点）。`format_hits` 随 web_search 重写移除（零调用方）。回归 11 条（`tests/test_provenance.py`：单元去重/接回/新旧 Citation 兼容 + 内核级 kb_qa 双通道同编号、跨调用不撞号、web 入台账、plan_execute/supervisor 引用、停车落库与恢复接回、引用随消息持久化）。
+
 #### 2026-12-07 检索/融合/重排改进批（参照 Enterprise-RAG-System 的混合检索与融合重排设计）
 
 > 对照 `../Enterprise-RAG-System` 的 route → 多路召回 → fuse → rerank 链路逐行读码后落地的改进批：本项目在中文分词、结构感知分块、BM25 并发安全、重排兜底上本就领先，本轮补齐融合参数可调、查询路由、重排候选池、cross-encoder 与相关度质量门五项差距。新增配置 `MYAGENT_RETRIEVAL__*`（fusion/rrf_k/权重/candidate_k/bm25_k1·b/router/min_score）与 `MYAGENT_RERANK__*` 扩展（provider/max_candidates/top_n/model 等），默认值全部等于历史硬编码值。

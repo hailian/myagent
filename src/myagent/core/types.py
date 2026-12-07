@@ -83,7 +83,12 @@ class ToolCall(BaseModel):
 
 
 class Citation(BaseModel):
-    """A source that supports part of an answer (RAG provenance)."""
+    """A source that supports part of an answer (RAG provenance).
+
+    扩展字段由证据台账（core/provenance.py::EvidencePool）产出：kind 区分 kb/web，
+    cited/spans/support 由正文引用解析回填，四个各腿分数沿用 RetrievedChunk。
+    全部带默认值——旧格式（缓存条目、持久化行）的 dict 仍可 model_validate。
+    """
 
     index: int
     document_id: str = ""
@@ -93,6 +98,14 @@ class Citation(BaseModel):
     chunk_id: str = ""
     score: float = 0.0
     snippet: str = ""
+    kind: str = "kb"  # kb | web
+    cited: bool = False
+    spans: list[list[int]] = Field(default_factory=list)
+    support: float | None = None
+    vector_score: float | None = None
+    lexical_score: float | None = None
+    fused_score: float | None = None
+    rerank_score: float | None = None
 
 
 class Message(BaseModel):

@@ -41,6 +41,7 @@ from ..agents.loops import (
 from ..agents.spec import AgentRegistry, AgentSpec
 from ..cache import NO_CONTEXT, conversation_context_key
 from ..events import AgentEvent, EventEmitter, EventType
+from ..provenance import EvidencePool
 from ..types import Message, Role, ToolCall, Usage, tool_message, user_message
 
 logger = logging.getLogger(__name__)
@@ -714,6 +715,10 @@ class AgentRunner:
                     agent=spec.name,
                     metadata={"cache": cached.metadata.get("layer", "exact"), **cached.metadata},
                 )
+                if cached.metadata.get("citations"):
+                    # 缓存条目 metadata 的 citations 显式落在消息上（**cached.metadata
+                    # 已带，此处仅在条目缺该键时兜底），刷新后引用可见
+                    answer.metadata.setdefault("citations", cached.metadata["citations"])
                 state.add(answer)
                 await self._persist_session(session, state)
                 run.status = RunStatus.COMPLETED
@@ -761,6 +766,8 @@ class AgentRunner:
                     # 恢复即全额重置 deadline，反复停车-批准可无限延长墙钟。
                     "wall_clock_left": max(0.0, (budget.deadline or 0.0) - time.monotonic()),
                 }
+                # 停车持久化当时的证据台账：恢复时 adopt 接回原编号（原停车 citations 恒空）
+                run.citations = ctx.evidence.citations()
                 # Persist *before* fanning out: the client may POST its decision the
                 # moment the event arrives, and the endpoint must already see the parked status.
                 await self.store.update_run(run)
@@ -968,6 +975,10 @@ class AgentRunner:
         run.status = RunStatus.COMPLETED
         run.output = final_content
         run.citations = result.citations
+        if result.citations:
+            # 引用随最终消息持久化：控制台刷新/重开会话后对话里的引用不再消失
+            # （原先 metadata.citations 全库零写入点，ChatView 历史读到的恒为空）
+            result.final.metadata["citations"] = result.citations
         run.handoffs = result.handoffs
         run.plan = result.plan
         run.routed_model = result.routed_model
@@ -1097,7 +1108,11 @@ class AgentRunner:
             principal=principal,
             scratchpad=session.scratchpad,
             services=self.services.container,  # AppServices: settings/knowledge/memory/workspace
+            evidence=EvidencePool(),  # run 级证据台账：循环与工具共用，编号 run 内唯一
         )
+        if run.citations:
+            # 审批恢复：接回停车前的台账（保留原编号，新来源接续编号）
+            ctx.evidence.adopt(run.citations)
         return ctx
 
     # ───────────────────────── approval ─────────────────────────
@@ -1328,6 +1343,8 @@ class AgentRunner:
                     # 恢复即全额重置 deadline，反复停车-批准可无限延长墙钟。
                     "wall_clock_left": max(0.0, (budget.deadline or 0.0) - time.monotonic()),
                 }
+                # 再次停车同样落台账（与 _execute_bound 停车分支同口径）
+                run.citations = ctx.evidence.citations()
                 # Persist *before* fanning out: the client may POST its decision the
                 # moment the event arrives, and the endpoint must already see the parked status.
                 await self.store.update_run(run)

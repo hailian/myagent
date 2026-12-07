@@ -106,6 +106,9 @@ class ToolContext(BaseModel):
     scratchpad: dict[str, Any] = Field(default_factory=dict)  # working memory shared with the agent
     approved: set[str] = Field(default_factory=set)  # tool_call ids approved by a human
     services: Any = None  # service container (knowledge base, memory, workspace...), set by the runtime
+    # run 级证据台账（core/provenance.py）：检索类工具先登记再按台账编号渲染，
+    # 循环最终引用直接取台账；直调（无 runner）为 None，工具就地新建局部台账
+    evidence: Any = None
 
     @property
     def subject(self) -> str:

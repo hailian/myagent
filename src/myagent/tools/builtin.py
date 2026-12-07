@@ -34,6 +34,7 @@ import httpx2
 from pydantic import BaseModel
 
 from .. import __version__
+from ..core.provenance import EvidencePool
 from ..core.tools.base import RiskLevel, ToolAnnotations, ToolContext, ToolResult, tool
 from ..utils import truncate_text
 
@@ -392,12 +393,6 @@ class StaticSearchBackend(SearchBackend):
         return [hit for hit in ranked if score(hit) > 0][:max_results]
 
 
-def format_hits(hits: list[SearchHit]) -> str:
-    if not hits:
-        return "No results found."
-    return "\n\n".join(f"[{i}] {hit.title}\n{hit.url}\n{hit.snippet}" for i, hit in enumerate(hits, 1))
-
-
 def web_search_tool(backend: SearchBackend | None) -> Any:
     @tool(
         risk_level=RiskLevel.READ,
@@ -405,12 +400,17 @@ def web_search_tool(backend: SearchBackend | None) -> Any:
         timeout_s=30,
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
     )
-    async def web_search(query: str, max_results: int = 5) -> ToolResult:
+    async def web_search(query: str, max_results: int = 5, ctx: ToolContext = None) -> ToolResult:  # type: ignore[assignment]
         """Search the web for up-to-date information. Returns titles, URLs and snippets."""
         if backend is None:
             return ToolResult.failed("web search is not available: no search backend is configured")
         hits = await backend.search(query, max(1, min(max_results, 10)))
-        return ToolResult.ok(format_hits(hits), data=[hit.model_dump() for hit in hits])
+        # 登记进证据台账（kind=web）：编号与 KB 来源共用一个序列，引用随结果回传
+        pool = getattr(ctx, "evidence", None) or EvidencePool()
+        sources = pool.register(hits, kind="web", tool="web_search")
+        rendered = "\n\n".join(f"[{s.index}] {s.title}\n{s.source}\n{s.snippet}" for s in sources)
+        # 携带本次调用返回的来源快照；run 级全量引用由 runner 从台账收集
+        return ToolResult.ok(rendered, data=[hit.model_dump() for hit in hits], citations=[pool.citation(s) for s in sources])
 
     return web_search
 
@@ -564,26 +564,23 @@ async def knowledge_search(query: str, k: int = 5, ctx: ToolContext = None) -> T
     results = await knowledge.search(query, principal=ctx.principal, top_k=max(1, min(k, 10)))
     if not results:
         return ToolResult.ok("No relevant documents found in the knowledge base.", data={"results": []})
+    # 先登记进 run 级证据台账再渲染：编号与自动召回块 / web_search 共用一个序列
+    # （原先每次调用都从 [1] 起，同一 run 里多套 [1] 让正文标记无法判定指谁）
+    pool = getattr(ctx, "evidence", None) or EvidencePool()
+    sources = pool.register(results, kind="kb", tool="knowledge_search")
     ctx.scratchpad.setdefault("citations", {})
     lines = []
-    for index, hit in enumerate(results, 1):
-        body = getattr(hit, "text", None) or getattr(hit, "content", "")
-        citation = {
-            "index": index,
-            "document_id": hit.document_id,
-            "title": hit.title,
-            "source": hit.source,
-            "page": hit.page,
-            "chunk_id": hit.chunk_id,
-            "score": round(hit.score, 4),
-            "snippet": body[:200],
-        }
-        ctx.scratchpad["citations"][str(index)] = citation
-        lines.append(f"[{index}] ({hit.title}{f' p.{hit.page}' if hit.page else ''})\n{body}")
+    for source in sources:
+        page = f" p.{source.page}" if source.page else ""
+        ctx.scratchpad["citations"][str(source.index)] = pool.citation(source)
+        lines.append(f"[{source.index}] ({source.title}{page})\n{source.text}")
     return ToolResult.ok(
         "\n\n".join(lines),
         data={"results": [hit.to_dict() for hit in results]},
-        metadata={"citations": list(ctx.scratchpad["citations"].values())},
+        # 注意：ok() 的 **kwargs 直接进 metadata——传 citations=（平铺）而非
+        # metadata={...}（会嵌套成 metadata["metadata"]，旧实现正是因此对不上消费方）。
+        # 携带本次调用返回的来源快照；run 级全量引用由 runner 从台账收集
+        citations=[pool.citation(s) for s in sources],
     )
 
 

@@ -28,6 +28,7 @@ from ...utils import estimate_tokens, extract_json, truncate_text
 from ..events import EventEmitter, EventType
 from ..llm.base import BaseLLM, ChatParams
 from ..llm.router import RouteHint
+from ..provenance import EvidencePool
 from ..types import Message, Role, ToolCall, Usage, tool_message, user_message
 from .spec import PLAN_PROMPT, REPLAN_PROMPT, AgentSpec
 
@@ -263,19 +264,26 @@ class BaseLoop:
             if isinstance(outcome, BaseException):
                 raise outcome  # CancelledError 等控制流原样上抛
             result, latency_ms = outcome
-            state.add(tool_message(call.id, result.output, name=call.name, latency_ms=latency_ms, success=result.success))
-            await self.events.emit(
-                EventType.TOOL_RESULT,
-                {
-                    "tool": call.name,
-                    "tool_call_id": call.id,
-                    "success": result.success,
-                    "output": truncate_text(result.output, 2000),
-                    "artifacts": [a.model_dump() for a in result.artifacts],
-                    "latency_ms": round(latency_ms, 1),
-                },
-                agent=agent_name or self.spec.name,
-            )
+            msg = tool_message(call.id, result.output, name=call.name, latency_ms=latency_ms, success=result.success)
+            if result.metadata.get("citations"):
+                # 工具引用不再是死数据：检索类工具登记台账后把引用清单回传，
+                # 随 tool 消息落历史（原先 run_tools 从不读 ToolResult.metadata）
+                msg.metadata["citations"] = result.metadata["citations"]
+            state.add(msg)
+            pool = getattr(ctx, "evidence", None)
+            if pool is not None and result.success:
+                pool.add_support(call.name, result.output)  # 工具输出作为接地支撑文本
+            event_data: dict[str, Any] = {
+                "tool": call.name,
+                "tool_call_id": call.id,
+                "success": result.success,
+                "output": truncate_text(result.output, 2000),
+                "artifacts": [a.model_dump() for a in result.artifacts],
+                "latency_ms": round(latency_ms, 1),
+            }
+            if result.metadata.get("citations"):
+                event_data["citations"] = result.metadata["citations"]
+            await self.events.emit(EventType.TOOL_RESULT, event_data, agent=agent_name or self.spec.name)
         if approval is not None:
             raise approval
 
@@ -307,24 +315,15 @@ class BaseLoop:
             return "", []
         if not hits:
             return "", []
-        lines = ["以下是与当前问题相关的知识库资料（回答时引用来源编号 [n]）："]
-        citations = []
-        for index, hit in enumerate(hits, 1):
-            body = getattr(hit, "text", None) or getattr(hit, "content", "")
-            lines.append(f"[{index}] {hit.title}" + (f"（第 {hit.page} 页）" if hit.page else "") + f"\n{body}")
-            citations.append(
-                {
-                    "index": index,
-                    "document_id": hit.document_id,
-                    "title": hit.title,
-                    "source": hit.source,
-                    "page": hit.page,
-                    "chunk_id": hit.chunk_id,
-                    "score": round(hit.score, 4),
-                    "snippet": body[:200],
-                }
-            )
-        await self.events.emit(EventType.RETRIEVAL, {"query": query, "hits": len(hits), "citations": citations})
+        # 登记进 run 级证据台账再渲染：与 knowledge_search / web_search 共用一套编号
+        # （原先召回块自己从 [1] 编号，kb_qa 同时启用工具时正文 [n] 无法判定指谁）
+        pool = getattr(ctx, "evidence", None) or EvidencePool()
+        sources = pool.register(hits, kind="kb")
+        lines = ["以下是与当前问题相关的知识库资料（回答时引用来源编号 [n]）：", pool.render(sources)]
+        citations = pool.citations()
+        await self.events.emit(
+            EventType.RETRIEVAL, {"query": query, "hits": len(hits), "citations": [pool.citation(s) for s in sources]}
+        )
         return "\n\n".join(lines), citations
 
 
@@ -340,14 +339,13 @@ class ReActLoop(BaseLoop):
         subject: str = "anonymous",
     ) -> LoopResult:
         tool_schemas = self.services.registry.to_openai(ctx.principal, self.spec.tools)
-        citations: list[dict[str, Any]] = []
+        pool = getattr(ctx, "evidence", None) or EvidencePool()
         routed: str | None = None
         last_user = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
         # 记忆/知识召回每 run 一次（全库核对一 高-1：原在 while 内每步重复——每步多一次
         # 嵌入检索与知识检索（可能含 LLM 重排），citations 也被逐步重复追加成 N 份）
         memory = await self.memory_block(subject, last_user)
-        knowledge, found = await self.knowledge_block(last_user, ctx)
-        citations.extend(found)
+        knowledge, _ = await self.knowledge_block(last_user, ctx)
         summary_cache: tuple[tuple[str, ...], str] | None = None  # (被压缩消息 id, 摘要)——见中-14
         while True:
             budget.check()
@@ -376,12 +374,14 @@ class ReActLoop(BaseLoop):
                     {
                         "content": message.content,
                         "reasoning": message.reasoning,
-                        "citations": citations,
+                        "citations": pool.citations(),
                         "steps": budget.steps,
                         "usage": message.metadata.get("usage").model_dump() if message.metadata.get("usage") else None,
                     },
                 )
-                return LoopResult(final=message, usage=budget.usage, budget=budget, citations=citations, routed_model=routed)
+                return LoopResult(
+                    final=message, usage=budget.usage, budget=budget, citations=pool.citations(), routed_model=routed
+                )
             await self.run_tools(message.tool_calls, ctx, budget, state=state)
 
     def _system_messages(self, subject: str) -> list[Message]:
@@ -417,7 +417,7 @@ class PlanExecuteLoop(BaseLoop):
         # 已批准的退款以新 call id 再次要求审批（二次停车）。
         saved = state.scratchpad.get("plan_execute") if isinstance(state.scratchpad, dict) else None
         resumed = isinstance(saved, dict) and bool(saved.get("plan"))
-        citations: list[dict[str, Any]] = []
+        pool = getattr(ctx, "evidence", None) or EvidencePool()
         handoffs: list[dict[str, Any]] = []
         progress: list[dict[str, Any]] = []
         if resumed:
@@ -510,8 +510,10 @@ class PlanExecuteLoop(BaseLoop):
         # 误入"恢复"分支直接跳过计划。
         if isinstance(state.scratchpad, dict):
             state.scratchpad.pop("plan_execute", None)
-        final = await self._synthesize(state, ctx, budget, progress, citations, subject)
-        return LoopResult(final=final, usage=budget.usage, budget=budget, citations=citations, plan=progress, handoffs=handoffs)
+        final = await self._synthesize(state, ctx, budget, progress, pool.citations(), subject)
+        return LoopResult(
+            final=final, usage=budget.usage, budget=budget, citations=pool.citations(), plan=progress, handoffs=handoffs
+        )
 
     @staticmethod
     def _save_plan_state(
@@ -623,6 +625,11 @@ class PlanExecuteLoop(BaseLoop):
                 result = await self.services.registry.invoke(call, ctx=ctx)
                 budget.tool_calls += 1
                 tool_msg = tool_message(call.id, result.output, name=call.name, success=result.success)
+                if result.metadata.get("citations"):
+                    tool_msg.metadata["citations"] = result.metadata["citations"]
+                pool = getattr(ctx, "evidence", None)
+                if pool is not None and result.success:
+                    pool.add_support(call.name, result.output)
                 messages.append(tool_msg)
                 state.messages.append(tool_msg)
                 await self.events.emit(
@@ -715,13 +722,15 @@ class SupervisorLoop(BaseLoop):
 
     async def run(self, state: ConversationState, ctx: Any, budget: LoopBudget, *, subject: str = "anonymous") -> LoopResult:
         goal = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
-        citations: list[dict[str, Any]] = []
+        # 共享证据台账：子代理与主循环用同一 ctx，各自登记的来源全局编号唯一
+        # （原先各子代理独立从 1 编号、聚合用 dict 相等去重，多份 index=1 并存）
+        pool = getattr(ctx, "evidence", None) or EvidencePool()
         reports: list[dict[str, Any]] = []
         handoffs: list[dict[str, Any]] = []
         start_round = 0
         # 审批恢复（全库核对二 高-5）：已完成报告从 scratchpad 接回，在途子代理从其
-        # 转写续跑——原实现整个编排从头重跑：已完成 handoff 重复派发、已批准的
-        # 危险工具以新 call id 二次请求审批。
+        # 转写续跑——原实现整个编排从头重跑：重新派发、已批准的
+        # 危险工具以新 call id 再次请求审批。
         saved = state.scratchpad.get("supervisor") if isinstance(state.scratchpad, dict) else None
         if isinstance(saved, dict):
             reports = list(saved.get("reports", []))
@@ -732,7 +741,6 @@ class SupervisorLoop(BaseLoop):
                 report = await self._resume_inflight(saved, inflight, state, ctx, budget, subject=subject)
                 if report is not None:
                     reports.append(report)
-                    citations.extend(c for c in report["citations"] if c not in citations)
                 for sibling in inflight.get("fanout_siblings") or []:
                     reports.append({
                         "agent": sibling,
@@ -745,8 +753,10 @@ class SupervisorLoop(BaseLoop):
                     # fan-out 是终止性派发：在途子代理续跑完成后直接进入整合。
                     if isinstance(state.scratchpad, dict):
                         state.scratchpad.pop("supervisor", None)
-                    final = await self._integrate(state, budget, reports, citations, subject)
-                    return LoopResult(final=final, usage=budget.usage, budget=budget, citations=citations, handoffs=handoffs)
+                    final = await self._integrate(state, budget, reports, pool, subject)
+                    return LoopResult(
+                        final=final, usage=budget.usage, budget=budget, citations=pool.citations(), handoffs=handoffs
+                    )
         for round_no in range(start_round, self.max_handoffs):
             budget.check()
             decision = await self._decide(goal, reports, budget)
@@ -754,7 +764,7 @@ class SupervisorLoop(BaseLoop):
                 break
             fanout = decision.get("fanout")
             if isinstance(fanout, list) and fanout:
-                batch_reports, batch_citations, batch_handoffs = await self._run_fanout(
+                batch_reports, batch_handoffs = await self._run_fanout(
                     fanout,
                     state,
                     ctx,
@@ -766,7 +776,6 @@ class SupervisorLoop(BaseLoop):
                 )
                 reports.extend(batch_reports)
                 handoffs.extend(batch_handoffs)
-                citations.extend(c for c in batch_citations if c not in citations)
                 break  # fan-out 是终止性派发：全部报告就地进入整合
             name = str(decision.get("agent", ""))
             sub_spec = self.subagents.get(name)
@@ -798,15 +807,14 @@ class SupervisorLoop(BaseLoop):
                     next_round=round_no + 1,
                 )
                 raise
-            citations.extend(c for c in sub_result.citations if c not in citations)
             reports.append({"agent": name, "report": sub_result.final.content, "citations": sub_result.citations})
             state.rolling_summary = sub_state.rolling_summary or state.rolling_summary
             self._save_supervisor_state(state, reports=reports, handoffs=handoffs, inflight=None, next_round=round_no + 1)
         # 编排完成：清掉恢复快照，防同会话下一次 supervisor run 误入恢复分支。
         if isinstance(state.scratchpad, dict):
             state.scratchpad.pop("supervisor", None)
-        final = await self._integrate(state, budget, reports, citations, subject)
-        return LoopResult(final=final, usage=budget.usage, budget=budget, citations=citations, handoffs=handoffs)
+        final = await self._integrate(state, budget, reports, pool, subject)
+        return LoopResult(final=final, usage=budget.usage, budget=budget, citations=pool.citations(), handoffs=handoffs)
 
     @staticmethod
     def _save_supervisor_state(
@@ -890,11 +898,12 @@ class SupervisorLoop(BaseLoop):
         round_no: int,
         reports: list[dict[str, Any]],
         prior_handoffs: list[dict[str, Any]],
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """并发执行一批子代理；单个失败降级为错误报告，不拖垮整批。
 
         `reports`/`prior_handoffs` 是前几轮累积的编排进度（中-7）：停车快照必须
         携带它们，否则恢复后的整合在缺失关键专家输入下作答、handoff 记录丢失。
+        来源引用由共享台账（pool）自动收集，不再经返回值聚合。
         """
         assignments: list[tuple[str, AgentSpec, str]] = []
         for item in fanout[: self.max_parallel]:
@@ -998,10 +1007,7 @@ class SupervisorLoop(BaseLoop):
                     )
             raise first_failure
         batch_reports = list(results)
-        batch_citations: list[dict[str, Any]] = []
-        for report in batch_reports:
-            batch_citations.extend(c for c in report["citations"] if c not in batch_citations)
-        return batch_reports, batch_citations, handoffs
+        return batch_reports, handoffs
 
     @staticmethod
     def _instructed_messages(messages: list[Message], instruction: str) -> list[Message]:
@@ -1073,14 +1079,15 @@ class SupervisorLoop(BaseLoop):
         state: ConversationState,
         budget: LoopBudget,
         reports: list[dict[str, Any]],
-        citations: list[dict[str, Any]],
+        pool: EvidencePool,
         subject: str,
     ) -> Message:
         budget.check()  # 整合前先查预算（全库核对五 中-6）：预算耗尽不得再调模型
         if not reports:
             # Nothing delegated: answer directly with a react turn.
             fallback = ReActLoop(self.services, self.spec, self.events)
-            return (await fallback.run(state, _StubContext(), budget, subject=subject)).final
+            # 台账传给兜底循环：直答路径的引用不丢（原先只返回 .final，citations 恒空）
+            return (await fallback.run(state, _StubContext(pool), budget, subject=subject)).final
         digest = "\n\n".join(f"【{r['agent']}】{r['report']}" for r in reports)
         messages, _cb, _s, _ids = await self.services.context_builder.build(
             system=[
@@ -1101,13 +1108,16 @@ class SupervisorLoop(BaseLoop):
         state.add(message)
         await self.events.emit(
             EventType.MESSAGE_COMPLETED,
-            {"content": message.content, "citations": citations, "handoffs": [r["agent"] for r in reports]},
+            {"content": message.content, "citations": pool.citations(), "handoffs": [r["agent"] for r in reports]},
         )
         return message
 
 
 class _StubContext:
     """Placeholder tool context when the supervisor answers without delegation."""
+
+    def __init__(self, evidence: Any = None) -> None:
+        self.evidence = evidence  # 与主管共享证据台账（直答路径引用不丢）
 
     principal = None
     approved: set[str] = set()
