@@ -309,3 +309,116 @@ async def test_parking_persists_citations_and_resume_adopts_pool(settings):
     assert [c["index"] for c in run.citations] == [1], "恢复后台账必须接回原编号"
     final = [m for m in (await runner.get_session(session.id)).messages if m.role.value == "assistant"][-1]
     assert final.metadata.get("citations"), "恢复路径的最终消息同样要携带引用"
+
+
+# ───────────────────────── 正文引用解析（提交 2） ─────────────────────────
+
+from myagent.core.provenance import find_markers, resolve_citations  # noqa: E402
+
+
+def test_find_markers_basic_ranges_and_fullwidth():
+    text = "根据 [1] 与 [2, 3]；另有 [1-3]。全角 [４，５]。"
+    assert [m.index for m in find_markers(text)] == [1, 2, 3, 1, 2, 3, 4, 5]
+
+
+def test_find_markers_skips_links_and_code_regions():
+    text = "参见 [1](https://example.com) 与 `arr[0]`，以及：\n```py\nv[2]\n```\n正文里的 [2] 算数。"
+    assert [m.index for m in find_markers(text)] == [2]
+
+
+def test_resolve_citations_marks_pool_and_collects_invalid():
+    pool = EvidencePool()
+    pool.register([_hit(), _hit(document_id="d2", chunk_id="c2", title="保修政策")], kind="kb")
+    resolution = resolve_citations("退货期 7 天 [1]。保修另说 [7]", pool)
+    assert resolution.cited_indexes == [1]
+    assert resolution.invalid_markers == [7]
+    assert pool.get(1).cited is True and pool.get(1).spans
+    assert pool.get(2).cited is False  # 检索到但未被正文引用
+
+
+def test_resolve_citations_sentence_attribution():
+    pool = EvidencePool()
+    pool.register([_hit()], kind="kb")
+    text = "第一句有标记 [1]。第二句没有。\n第二段整段提到 [1] 的内容"
+    resolve_citations(text, pool)
+    spans = pool.get(1).spans
+    assert spans[0] == [0, 11], f"句末标记归属该句：{spans}"
+    assert spans[1][0] == text.index("第二段"), "段内标记归属所在句（换行即边界）"
+
+
+def test_resolve_citations_trailing_sources_block_attributes_whole_text():
+    pool = EvidencePool()
+    pool.register([_hit()], kind="kb")
+    text = "结论一。结论二。\n\n来源：[1]"
+    resolution = resolve_citations(text, pool)
+    assert resolution.inline is False
+    assert pool.get(1).spans == [[0, len(text)]], "文末来源行：归属全文"
+
+
+async def test_finalize_resolves_citations_and_emits_grounding_event(settings):
+    spec = AgentSpec(name="kb_qa", mode="react", use_memory=False, use_knowledge=True, max_steps=3)
+    runner, llm = make_kernel(
+        [turn(content="根据 [1]，签收后 7 天内可无理由退货。")],
+        settings,
+        specs=[spec],
+        knowledge=_KB(_hit()),
+    )
+    session = await runner.create_session("alice", "kb_qa")
+    run = await runner.start_run(session.id, "退货政策是什么", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    assert run.citations[0]["cited"] is True and run.citations[0]["spans"], "cited/spans 必须被解析回填"
+    grounding = [e for e in run.events if e.type == "grounding.checked"]
+    assert grounding and grounding[0].data["cited_indexes"] == [1] and grounding[0].data["invalid_markers"] == []
+    final = [m for m in (await runner.get_session(session.id)).messages if m.role.value == "assistant"][-1]
+    assert final.metadata["citations"][0]["cited"] is True, "持久化消息携带解析后的引用"
+
+
+async def test_finalize_reports_invalid_markers(settings):
+    spec = AgentSpec(name="kb_qa", mode="react", use_memory=False, use_knowledge=True, max_steps=3)
+    runner, llm = make_kernel(
+        [turn(content="根据 [3]，签收后 7 天内可无理由退货。")],
+        settings,
+        specs=[spec],
+        knowledge=_KB(_hit()),
+    )
+    session = await runner.create_session("alice", "kb_qa")
+    run = await runner.start_run(session.id, "退货政策是什么", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    grounding = [e for e in run.events if e.type == "grounding.checked"]
+    assert grounding and grounding[0].data["invalid_markers"] == [3], "越界编号必须可见（参照实现静默丢弃）"
+    assert run.citations[0]["cited"] is False
+
+
+async def test_cache_hit_replays_resolved_citations_and_reemits_event(settings):
+    from myagent.core.cache import SemanticCache
+
+    class KB:
+        async def search(self, query, principal=None, top_k=5):
+            return [
+                SimpleNamespace(
+                    text="退货需在 7 天内申请", title="售后手册", page=1,
+                    document_id="doc1", source="手册.pdf", chunk_id="c1", score=0.9,
+                )
+            ]
+
+    cache = SemanticCache()  # 无 embedder：纯精确缓存
+    spec = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库问答", use_memory=False, use_knowledge=True, max_steps=3)
+    runner, llm = make_kernel(
+        [
+            turn(content="根据 [1]，退货需在 7 天内申请。"),
+            turn(content="unused"),
+        ],
+        settings,
+        specs=[spec],
+        knowledge=KB(),
+    )
+    runner.services.container.cache = cache
+    s1 = await runner.create_session("alice", "kb_qa")
+    r1 = await runner.start_run(s1.id, "退货政策是什么？", wait=True)
+    assert r1.citations[0]["cited"] is True
+    s2 = await runner.create_session("alice", "kb_qa")
+    r2 = await runner.start_run(s2.id, "退货政策是什么？", wait=True)
+    assert r2.usage.get("cache_hit") is True
+    assert r2.citations and r2.citations[0]["cited"] is True, "缓存回放的引用带写入时的归属"
+    grounding = [e for e in r2.events if e.type == "grounding.checked"]
+    assert grounding and grounding[0].data.get("cached") is True and grounding[0].data["cited_indexes"] == [1]

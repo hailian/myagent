@@ -220,6 +220,7 @@ class DatabaseStore(SessionStore):
                     EventType.MESSAGE_COMPLETED.value,
                     EventType.REASONING_DELTA.value,
                     EventType.RUN_COMPLETED.value,
+                    EventType.GROUNDING_CHECKED.value,
                 ):
                     # message.* 与 run.completed 事件按同一口径对自由文本做 PII 脱敏
                     # （全库核对三 中-7）：输出护栏的 block 改写只发生在 run.output/
@@ -227,7 +228,9 @@ class DatabaseStore(SessionStore):
                     # 持久化——手机号/卡号等 PII 原样落 run_events 并经重放端点可见。
                     # 已知边界：delta 逐帧脱敏对跨 chunk 切开的 PII 不可靠（流式
                     # 通道本身同理），权威口径始终是 run.output。
-                    data = dict(data)
+                    # grounding.checked 载荷含结论原文（答案句子与引用片段），整包
+                    # 递归脱敏（citations/claims 里的自由文本同一口径）
+                    data = _redact_pii_in(dict(data))
                     for field in ("text", "content", "reasoning", "output"):
                         value = data.get(field)
                         if isinstance(value, str) and value:

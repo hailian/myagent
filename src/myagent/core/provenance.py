@@ -7,10 +7,15 @@
 台账把一个 run 内所有可引用来源统一编号（同一 chunk/URL 复用编号），检索类工具先
 登记再渲染，循环最终引用直接取台账；审批停车时随 run.citations 持久化，恢复时
 ``adopt`` 按原编号接回。并行 fan-out 下 ``register`` 是无 await 的同步段，编号不会相撞。
+
+正文解析（find_markers / resolve_citations）：从回答文本里识别 `[n]` 引用标记，
+回填台账条目的 cited 与句级 spans（被支撑结论的原文区间），台账外的编号进
+invalid_markers。运行期（runner 收口）与评测器（evals/metrics.py）共用同一正则。
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +23,152 @@ from ..utils import truncate_text
 
 SUPPORT_TEXT_LIMIT = 8_000  # 单条工具输出作为支撑文本的长度上限
 MAX_SUPPORT_TEXTS = 20  # 支撑文本条数上限（超出丢最旧）
+
+# ───────────────────────── 正文引用标记解析 ─────────────────────────
+
+# [1] / [1, 2] / [1，2] / [1-3]；范围展开为逐个编号
+CITATION_RE = re.compile(r"\[(\d+(?:\s*[,，]\s*\d+|\s*-\s*\d+)*)\]")
+_FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.S)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+# 全角 → 半角（逐字符替换，长度不变——扫描位置与原文偏移一一对应）
+_FULLWIDTH_MAP = {ord(char) + 0xFEE0: ord(char) for char in "0123456789"}
+_FULLWIDTH_MAP[0xFF0C] = ord(",")  # ，→ ,
+
+# 句末终止符（中英文句号/问号/叹号/分号 + 换行）
+_SENTENCE_END_RE = re.compile(r"[。！？；;.!?\n]")
+
+
+@dataclass
+class Marker:
+    """One inline citation marker occurrence in the answer text."""
+
+    index: int  # 展开后的单个编号（[1-3] 产出 3 个 Marker）
+    start: int  # 整个括号分组在原文中的起点
+    end: int
+
+
+@dataclass
+class Resolution:
+    """resolve_citations 的结果：被引编号、越界编号与逐标记位置。"""
+
+    markers: list[Marker] = field(default_factory=list)
+    cited_indexes: list[int] = field(default_factory=list)  # 首次出现序
+    invalid_markers: list[int] = field(default_factory=list)  # 台账中没有的编号
+    inline: bool = True  # False = 正文无行内标记，标记只出现在文末「来源：」行
+
+
+def _masked_text(text: str) -> str:
+    """归一化全角并遮蔽代码区（围栏块/行内代码逐字符替换为空格，长度不变）。"""
+    normalized = text.translate(_FULLWIDTH_MAP)
+    masked = _FENCE_RE.sub(lambda m: " " * len(m.group()), normalized)
+    masked = _INLINE_CODE_RE.sub(lambda m: " " * len(m.group()), masked)
+    return masked
+
+
+def _expand_marker_numbers(group: str) -> list[int]:
+    numbers: list[int] = []
+    for part in re.split(r"[,，]", group):
+        part = part.strip()
+        if "-" in part:
+            left, _, right = part.partition("-")
+            try:
+                low, high = int(left), int(right)
+            except ValueError:
+                continue
+            if 0 < low <= high <= 999:
+                numbers.extend(range(low, high + 1))
+            continue
+        if part.isdigit():
+            number = int(part)
+            if 0 < number <= 9999:
+                numbers.append(number)
+    return numbers
+
+
+def find_markers(answer: str) -> list[Marker]:
+    """识别回答文本中的引用标记（跳过 markdown 链接 `[1](url)` 与代码区）。"""
+    masked = _masked_text(answer)
+    markers: list[Marker] = []
+    for match in CITATION_RE.finditer(masked):
+        tail = masked[match.end() : match.end() + 1]
+        if tail == "(":  # markdown 链接，不是引用
+            continue
+        for number in _expand_marker_numbers(match.group(1)):
+            markers.append(Marker(index=number, start=match.start(), end=match.end()))
+    return markers
+
+
+def _sentence_span(text: str, position: int) -> tuple[int, int]:
+    """包含 position 的句子区间（按句末终止符切分；终止符本身归前一句）。"""
+    start = 0
+    for match in _SENTENCE_END_RE.finditer(text, 0, position):
+        start = match.end()
+    end_match = _SENTENCE_END_RE.search(text, position)
+    end = end_match.end() if end_match else len(text)
+    return start, end
+
+
+def _paragraph_span(text: str, position: int) -> tuple[int, int]:
+    start = text.rfind("\n", 0, position) + 1
+    end = text.find("\n", position)
+    return start, len(text) if end < 0 else end
+
+
+def _trailing_sources_block(text: str, markers: list[Marker]) -> bool:
+    """正文无行内标记、标记只出现在末尾「来源/参考」行——attribution 退化为全文。"""
+    if not markers:
+        return False
+    first_inline = next((m for m in markers if not _line_is_source_label(text, m.start)), None)
+    return first_inline is None
+
+
+def _line_is_source_label(text: str, position: int) -> bool:
+    line_start = text.rfind("\n", 0, position) + 1
+    line = text[line_start : text.find("\n", line_start) if text.find("\n", line_start) >= 0 else len(text)]
+    stripped = line.strip()
+    head = stripped[:12]
+    return stripped.startswith(("来源", "参考", "依据", "Sources", "References")) or head.rstrip("：:").strip() in (
+        "来源",
+        "参考",
+        "依据",
+    )
+
+
+def resolve_citations(answer: str, pool: EvidencePool) -> Resolution:
+    """解析正文标记并回填台账：cited 与句级 spans（被支撑结论的原文区间）。
+
+    归属三级：标记所在句（含紧随句末标点的标记）；同段落无行内标记时归该段；
+    只有文末「来源：[n]」行时归全文。
+    """
+    resolution = Resolution()
+    raw_markers = find_markers(answer)
+    if not raw_markers:
+        return resolution
+    whole_text_span = (0, len(answer))
+    if _trailing_sources_block(answer, raw_markers):
+        resolution.inline = False
+    for marker in raw_markers:
+        source = pool.get(marker.index)
+        if source is None:
+            if marker.index not in resolution.invalid_markers:
+                resolution.invalid_markers.append(marker.index)
+            continue
+        if marker.index not in resolution.cited_indexes:
+            resolution.cited_indexes.append(marker.index)
+        resolution.markers.append(marker)
+        source.cited = True
+        if resolution.inline:
+            span = _sentence_span(answer, marker.end)
+            if span[0] == span[1]:  # 空句（标记前无正文）：退回段落
+                span = _paragraph_span(answer, marker.start)
+            if span[0] == span[1]:
+                span = whole_text_span
+        else:
+            span = whole_text_span  # 文末来源行：全文归属
+        if list(span) not in source.spans:
+            source.spans.append(list(span))
+    return resolution
+
 
 
 @dataclass
@@ -218,4 +369,4 @@ class EvidencePool:
         return "\n\n".join(lines)
 
 
-__all__ = ["EvidencePool", "Source"]
+__all__ = ["EvidencePool", "Marker", "Resolution", "Source", "CITATION_RE", "find_markers", "resolve_citations"]

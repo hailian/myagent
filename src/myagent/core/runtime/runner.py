@@ -41,7 +41,7 @@ from ..agents.loops import (
 from ..agents.spec import AgentRegistry, AgentSpec
 from ..cache import NO_CONTEXT, conversation_context_key
 from ..events import AgentEvent, EventEmitter, EventType
-from ..provenance import EvidencePool
+from ..provenance import EvidencePool, resolve_citations
 from ..types import Message, Role, ToolCall, Usage, tool_message, user_message
 
 logger = logging.getLogger(__name__)
@@ -739,10 +739,20 @@ class AgentRunner:
                 await loop.events.emit(
                     EventType.MESSAGE_COMPLETED, {"content": answer.content, "citations": citations, "cached": True}
                 )
+                cached_staged = loop.events.stage(
+                    EventType.GROUNDING_CHECKED,
+                    {
+                        # 命中回放写入时的解析结果（cited/spans 已随条目缓存），不重新检查
+                        "citations": citations,
+                        "cited_indexes": [c.get("index") for c in citations if isinstance(c, dict) and c.get("cited")],
+                        "invalid_markers": [],
+                        "cached": True,
+                    },
+                )
                 staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage, "cached": True})
                 run.events = self._collect_events(run, loop)
                 await self.store.update_run(run)
-                await loop.events.flush(staged)
+                await loop.events.flush(cached_staged, staged)
                 self._drop_principal(run.id)
                 return
             with bind(run_id=run.id, session_id=session.id, user_id=subject, agent=spec.name):
@@ -837,6 +847,7 @@ class AgentRunner:
                 content=content,
                 extract_memory=extract_memory,
                 cache_context=cache_context,
+                evidence=ctx.evidence,
             )
         except asyncio.CancelledError:
             # 收尾窗口被取消（全库核对二 中-10）：不兜底则 run 永远停在 running、
@@ -957,6 +968,7 @@ class AgentRunner:
         content: str,
         extract_memory: bool = True,
         cache_context: str = NO_CONTEXT,
+        evidence: Any | None = None,
     ) -> None:
         """两个执行路径（首轮/审批恢复）共用的成功收尾：输出护栏、终态持久化、
         记忆抽取、应答缓存、OTel 导出——恢复分支此前缺后四者（todo 恢复分支对齐）。"""
@@ -974,11 +986,15 @@ class AgentRunner:
             result.final.content = final_content
         run.status = RunStatus.COMPLETED
         run.output = final_content
-        run.citations = result.citations
-        if result.citations:
+        # 正文引用解析：回填台账条目的 cited/spans，台账外编号进 invalid_markers
+        # （在输出护栏之后、终态落库之前执行；MESSAGE_COMPLETED 在循环内已先行发出，
+        # 无法回填，故另发 grounding.checked 事件承载解析结果）
+        resolution = resolve_citations(final_content, evidence) if (evidence is not None and final_content) else None
+        run.citations = evidence.citations() if resolution is not None else result.citations
+        if run.citations:
             # 引用随最终消息持久化：控制台刷新/重开会话后对话里的引用不再消失
             # （原先 metadata.citations 全库零写入点，ChatView 历史读到的恒为空）
-            result.final.metadata["citations"] = result.citations
+            result.final.metadata["citations"] = run.citations
         run.handoffs = result.handoffs
         run.plan = result.plan
         run.routed_model = result.routed_model
@@ -998,10 +1014,22 @@ class AgentRunner:
         # 丢失；改成"emit 后再落库"又会让客户端在落库前收到终态帧。stage →
         # update_run → flush 让"轮询看到终态即事件完整"与"收到终态帧即状态可见"
         # 两个契约同时成立。
+        grounding_staged = None
+        if run.citations or resolution is not None:
+            grounding_staged = loop.events.stage(
+                EventType.GROUNDING_CHECKED,
+                {
+                    "citations": run.citations,
+                    "cited_indexes": list(resolution.cited_indexes) if resolution is not None else [],
+                    "invalid_markers": sorted(set(resolution.invalid_markers)) if resolution is not None else [],
+                },
+            )
         staged = loop.events.stage(EventType.RUN_COMPLETED, {"output": run.output, "usage": run.usage})
         run.events = self._collect_events(run, loop)
         await self.store.update_run(run)
         try:
+            if grounding_staged is not None:
+                await loop.events.flush(grounding_staged)
             await loop.events.flush(staged)
         except asyncio.CancelledError:
             # 交付中断：状态此刻已落库为 completed（update_run 先于 flush）——按已交付
@@ -1036,11 +1064,12 @@ class AgentRunner:
                         spec.name,
                         content,
                         final_content,
-                        # 引用随条目缓存（全库核对六 中-9）：命中路径回放，不再恒空
+                        # 引用随条目缓存（全库核对六 中-9）：命中路径回放，不再恒空；
+                        # 取解析后的 run.citations（含 cited/spans），命中回放即带归属
                         metadata={
                             "agent": spec.name,
                             "layer": "exact",
-                            **({"citations": result.citations} if result.citations else {}),
+                            **({"citations": run.citations} if run.citations else {}),
                         },
                         subject=subject,
                         context=cache_context,
@@ -1404,6 +1433,7 @@ class AgentRunner:
                 result=result,
                 subject=subject,
                 content=next((m.content for m in reversed(state.messages) if m.role is Role.USER), ""),
+                evidence=ctx.evidence,
             )
         except asyncio.CancelledError:
             # 与首轮路径同款兜底：恢复分支的收尾故障/取消此前裸调上穿，任务带异常

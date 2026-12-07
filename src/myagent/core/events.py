@@ -29,6 +29,7 @@ class EventType(StrEnum):
     PLAN_CREATED = "plan.created"
     PLAN_UPDATED = "plan.updated"
     RETRIEVAL = "retrieval"
+    GROUNDING_CHECKED = "grounding.checked"
     MEMORY_RECALLED = "memory.recalled"
     MEMORY_SAVED = "memory.saved"
     HANDOFF = "handoff"

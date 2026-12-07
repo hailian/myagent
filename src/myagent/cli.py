@@ -81,9 +81,13 @@ async def cmd_chat(args: argparse.Namespace, settings: Settings) -> int:
         elif run.output:
             print(run.output)
         if run.citations:
+            cited = [c for c in run.citations if c.get("cited")]
             print("[引用]")
-            for citation in run.citations:
+            for citation in cited or run.citations:
                 print(f"  [{citation['index']}] {citation['title']} ({citation.get('source', '')})")
+            uncited = len(run.citations) - len(cited)
+            if cited and uncited > 0:
+                print(f"  （另有 {uncited} 条检索命中未被正文引用）")
         usage = run.usage or {}
         print(
             f"[steps={usage.get('steps', 0)} tools={usage.get('tool_calls', 0)} "
