@@ -28,7 +28,9 @@ try:  # jieba is optional but much better for Chinese
     jieba.setLogLevel(60)  # silence its logger
 
     def _tokenize(text: str) -> list[str]:
-        return [t.strip() for t in jieba.cut_for_search(text) if t.strip()]
+        # 词元统一小写：文档里的 ORD20240001 与查询里的 ord20240001 必须是同一词元
+        # （索引按进程重建，查询与索引两侧一致，无需迁移）。无 jieba 的回退分支本就折叠。
+        return [t.strip().lower() for t in jieba.cut_for_search(text) if t.strip()]
 
 except ImportError:  # pragma: no cover
     _CJK = re.compile(r"[\u4e00-\u9fff]|[A-Za-z0-9_]+")
@@ -36,6 +38,33 @@ except ImportError:  # pragma: no cover
     def _tokenize(text: str) -> list[str]:  # type: ignore[misc]
         lowered = text.lower()
         return [m.group().lower() for m in _CJK.finditer(lowered)]
+
+
+# 编号型查询识别：含字母+数字混合的词元（ORD20240001、SN-123456、E402）
+# 或 ≥6 位连续数字（手机号/工单号）。自然语言里的年份（2024年）、日期
+# （2024-01-15）、产品型号（iPhone 15）不满足——字母与数字必须出现在**同一个
+# 词元**内才算编号。
+_IDENTIFIER_ALPHA = re.compile(r"[A-Za-z]")
+_LONG_DIGITS = re.compile(r"[0-9]{6,}")
+_IDENTIFIER_CANDIDATE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+
+
+def route_query(query: str, router: str = "rules") -> str:
+    """规则查询路由：编号型查询判为词法（"lexical"），其余走混合（"hybrid"）。
+
+    ``router="off"`` 恒判 hybrid（两路融合的历史行为）。
+    """
+    if router != "rules":
+        return "hybrid"
+    for raw in _IDENTIFIER_CANDIDATE.finditer(query):
+        token = raw.group()
+        if len(token) < 2:
+            continue
+        if _IDENTIFIER_ALPHA.search(token) and any(c.isdigit() for c in token):
+            return "lexical"
+        if _LONG_DIGITS.search(token):
+            return "lexical"
+    return "hybrid"
 
 
 @dataclass
@@ -207,6 +236,7 @@ class HybridRetriever:
         fusion: str = "rrf",
         rrf_k: float = 60.0,
         candidate_k: int = 30,
+        router: str = "off",
     ) -> None:
         self.bm25 = bm25 or BM25Index()
         self.metrics = metrics
@@ -215,6 +245,11 @@ class HybridRetriever:
         self.fusion = fusion
         self.rrf_k = rrf_k
         self.candidate_k = candidate_k
+        self.router = router
+
+    def route(self, query: str) -> str:
+        """本次检索走词法单腿（"lexical"）还是混合双腿（"hybrid"）。"""
+        return route_query(query, self.router)
 
     def search(
         self,
@@ -240,24 +275,28 @@ class HybridRetriever:
         # semantic leg — chunks embedded with a *different* model (dimension
         # mismatch) must not poison the stack; they simply drop out of the
         # vector leg and remain reachable through the BM25 leg.
+        # 词法路由（编号型查询）或调用方显式传 None 时跳过向量腿——编号查询的
+        # 语义向量不可靠，且省一次嵌入（service 层按 route() 预判后传 None）。
+        query_vec = embedder  # already a vector when caller pre-embedded; None = lexical-only
+        lexical_only = query_vec is None or self.route(query) == "lexical"
         vector: list[tuple[str, float]] = []
-        embedded = [chunk for chunk in chunks if chunk.embedding is not None]
-        query_vec = embedder  # already a vector when caller pre-embedded
-        expected_dim = int(query_vec.shape[0])
-        mismatched = sum(1 for c in embedded if int(c.embedding.shape[0]) != expected_dim)
-        if mismatched:
-            logger.warning(
-                "skipping %d chunk(s) embedded with a different model (dim != %d); "
-                "re-ingest the affected documents to restore vector recall",
-                mismatched,
-                expected_dim,
-            )
-        embedded = [chunk for chunk in embedded if int(chunk.embedding.shape[0]) == expected_dim]
-        if embedded:
-            matrix = np.stack([chunk.embedding for chunk in embedded])
-            sims = cosine_similarity_rows(query_vec, matrix)
-            order = np.argsort(-sims)[:per_leg]
-            vector = [(embedded[int(i)].id, float(sims[int(i)])) for i in order]
+        if query_vec is not None and not lexical_only:
+            embedded = [chunk for chunk in chunks if chunk.embedding is not None]
+            expected_dim = int(query_vec.shape[0])
+            mismatched = sum(1 for c in embedded if int(c.embedding.shape[0]) != expected_dim)
+            if mismatched:
+                logger.warning(
+                    "skipping %d chunk(s) embedded with a different model (dim != %d); "
+                    "re-ingest the affected documents to restore vector recall",
+                    mismatched,
+                    expected_dim,
+                )
+            embedded = [chunk for chunk in embedded if int(chunk.embedding.shape[0]) == expected_dim]
+            if embedded:
+                matrix = np.stack([chunk.embedding for chunk in embedded])
+                sims = cosine_similarity_rows(query_vec, matrix)
+                order = np.argsort(-sims)[:per_leg]
+                vector = [(embedded[int(i)].id, float(sims[int(i)])) for i in order]
         if self.fusion == "weighted":
             fused = weighted_fuse(
                 lexical,
@@ -361,4 +400,4 @@ class LLMReranker:
             return chunks
 
 
-__all__ = ["BM25Index", "HybridRetriever", "LLMReranker", "RetrievedChunk", "rrf_fuse", "weighted_fuse"]
+__all__ = ["BM25Index", "HybridRetriever", "LLMReranker", "RetrievedChunk", "route_query", "rrf_fuse", "weighted_fuse"]

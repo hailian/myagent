@@ -42,6 +42,7 @@ class KnowledgeService:
         candidate_k: int = 30,
         bm25_k1: float = 1.5,
         bm25_b: float = 0.75,
+        router: str = "off",
     ) -> None:
         self.ocr = ocr
         self.store = store
@@ -53,6 +54,7 @@ class KnowledgeService:
             fusion=fusion,
             rrf_k=rrf_k,
             candidate_k=candidate_k,
+            router=router,
         )
         # BM25 参数下沉到索引构造（_kb_index/_ensure_all_index 共用）
         self._bm25_params: dict[str, float] = {"k1": bm25_k1, "b": bm25_b}
@@ -357,7 +359,9 @@ class KnowledgeService:
             chunks.extend(await _to_thread(self.store.all_chunks, name))
         if not chunks:
             return []
-        query_vec = await self.embedder.embed_one(query)
+        # 规则路由先判：编号型查询只走词法腿（BM25 精确命中不被两腿都在场的
+        # 常见词兄弟块反超），且省一次查询嵌入
+        query_vec = None if self.retriever.route(query) == "lexical" else await self.embedder.embed_one(query)
         # BM25 全库打分 + 余弦矩阵是 CPU 密集（AGENTS 约定走离载，全库核对二 低-32）
         hits = await _to_thread(
             functools.partial(self.retriever.search, query, chunks, query_vec, top_k=max(top_k, 8), bm25=bm25_index)
@@ -525,6 +529,7 @@ def build_knowledge(
             "candidate_k": retrieval.candidate_k,
             "bm25_k1": retrieval.bm25_k1,
             "bm25_b": retrieval.bm25_b,
+            "router": getattr(retrieval, "router", "off"),
         }
         if retrieval is not None
         else {}

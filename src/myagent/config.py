@@ -165,6 +165,10 @@ class RetrievalSettings(BaseModel):
     """
 
     fusion: Literal["rrf", "weighted"] = "rrf"
+    # rules：编号型查询（含字母+数字的词元、或 ≥6 位连续数字）只走词法腿——这类
+    # 查询的语义向量不可靠，等权 RRF 下精确命中的块会被只共享常见词、但两腿都在
+    # 场的兄弟块反超；off：恒两路融合（历史行为）。
+    router: Literal["rules", "off"] = "rules"
     rrf_k: float = Field(default=60.0, gt=0)
     vector_weight: float = Field(default=1.0, ge=0)
     lexical_weight: float = Field(default=1.0, ge=0)

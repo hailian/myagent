@@ -12,7 +12,7 @@ from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.errors import PermissionDeniedError, RetrievalError
 from myagent.rag.chunking import Chunk, chunk_text, chunk_with_metadata
 from myagent.rag.parsers import guess_title, parse_file
-from myagent.rag.retriever import BM25Index, HybridRetriever, LLMReranker, rrf_fuse, weighted_fuse
+from myagent.rag.retriever import BM25Index, HybridRetriever, LLMReranker, route_query, rrf_fuse, weighted_fuse
 from myagent.rag.service import KnowledgeService
 from myagent.rag.store import Document, StoredChunk, VectorStore
 from myagent.security.permissions import Principal
@@ -537,6 +537,92 @@ async def test_build_knowledge_defaults_unchanged(tmp_path: Path, monkeypatch: p
     assert kb.retriever.vector_weight == 1.0 and kb.retriever.lexical_weight == 1.0
     assert kb.retriever.candidate_k == 30
     assert kb._bm25_params == {"k1": 1.5, "b": 0.75}
+
+
+# ───────────────────────── query routing ─────────────────────────
+@pytest.mark.parametrize(
+    "query",
+    ["ORD20240001 到哪了", "E402 报错怎么解决", "工单 13800138000 处理进度", "SN-123456 的设备保修", "13800138000"],
+)
+def test_route_query_identifiers_go_lexical(query: str):
+    assert route_query(query) == "lexical"
+    assert route_query(query, "off") == "hybrid"  # off 恒混合（历史行为）
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["7天无理由退货", "2024年保修政策是什么", "iPhone 15 和 14 有什么区别", "2024-01-15 的订单怎么查物流"],
+)
+def test_route_query_natural_language_stays_hybrid(query: str):
+    assert route_query(query) == "hybrid"
+
+
+def test_bm25_token_case_fold():
+    """BM25 词元大小写折叠：文档 ORD20240001 与查询 ord20240001 必须同一词元。"""
+    index = BM25Index()
+    index.add("a", "退货政策：7 天无理由退货")
+    index.add("b", "订单 ORD20240001 已发货")
+    assert index.search("ord20240001", top_k=2)[0][0] == "b"
+    assert index.search("Ord20240001")[0][0] == "b"
+    assert index.search("ORD20240001")[0][0] == "b"
+
+
+def test_lexical_route_promotes_exact_identifier():
+    """编号型查询的 RRF 反超缺陷与规则路由修复。
+
+    精确命中的块若向量相似度低、排名超出 candidate_k 被截断，等权 RRF 下它只剩
+    词法单腿贡献（1/61），被"两腿都在场"的常见词兄弟块（1/61+1/62）反超；
+    规则路由判为编号查询后只走词法腿，精确命中稳居第 1。
+    """
+
+    class FakeChunk:
+        def __init__(self, cid: str, text: str, embedding):
+            self.id, self.text, self.embedding = cid, text, embedding
+            self.document_id, self.kb, self.page, self.heading = "d", "kb", None, ""
+
+    import numpy as np
+
+    query_vec = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+    near = np.asarray([0.98, 0.2, 0.0], dtype=np.float32)  # 与查询向量近
+    far = np.asarray([0.2, 1.0, 0.0], dtype=np.float32)  # 含编号的块向量远（排名 4 > candidate_k=3）
+    docs = [
+        FakeChunk("id0", "订单 ORD123456 已发货", far),
+        FakeChunk("s1", "订单发货进度说明一", near),
+        FakeChunk("s2", "订单发货进度说明二", near),
+        FakeChunk("s3", "订单发货进度说明三", near),
+    ]
+
+    def make(router: str) -> HybridRetriever:
+        retriever = HybridRetriever(router=router, candidate_k=3)
+        for doc in docs:
+            retriever.bm25.add(doc.id, doc.text)
+        return retriever
+
+    fused_hits = make("off").search("ORD123456 发货", docs, query_vec, top_k=4)
+    assert fused_hits[0].chunk_id != "id0", f"旧行为（off）：兄弟块应反超精确命中：{[h.chunk_id for h in fused_hits]}"
+
+    routed_hits = make("rules").search("ORD123456 发货", docs, query_vec, top_k=4)
+    assert routed_hits[0].chunk_id == "id0", f"规则路由应让精确命中第 1：{[h.chunk_id for h in routed_hits]}"
+
+
+async def test_service_lexical_route_skips_embedding(tmp_path: Path, embedder: FakeEmbedder):
+    """服务层接线：词法路由判定后不再消耗查询嵌入（build_knowledge 默认 rules）。"""
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder, router="rules")
+    await kb.ingest_text("订单 ORD20240001 已发货，物流单号已生成。", title="物流")
+    calls_before = embedder.calls
+    hits = await kb.search("ORD20240001")
+    assert hits and "ORD20240001" in hits[0].text
+    assert embedder.calls == calls_before, "词法路由不应消耗查询嵌入"
+
+
+async def test_service_router_off_keeps_both_legs(tmp_path: Path, embedder: FakeEmbedder):
+    """router="off"（直接构造的默认）保持两路融合的历史行为：查询嵌入照常消耗。"""
+    kb = KnowledgeService(VectorStore(tmp_path / "kb2.db"), embedder)
+    await kb.ingest_text("订单 ORD20240001 已发货。", title="物流")
+    calls_before = embedder.calls
+    hits = await kb.search("ORD20240001")
+    assert hits and "ORD20240001" in hits[0].text
+    assert embedder.calls == calls_before + 1, "off 路由保持向量腿（历史行为）"
 
 
 # ───────────────────────── hybrid retriever ─────────────────────────
