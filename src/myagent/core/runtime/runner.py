@@ -858,6 +858,73 @@ class AgentRunner:
             await self._fail_run(run, loop, exc, budget=budget)
             return
 
+    async def _regenerate_answer(
+        self,
+        spec: AgentSpec,
+        query: str,
+        evidence: EvidencePool,
+        grounding_result: Any,
+        checker: Any,
+        budget: LoopBudget,
+        *,
+        level: str,
+    ) -> tuple[str, Any, Any] | None:
+        """纠正重试：带未支撑结论清单与同一份资料块重问一次。
+
+        返回 ``(新答案, 新检查结果, 新解析)``——仅当新答案接地（或如实弃答）时由调用方
+        采用；预算耗尽/离线/模型不可用/新答案仍未接地返回 None（按动作处理原答案）。
+        """
+        from ...utils import estimate_tokens
+        from ..grounding import build_regenerate_messages
+        from ..llm.base import ChatParams
+
+        llm = self.services.router.llm() if self.services.router is not None else None
+        if llm is None:
+            return None
+        sources_block = evidence.render(evidence.sources()) or "（无检索资料）"
+        unsupported = [claim.text for claim in grounding_result.claims if not claim.supported]
+        rules = ""
+        if spec.grounding_level() == "strict":
+            from ..grounding import STRICT_RULE
+
+            rules = STRICT_RULE
+        messages = build_regenerate_messages(
+            system_prompt=f"{spec.system_prompt or ''}\n{rules}".strip(),
+            query=query,
+            evidence_block=sources_block,
+            original_answer=grounding_result.original_output or "",
+            unsupported=unsupported,
+        )
+        try:
+            response = await llm.chat(messages, ChatParams(temperature=0.0, max_tokens=2048))
+        except Exception as exc:  # noqa: BLE001 - 重问失败按原答案处理
+            logger.warning("grounding regenerate failed (%s: %.80s)", exc.__class__.__name__, str(exc))
+            return None
+        # 重问用量计入 run 预算（此处不在 bind_budget 作用域内，手动记账）
+        if hasattr(budget, "add"):
+            from ..types import Usage
+
+            usage = Usage(
+                input_tokens=estimate_tokens(query) + estimate_tokens(sources_block),
+                output_tokens=estimate_tokens(response.content or ""),
+            )
+            cost = getattr(llm, "cost", None)
+            if callable(cost):
+                with contextlib.suppress(Exception):
+                    usage.cost = float(cost(usage))
+            budget.add(usage)
+        new_answer = (response.content or "").strip()
+        if not new_answer:
+            return None
+        _ = level
+        new_resolution = resolve_citations(new_answer, evidence)
+        new_grounding = await checker.check(
+            new_answer, evidence, level=spec.grounding_level(), query=query, agent=spec.name, budget=budget
+        )
+        if not new_grounding.grounded and not new_grounding.abstained:
+            return None  # 重试后仍未接地：按动作处理原答案
+        return new_answer, new_grounding, new_resolution
+
     @staticmethod
     def _terminal_usage(budget: Any) -> dict[str, Any]:
         """失败/取消终态的 usage 快照（全库核对四 杂项：失败路径成本/Token 漏账）。"""
@@ -999,6 +1066,7 @@ class AgentRunner:
         grounding_result = None
         applied_action = "flag"
         grounded_blocked = False
+        regenerated = False
         checker = getattr(self.services, "grounding", None)
         if checker is None:
             # 未装配检查器（内核测试/嵌入 runner）用默认词法检查器；显式 off 的部署不兜底
@@ -1014,24 +1082,48 @@ class AgentRunner:
             has_evidence = bool(evidence.evidence_texts())
             if level != "off" and (level == "strict" or has_evidence):
                 grounding_result = await checker.check(
-                    final_content, evidence, level=level, query=content, agent=spec.name
+                    final_content, evidence, level=level, query=content, agent=spec.name, budget=budget
                 )
                 applied_action = str(getattr(checker, "action", "flag") or "flag")
                 if not grounding_result.grounded and not grounding_result.abstained:
                     original_answer = final_content
-                    if applied_action == "block":
-                        from ..grounding import UNGROUNDED_MESSAGE
+                    # 纠正重试（MYAGENT_GROUNDING__REGENERATE）：带未支撑结论清单与同一份
+                    # 资料块重问一次；重试后接地则采用新答案，否则按动作处理原答案。
+                    # no_evidence（零召回）不重问——模型没有依据可依托，重问只会再编一次。
+                    if (
+                        getattr(checker.settings, "regenerate", False)
+                        and "no_evidence" not in grounding_result.reasons
+                        and budget is not None
+                        and budget.usage.cost < budget.max_cost
+                    ):
+                        adopted = await self._regenerate_answer(
+                            spec, content, evidence, grounding_result, checker, budget, level=level
+                        )
+                        if adopted is not None:
+                            new_answer, new_grounding, new_resolution = adopted
+                            final_content = new_answer
+                            result.final.content = new_answer
+                            grounding_result = new_grounding
+                            grounding_result.original_output = original_answer
+                            resolution = new_resolution
+                            run.citations = evidence.citations()
+                            if run.citations:
+                                result.final.metadata["citations"] = run.citations
+                            regenerated = True
+                    if not grounding_result.grounded and not grounding_result.abstained:
+                        if applied_action == "block":
+                            from ..grounding import UNGROUNDED_MESSAGE
 
-                        final_content = UNGROUNDED_MESSAGE
-                        result.final.content = final_content
-                        grounded_blocked = True  # 未接地的回答不落缓存（会把编造内容回放成事实）
-                    elif applied_action == "annotate" and level == "strict":
-                        from ..grounding import annotate_answer
+                            final_content = UNGROUNDED_MESSAGE
+                            result.final.content = final_content
+                            grounded_blocked = True  # 未接地的回答不落缓存（会把编造内容回放成事实）
+                        elif applied_action == "annotate" and level == "strict":
+                            from ..grounding import annotate_answer
 
-                        final_content = annotate_answer(original_answer, resolution, grounding_result)
-                        result.final.content = final_content
-                    if applied_action in ("block", "annotate"):
-                        grounding_result.original_output = original_answer
+                            final_content = annotate_answer(original_answer, resolution, grounding_result)
+                            result.final.content = final_content
+                        if applied_action in ("block", "annotate"):
+                            grounding_result.original_output = original_answer
         if grounding_result is not None:
             result.final.metadata["grounding"] = {
                 "score": grounding_result.score,
@@ -1040,6 +1132,7 @@ class AgentRunner:
                 "reasons": grounding_result.reasons,
                 "action": applied_action,
                 "method": grounding_result.method,
+                **({"regenerated": True} if regenerated else {}),
             }
         run.output = final_content
         run.handoffs = result.handoffs
@@ -1079,6 +1172,7 @@ class AgentRunner:
                         "action": applied_action,
                         "uncited_claims": grounding_result.uncited_claims,
                         "misattributed": grounding_result.misattributed,
+                        **({"regenerated": True} if regenerated else {}),
                         # 逐结论明细（供控制台"未支撑结论"展开与评测回放；文本截断防载荷膨胀）
                         "claims": [
                             {

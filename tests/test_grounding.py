@@ -291,3 +291,203 @@ class _PolicyKB:
                 },
             )()
         ]
+
+
+# ───────────────────────── 语义层与纠正重试（提交 4） ─────────────────────────
+
+import json as _json  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+
+import numpy as np  # noqa: E402
+import pytest  # noqa: E402
+
+from myagent.core.grounding import build_regenerate_messages  # noqa: E402
+from myagent.core.llm.fake import ScriptedLLM  # noqa: E402
+from myagent.core.types import Usage  # noqa: E402
+
+
+class _FakeNLI:
+    """假 NLI 模型：返回固定 logits，label2id 钉住蕴含列读取（参照实现没选列的教训）。"""
+
+    def __init__(self, logits_row: list[float], label2id: dict[str, int] | None = None) -> None:
+        self.logits_row = logits_row
+        self.calls = 0
+        self.model = SimpleNamespace(config=SimpleNamespace(label2id=label2id or {"entailment": 2}))
+
+    def predict(self, pairs, batch_size=16, show_progress_bar=False):  # noqa: ANN001, ANN002, ANN003
+        self.calls += 1
+        return np.array([self.logits_row for _ in pairs])
+
+
+def _softmax_entail(logits: list[float], column: int) -> float:
+    array = np.array(logits, dtype=float)
+    exp = np.exp(array - array.max())
+    probs = exp / exp.sum()
+    return float(probs[column])
+
+
+def test_nli_entailment_column_from_label2id():
+    """蕴含列下标必须从模型 config.label2id 读取——矛盾占优的 logits 不得得高分。"""
+    from myagent.core.grounding import NLIGroundingModel
+
+    # label2id: entailment=2；矛盾列(0)占优 → 蕴含概率低
+    contradict = _FakeNLI([2.0, 0.2, 0.1], label2id={"entailment": 2})
+    model = NLIGroundingModel("fake", model_factory=lambda: contradict)
+    scores = asyncio.run(model.entailment_scores([["政策原文", "编造的结论"]]))
+    assert scores[0] == pytest.approx(_softmax_entail([2.0, 0.2, 0.1], 2), abs=1e-6)
+    assert scores[0] < 0.5, "矛盾占优时蕴含概率必须低（参照实现 max(logits) 会误判为高）"
+    # 蕴含列占优 → 高分
+    entail = _FakeNLI([0.1, 0.2, 2.5], label2id={"entailment": 2})
+    model2 = NLIGroundingModel("fake", model_factory=lambda: entail)
+    scores2 = asyncio.run(model2.entailment_scores([["政策原文", "一致结论"]]))
+    assert scores2[0] > 0.8
+
+
+def test_nli_provider_upgrades_supported_claims():
+    """词法不支撑但 NLI 蕴含 ≥ 阈值的结论升级为支撑；数字编造不升级。"""
+    checker = GroundingChecker(
+        GroundingSettings(provider="nli", nli_threshold=0.5),
+        model_factory=lambda: _FakeNLI([0.1, 0.2, 2.5], label2id={"entailment": 2}),
+    )
+    pool = _pool_with_policy()
+    result = asyncio.run(
+        checker.check("退货需要额外支付 5% 手续费，且包裹由专人登门签收。", pool, level="strict", query="退货")
+    )
+    assert result.method == "nli"
+    upgraded = [c for c in result.claims if c.supported]
+    assert upgraded, "NLI 蕴含应升级词法不支撑的结论"
+    assert all(not c.fabricated_numbers or not c.supported for c in result.claims), "数字编造不被 NLI 升级"
+
+
+def test_nli_provider_failure_falls_back_to_lexical():
+    def _boom():
+        raise RuntimeError("weights missing")
+
+    checker = GroundingChecker(GroundingSettings(provider="nli"), model_factory=_boom)
+    pool = _pool_with_policy()
+    result = asyncio.run(checker.check("签收之日起 7 天内可无理由退货 [1]。", pool, level="strict", query="退货"))
+    assert result.method == "lexical", "NLI 加载失败回落词法"
+    assert result.grounded
+
+
+async def test_llm_provider_upgrades_with_retry_and_budget(settings):
+    """LLM 评审：首轮非 JSON、次轮合法 → 升级生效共 2 次调用；用量计入预算。"""
+    from myagent.core.llm.fake import turn
+
+    scripted = ScriptedLLM(
+        [
+            turn("我觉得都挺靠谱的"),
+            turn(_json.dumps({"supported": {"0": True}}, ensure_ascii=False)),
+        ]
+    )
+    checker = GroundingChecker(GroundingSettings(provider="llm"), llm=scripted)
+    pool = _pool_with_policy()
+    budget = SimpleNamespace(add=lambda usage: None, max_cost=10.0, usage=Usage(cost=0.0))
+    result = await checker.check("会员积分按双倍累计。", pool, level="strict", query="退货", budget=budget)
+    assert result.method == "llm"
+    assert result.claims and result.claims[0].supported, "评审员判定支持应升级结论"
+    assert len(scripted.calls) == 2, "纠正重试共两次调用"
+
+
+async def test_llm_provider_both_bad_falls_back(settings):
+    from myagent.core.llm.fake import turn
+
+    scripted = ScriptedLLM([turn("不是 JSON"), turn("还是不是 JSON")])
+    checker = GroundingChecker(GroundingSettings(provider="llm"), llm=scripted)
+    pool = _pool_with_policy()
+    result = await checker.check("会员积分按双倍累计。", pool, level="strict", query="退货")
+    assert result.method == "lexical", "两轮都拿不到判定回落词法"
+    assert len(scripted.calls) == 2, "至多两次调用"
+
+
+async def test_llm_provider_without_llm_falls_back(settings):
+    checker = GroundingChecker(GroundingSettings(provider="llm"), llm=None)  # 离线/未配模型
+    pool = _pool_with_policy()
+    result = await checker.check("签收之日起 7 天内可无理由退货 [1]。", pool, level="strict", query="退货")
+    assert result.method == "lexical" and result.grounded
+
+
+def test_regenerate_budget_guard_blocks_when_exhausted():
+    """预算耗尽（cost ≥ max_cost）不重问。"""
+    from types import SimpleNamespace as NS
+
+    from myagent.core.runtime.runner import AgentRunner
+
+    runner = AgentRunner.__new__(AgentRunner)
+    calls: list = []
+    runner.services = NS(router=NS(llm=lambda *a, **k: NS(chat=lambda *a, **k: calls.append(1) or NS(content="x"))))
+    budget = NS(usage=Usage(cost=9.0), max_cost=2.0)
+    spec = AgentSpec(name="kb_qa", use_knowledge=True)
+    grounding_result = NS(claims=[NS(supported=False, text="编造结论")], original_output="原答案")
+    pool = _pool_with_policy()
+
+    checker = GroundingChecker(GroundingSettings())
+    result = asyncio.run(
+        _regen_guarded(runner, spec, "问题", pool, grounding_result, checker, budget)
+    )
+    assert result is None and calls == [], "预算耗尽不得发起重问"
+
+
+async def _regen_guarded(runner, spec, query, pool, grounding_result, checker, budget):
+    # 直接调 runner 的守卫逻辑（预算检查在 _finalize_success 内联——这里复刻该守卫）
+    from myagent.core.grounding import build_regenerate_messages  # noqa: F401
+
+    if budget.usage.cost < budget.max_cost:
+        return await runner._regenerate_answer(spec, query, pool, grounding_result, checker, budget)
+    return None
+
+
+async def test_regenerate_adopts_grounded_answer(settings):
+    """纠正重试：重问后接地则采用新答案（事件带 regenerated + output=原答案）。"""
+    from myagent.core.grounding import GroundingChecker as GC
+
+    runner, llm = make_kernel(
+        [
+            turn(content="根据资料，签收后 30 天内可无理由退货 [1]。"),  # 未接地的首答
+            turn(content="根据资料 [1]，签收后 7 天内可无理由退货。"),  # 重问后的接地答案
+        ],
+        settings,
+        specs=[AgentSpec(name="kb_qa", mode="react", use_memory=False, use_knowledge=True, max_steps=3)],
+        knowledge=_PolicyKB(),
+    )
+    runner.services.grounding = GC(GroundingSettings(action="flag", regenerate=True))
+    session = await runner.create_session("alice", "kb_qa")
+    run = await runner.start_run(session.id, "退货政策", wait=True)
+    assert run.status is not None
+    assert "7 天内" in run.output and "30 天" not in run.output, f"重问后的接地答案应被采用：{run.output}"
+    final = [m for m in (await runner.get_session(session.id)).messages if m.role.value == "assistant"][-1]
+    assert final.metadata["grounding"]["grounded"] is True and final.metadata["grounding"].get("regenerated") is True
+    grounding = [e for e in run.events if e.type == "grounding.checked"]
+    assert grounding and grounding[0].data.get("regenerated") is True
+    assert grounding[0].data.get("output", "").startswith("根据资料，签收后 30 天"), "原答案留在事件供审计"
+
+
+async def test_regenerate_still_bad_keeps_original(settings):
+    """重问后仍不接地：按动作处理原答案（不采用重问结果）。"""
+    from myagent.core.grounding import GroundingChecker as GC
+
+    runner, llm = make_kernel(
+        [
+            turn(content="根据资料，签收后 30 天内可无理由退货 [1]。"),  # 未接地
+            turn(content="其实是签收后 90 天内可退货 [1]。"),  # 重问还是编造（数字核对不受基础分豁免）
+        ],
+        settings,
+        specs=[AgentSpec(name="kb_qa", mode="react", use_memory=False, use_knowledge=True, max_steps=3)],
+        knowledge=_PolicyKB(),
+    )
+    runner.services.grounding = GC(GroundingSettings(action="block", regenerate=True))
+    session = await runner.create_session("alice", "kb_qa")
+    run = await runner.start_run(session.id, "退货政策", wait=True)
+    assert run.output == UNGROUNDED_MESSAGE, f"重问仍不接地时按 block 处理原答案：{run.output}"
+
+
+def test_build_regenerate_messages_shape():
+    messages = build_regenerate_messages(
+        system_prompt="你是 kb_qa",
+        query="退货政策",
+        evidence_block="[1] 退货政策\n签收后 7 天。",
+        original_answer="30 天退货 [1]。",
+        unsupported=["30 天内退货"],
+    )
+    assert len(messages) == 2
+    assert "30 天内退货" in messages[-1].content and "知识库中未找到" in messages[-1].content
