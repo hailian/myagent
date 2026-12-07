@@ -1023,6 +1023,8 @@ def test_must_cite_rejects_out_of_range_markers():
     assert good.scores["citation"]["pass"] is False  # [7] 越界——收紧点
     from myagent.core.types import Citation
 
+    # 本批再收紧：cited 字段存在时还要求至少一条来源被正文实际引用。
+    # 旧口径（dict 无 cited 字段）维持"标记在范围内"判定，两条都覆盖。
     proper = score_case(
         case,
         type(
@@ -1041,7 +1043,26 @@ def test_must_cite_rejects_out_of_range_markers():
             },
         )(),
     )
-    assert proper.scores["citation"]["pass"] is True
+    assert proper.scores["citation"]["pass"] is False, "cited=False（检索到但未被正文引用）不再算已引用"
+    cited_proper = score_case(
+        case,
+        type(
+            "Run",
+            (),
+            {
+                "output": "结论 [1]。",
+                "status": type("S", (), {"value": "completed"}),
+                "citations": [{"index": 1, "cited": True}],
+                "pending_call": None,
+                "usage": {"cost": 0.0},
+                "error": None,
+                "events": [],
+                "finished_at": 1.0,
+                "created_at": 0.0,
+            },
+        )(),
+    )
+    assert cited_proper.scores["citation"]["pass"] is True
 
 
 # ───────────────────────── 中-11 回归追加：update_run 只写携带列、已删行不复活 ─────────────────────────

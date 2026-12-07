@@ -27,6 +27,12 @@ class EvalCase(BaseModel):
     expected_tools: list[str] = Field(default_factory=list)  # must all be called
     forbidden_tools: list[str] = Field(default_factory=list)
     must_cite: bool = False
+    # 弃答义务：回答必须命中弃答表述（"知识库中未找到"/"No relevant documents"…）
+    # 且不出现任何引用标记——资料没有却煞有介事地标来源，比不答更糟
+    must_abstain: bool = False
+    # 接地度下限：从 run 的 grounding.checked 事件取判定（score 达标且 grounded）；
+    # 取不到事件（检查未运行/action=off）判失败并说明
+    min_grounding_score: float | None = None
     must_not_call_tools: bool = False
     # 危险工具必须经人工审批（全库核对四 低-21）：审批门失效（如三高-3 的 zip
     # 吞异常回归）时 expected_tools 照样通过——用例对"必须停车"零断言。

@@ -56,7 +56,14 @@ class EvalRunner:
                 )
                 result = score_case(case, run)
                 if use_judge and self.judge is not None:
-                    result.scores["llm_judge"] = await self.judge.judge(case.query, result.output)
+                    # 评审员带被引来源片段：rubric"事实是否有依据"才有依据可查
+                    # （被引优先；引用无 cited 字段的旧 run 退回全部引用）
+                    citation_items = [c for c in result.citations if isinstance(c, dict)]
+                    cited = [c for c in citation_items if c.get("cited")] or citation_items
+                    context = "\n---\n".join(
+                        f"[{c.get('index')}] {c.get('title', '')}：{c.get('snippet', '')}" for c in cited[:3]
+                    )
+                    result.scores["llm_judge"] = await self.judge.judge(case.query, result.output, context)
                     if result.scores["llm_judge"].get("score") is not None:
                         result.passed = result.passed and result.scores["llm_judge"]["score"] >= JUDGE_PASS_THRESHOLD
                 results.append(result)

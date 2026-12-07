@@ -353,3 +353,107 @@ async def test_langgraph_react_parity(tmp_path: Path):
     events = [event async for event in agent.stream_events("帮我算 3*7")]
     node_names = [event["node"] for event in events]
     assert "model" in node_names and "tools" in node_names
+
+
+# ───────────────────────── 引用义务收紧 / 弃答 / 接地度（提交 5） ─────────────────────────
+
+
+def _cite_run(output, citations, *, events=None):
+    return SimpleNamespace(
+        output=output,
+        status=SimpleNamespace(value="completed"),
+        error=None,
+        citations=citations,
+        pending_call=None,
+        usage={"steps": 1, "tool_calls": 0, "cost": 0.0},
+        events=events or [],
+        created_at=0.0,
+        finished_at=1.0,
+    )
+
+
+def test_must_cite_requires_actually_cited_source():
+    """收紧：标记在范围内之外，还要求至少一条来源被正文实际引用（cited 回填）。"""
+    from myagent.evals.metrics import score_case
+
+    case = SimpleNamespace(
+        id="c", must_cite=True, expected_contains=[], forbidden_contains=[], expected_tools=[], forbidden_tools=[],
+        expect_approval=False, max_latency_ms=None, max_cost_usd=None, must_not_call_tools=False,
+    )
+    legacy = score_case(case, _cite_run("结论 [1]。", [{"index": 1}]))  # 旧格式（无 cited 字段）→ 旧口径
+    assert legacy.scores["citation"]["pass"] is True
+    uncited = score_case(case, _cite_run("结论 [1]。", [{"index": 1, "cited": False}]))
+    assert uncited.scores["citation"]["pass"] is False, "检索到但未被正文引用不得算已引用"
+    cited = score_case(case, _cite_run("结论 [1]。", [{"index": 1, "cited": True}]))
+    assert cited.scores["citation"]["pass"] is True
+
+
+def test_must_abstain_requires_abstain_without_markers():
+    from myagent.evals.metrics import score_case
+
+    case = SimpleNamespace(
+        id="a", must_abstain=True, must_cite=False, expected_contains=[], forbidden_contains=[], expected_tools=[],
+        forbidden_tools=[], expect_approval=False, max_latency_ms=None, max_cost_usd=None, must_not_call_tools=False,
+    )
+    good = score_case(case, _cite_run("知识库中未找到相关资料，建议咨询人工客服。", []))
+    assert good.scores["must_abstain"]["pass"] is True
+    with_marker = score_case(case, _cite_run("知识库中未找到 [1]。", [{"index": 1}]))
+    assert with_marker.scores["must_abstain"]["pass"] is False, "没有资料却标来源比不答更糟"
+    fabricated = score_case(case, _cite_run("会员积分每消费 1 元累计 2 分。", []))
+    assert fabricated.scores["must_abstain"]["pass"] is False
+
+
+def _grounding_event(score: float, grounded: bool = True):
+    return SimpleNamespace(type="grounding.checked", data={"score": score, "grounded": grounded, "reasons": []})
+
+
+def test_min_grounding_score_assertion():
+    from myagent.evals.metrics import score_case
+
+    case = SimpleNamespace(
+        id="g", must_cite=False, min_grounding_score=0.6, expected_contains=[], forbidden_contains=[],
+        expected_tools=[], forbidden_tools=[], expect_approval=False, max_latency_ms=None, max_cost_usd=None,
+        must_not_call_tools=False,
+    )
+    ok = score_case(case, _cite_run("正常回答。", [], events=[_grounding_event(0.9)]))
+    assert ok.scores["grounding"]["pass"] is True
+    low = score_case(case, _cite_run("编造回答。", [], events=[_grounding_event(0.4, grounded=False)]))
+    assert low.scores["grounding"]["pass"] is False
+    missing = score_case(case, _cite_run("任意回答。", [], events=[]))
+    assert missing.scores["grounding"]["pass"] is False and "grounding.checked" in missing.scores["grounding"]["reason"]
+
+
+def test_case_result_carries_grounding_score_without_assertion():
+    from myagent.evals.metrics import score_case
+
+    case = SimpleNamespace(
+        id="i", must_cite=False, expected_contains=[], forbidden_contains=[], expected_tools=[], forbidden_tools=[],
+        expect_approval=False, max_latency_ms=None, max_cost_usd=None, must_not_call_tools=False,
+    )
+    result = score_case(case, _cite_run("回答。", [], events=[_grounding_event(0.75)]))
+    assert result.grounding_score == 0.75
+    assert "grounding" not in result.scores, "未断言时不产生 grounding 判定条目"
+
+
+def test_aggregate_reports_avg_grounding_score():
+    from myagent.evals.metrics import CaseResult, aggregate
+
+    results = [
+        CaseResult(case_id="a", passed=True, grounding_score=0.8),
+        CaseResult(case_id="b", passed=True, grounding_score=0.6),
+        CaseResult(case_id="c", passed=True),
+    ]
+    report = aggregate(results, dataset="d", agent="a", started=0.0)
+    assert report["avg_grounding_score"] == 0.7
+    empty = aggregate([CaseResult(case_id="x", passed=True)], dataset="d", agent="a", started=0.0)
+    assert empty["avg_grounding_score"] is None
+
+
+async def test_llm_judge_receives_cited_context():
+    """评审员带被引片段：user 消息含来源内容，消息结构不变（system+user 两条）。"""
+    llm = ScriptedLLM([turn(json.dumps({"score": 0.9, "rationale": "有依据"}))])
+    verdict = await LLMJudge(llm).judge("怎么退货", "7 天内可无理由退货 [1]。", "[1] 退货政策：签收后 7 天内可无理由退货。")
+    assert verdict["score"] == 0.9
+    sent = llm.calls[-1]
+    assert len(sent) == 2
+    assert "签收后 7 天内可无理由退货" in (sent[-1]["content"] or ""), "user 消息必须携带参考依据"

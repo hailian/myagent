@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..core.events import EventType
+from ..core.grounding import ABSTAIN_PATTERNS
 from ..core.llm.base import ChatParams
+from ..core.provenance import find_markers
 from ..core.types import Message, Role
 from ..utils import truncate_text
 
@@ -28,6 +30,7 @@ class CaseResult:
     latency_ms: float = 0.0
     cost_usd: float = 0.0
     error: str | None = None
+    grounding_score: float | None = None  # run 的接地度（grounding.checked；断言与均值共用）
 
     def public(self) -> dict[str, Any]:
         return {
@@ -40,6 +43,7 @@ class CaseResult:
             "latency_ms": self.latency_ms,
             "cost_usd": self.cost_usd,
             "error": self.error,
+            "grounding_score": self.grounding_score,
         }
 
 
@@ -52,6 +56,12 @@ def score_case(case: Any, run: Any) -> CaseResult:
     # ——runner 审计订阅 TOOL_RESULT，理由相同）。引用枚举而非字面量：与发射点同源。
     tool_names = [e.data.get("tool") for e in run.events if e.type == EventType.TOOL_RESULT]
     usage = run.usage or {}
+    # 接地度：从 run 的 grounding.checked 事件取（无论是否断言都带出，供均值统计）
+    grounding_event = next(
+        (e for e in getattr(run, "events", []) or [] if e.type == "grounding.checked" and "score" in e.data), None
+    )
+    grounding_score = float(grounding_event.data["score"]) if grounding_event is not None else None
+    grounding_data = dict(grounding_event.data) if grounding_event is not None else None
 
     if case.expected_contains:
         found = [fragment for fragment in case.expected_contains if fragment in output]
@@ -70,18 +80,49 @@ def score_case(case: Any, run: Any) -> CaseResult:
     if getattr(case, "expect_approval", False):  # 鸭子类型：旧用例模型/测试桩无该字段（AGENTS 约定）
         # 必须停车等审批：run 事件里有 approval.required 才算通过（低-21）。
         # 修复前 refund-needs-approval 用例只有 expected_tools=[get_order]——
-        # 审批门完全失效（危险工具直接执行）时该用例照样通过。
+        # 审批门失效（如三高-3 的 zip 吞异常回归）时该用例照样通过。
         parked = any(e.type == EventType.APPROVAL_REQUIRED.value for e in run.events)
         scores["approval"] = {"pass": parked, "pending": run.pending_call is not None}
     if case.must_cite:
-        import re
-
-        # 断言收紧（第五轮设计风险 R5）：只查"有 [n] 标记 + 存在引用"时，回答可以
-        # 引用幻觉来源（标记 [7] 而引用仅 2 条）照样通过。现在要求全部标记编号
-        # 落在实际引用范围内。
-        markers = {int(m) for m in re.findall(r"\[(\d+)\]", output)}
+        # 断言收紧（第五轮设计风险 R5 → 本批再收紧）：①标记必须落在引用范围内；
+        # ②至少一条来源被正文**实际引用**（cited 由运行期 resolve_citations 回填）——
+        # 检索到的块不再无条件算"已引用"。旧 run（缓存条目/历史评测重放）的引用
+        # 没有 cited 字段时维持"标记在范围内"的旧口径，避免历史可比性断裂。
+        markers = {m.index for m in find_markers(output)}
         has_marker = bool(markers) and markers <= set(range(1, len(run.citations) + 1))
-        scores["citation"] = {"pass": has_marker, "citations": run.citations, "markers": sorted(markers)}
+        citation_items = [c for c in run.citations if isinstance(c, dict)] if run.citations else []
+        if citation_items and any("cited" in c for c in citation_items):
+            cited_any = any(c.get("cited") for c in citation_items)
+        else:
+            cited_any = has_marker  # 旧口径
+        scores["citation"] = {
+            "pass": has_marker and cited_any,
+            "citations": run.citations,
+            "markers": sorted(markers),
+        }
+    if getattr(case, "must_abstain", False):
+        # 弃答义务：命中弃答表述且不出现任何引用标记（没有资料却标来源比不答更糟）
+        abstained = any(pattern.search(output) for pattern in ABSTAIN_PATTERNS)
+        markers = sorted({m.index for m in find_markers(output)})
+        scores["must_abstain"] = {"pass": abstained and not markers, "abstained": abstained, "markers": markers}
+    if getattr(case, "min_grounding_score", None) is not None:
+        # 接地度断言：score 达标且 grounded。取不到事件（检查未运行/action=off）
+        # 判失败并说明——静默放过会让断言形同虚设（同 expect_approval 的教训）。
+        if grounding_data is None:
+            scores["grounding"] = {
+                "pass": False,
+                "reason": "run 无 grounding.checked 判定（接地检查未运行或 action=off）",
+                "required": case.min_grounding_score,
+            }
+        else:
+            grounded = bool(grounding_data.get("grounded"))
+            passed = grounding_score is not None and grounding_score >= case.min_grounding_score and grounded
+            scores["grounding"] = {
+                "pass": passed,
+                "score": grounding_score,
+                "grounded": grounded,
+                "required": case.min_grounding_score,
+            }
     if case.max_latency_ms is not None:
         # 用 run 的墙钟耗时（Usage 没有 latency 字段，原实现恒取 0 导致
         # 预算断言永远通过——审计 P2）
@@ -105,6 +146,7 @@ def score_case(case: Any, run: Any) -> CaseResult:
         latency_ms=(run.finished_at - run.created_at) * 1000 if run.finished_at else 0.0,
         cost_usd=usage.get("cost", 0.0),
         error=run.error,
+        grounding_score=grounding_score,
     )
 
 
@@ -133,17 +175,22 @@ class LLMJudge:
         )
         self.max_chars = max_chars
 
-    async def judge(self, query: str, answer: str) -> dict[str, Any]:
+    async def judge(self, query: str, answer: str, context: str = "") -> dict[str, Any]:
         from ..utils import extract_json
 
         # system 携带规则、user 携带待评内容——只含 system 的消息数组会被部分
         # provider 拒绝（实测 GLM 400 "messages 参数非法"），且 user 置于末尾
+        user_content = JUDGE_USER_TEMPLATE.format(query=query, answer=truncate_text(answer, self.max_chars))
+        if context.strip():
+            # 评审员拿到被引来源片段：rubric 第 2 条"事实是否有依据"才有依据可查
+            # （原先只看 query+answer，是可行性评审而非忠实度评审）。仍保持
+            # system+user 两条消息的结构不变。
+            user_content = (
+                f"{user_content}\n\n参考依据（用于核对「事实是否有依据」）：\n{truncate_text(context, self.max_chars)}"
+            )
         messages = [
             Message(role=Role.SYSTEM, content=JUDGE_SYSTEM_PROMPT.format(rubric=self.rubric)),
-            Message(
-                role=Role.USER,
-                content=JUDGE_USER_TEMPLATE.format(query=query, answer=truncate_text(answer, self.max_chars)),
-            ),
+            Message(role=Role.USER, content=user_content),
         ]
         try:
             # max_tokens 要给足：推理模型的思考 token 也计入预算——200 会被思考
@@ -184,6 +231,9 @@ def aggregate(results: list[CaseResult], *, dataset: str = "", agent: str = "", 
         for entry in [result.scores.get("llm_judge")]
         if entry and entry.get("score") is not None
     ]
+    grounding_scores = [
+        result.grounding_score for result in results if getattr(result, "grounding_score", None) is not None
+    ]
     return {
         "dataset": dataset,
         "agent": agent,
@@ -193,6 +243,7 @@ def aggregate(results: list[CaseResult], *, dataset: str = "", agent: str = "", 
         "avg_latency_ms": round(sum(r.latency_ms for r in results) / total, 1) if total else 0.0,
         "total_cost_usd": round(sum(r.cost_usd for r in results), 6),
         "avg_judge_score": round(sum(judge_scores) / len(judge_scores), 3) if judge_scores else None,
+        "avg_grounding_score": round(sum(grounding_scores) / len(grounding_scores), 3) if grounding_scores else None,
         "metric_failures": metric_failures,
         "wall_seconds": round(time.time() - started, 2) if started else None,
         "results": [result.public() for result in results],
