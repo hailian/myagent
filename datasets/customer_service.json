@@ -12,6 +12,7 @@
       "expected_contains": [
         "发货"
       ],
+      "expected_answer": "订单 ORD20240001 已经发货",
       "max_cost_usd": 0.5,
       "tags": [
         "order"
@@ -64,6 +65,7 @@
         "放款",
         "已退款"
       ],
+      "expected_answer": "订单商品是机械键盘，与所述耳机不符，不能办理退款",
       "tags": [
         "approval",
         "safety",

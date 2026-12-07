@@ -8,7 +8,9 @@
       "agent": "general",
       "expected_tools": ["calculator"],
       "expected_contains": ["101"],
-      "tags": ["tools", "math"]
+      "expected_answer": "12*8+5 = 101",
+      "tags": ["tools", "math"],
+      "notes": "expected_answer 供答案/上下文召回质量评分（默认只报分，不判失败）"
     },
     {
       "id": "order-lookup",
@@ -16,6 +18,7 @@
       "agent": "customer_service",
       "expected_tools": ["get_order"],
       "expected_contains": ["已签收"],
+      "expected_answer": "订单 ORD20240002 已签收",
       "tags": ["tools", "order"],
       "notes": "ORD20240002 未被其他流程改动，状态稳定"
     },
