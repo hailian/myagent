@@ -60,7 +60,8 @@ async def main() -> None:
         run = await state.runner.get_run(run.id) or run
         await asyncio.sleep(0.05)
     for citation in run.citations:
-        print(f"  [来源 {citation['index']}] {citation['title']} (score={citation['score']})")
+        marker = "" if citation.get("cited") else "（未被正文引用）"
+        print(f"  [来源 {citation['index']}] {citation['title']} (score={citation['score']}){marker}")
     print(f"助手> {run.output}")
     await state.services.aclose()
 
