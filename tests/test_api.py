@@ -406,6 +406,9 @@ async def test_kb_ingest_search_delete(client):
     search = await http.post("/api/v1/kb/search", headers=auth_headers(EDITOR_KEY), json={"query": "怎么退货", "kb": "support"})
     results = search.json()["results"]
     assert results and "退货" in results[0]["text"]
+    # 各腿分数随命中返回（质量门与控制台诊断的数据面）
+    for field in ("vector_score", "lexical_score", "fused_score", "rerank_score"):
+        assert field in results[0], f"命中应携带 {field}"
     documents = (await http.get("/api/v1/kb/documents", headers=auth_headers(EDITOR_KEY), params={"kb": "support"})).json()
     assert any(d["id"] == document["id"] for d in documents["documents"])
     deleted = await http.delete(f"/api/v1/kb/documents/{document['id']}", headers=auth_headers(EDITOR_KEY))

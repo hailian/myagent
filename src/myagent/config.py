@@ -175,6 +175,9 @@ class RetrievalSettings(BaseModel):
     candidate_k: int = Field(default=30, ge=1)  # 每路召回进入融合的候选数
     bm25_k1: float = Field(default=1.5, ge=0)
     bm25_b: float = Field(default=0.75, ge=0, le=1)
+    # 相关度质量门：0 = 关闭（历史行为）。>0 时按 rerank_score（重排过）否则
+    # vector_score 过滤低相关命中；词法路由命中（无向量分）不受过滤。
+    min_score: float = Field(default=0.0, ge=0)
 
 
 class RerankSettings(BaseModel):

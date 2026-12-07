@@ -69,7 +69,12 @@ def route_query(query: str, router: str = "rules") -> str:
 
 @dataclass
 class RetrievedChunk:
-    """What retrieval hands to the agent (citation fields included)."""
+    """What retrieval hands to the agent (citation fields included).
+
+    各腿分数（vector/lexical/fused/rerank）供相关度质量门与控制台诊断用：
+    fused 之后 score 即融合分，重排后 score 被重排分覆盖而 fused_score 保留
+    融合分原值；词法路由命中只有 lexical_score。
+    """
 
     chunk_id: str
     document_id: str
@@ -81,6 +86,10 @@ class RetrievedChunk:
     page: int | None = None
     heading: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    vector_score: float | None = None
+    lexical_score: float | None = None
+    fused_score: float | None = None
+    rerank_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +102,10 @@ class RetrievedChunk:
             "heading": self.heading,
             "score": round(self.score, 4),
             "snippet": truncate_text(self.text, 200),
+            "vector_score": round(self.vector_score, 4) if self.vector_score is not None else None,
+            "lexical_score": round(self.lexical_score, 4) if self.lexical_score is not None else None,
+            "fused_score": round(self.fused_score, 4) if self.fused_score is not None else None,
+            "rerank_score": round(self.rerank_score, 4) if self.rerank_score is not None else None,
         }
 
 
@@ -311,6 +324,10 @@ class HybridRetriever:
                 weights=[self.lexical_weight, self.vector_weight if vector else 0.0],
             )
         by_id = {chunk.id: chunk for chunk in chunks}
+        # 各腿分数按 id 回填（余弦本就对全部块算过，无额外计算）
+        lexical_by_id = dict(lexical)
+        vector_by_id = dict(vector)
+        fused_by_id = dict(fused)
         results: list[RetrievedChunk] = []
         for _rank, (chunk_id, score) in enumerate(fused[:top_k]):
             chunk = by_id.get(chunk_id)
@@ -327,6 +344,9 @@ class HybridRetriever:
                     score=score,
                     page=chunk.page,
                     heading=chunk.heading,
+                    vector_score=vector_by_id.get(chunk.id),
+                    lexical_score=lexical_by_id.get(chunk.id),
+                    fused_score=fused_by_id.get(chunk.id),
                 )
             )
         if self.metrics is not None:
@@ -426,6 +446,7 @@ class LLMReranker:
             reranked += chunks[len(candidates) :]
             for position, chunk in enumerate(reranked):
                 chunk.score = round(1.0 / (position + 1), 4)
+                chunk.rerank_score = chunk.score
             return reranked
         except Exception:  # noqa: BLE001 - reranking is best-effort
             return chunks

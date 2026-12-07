@@ -755,6 +755,104 @@ async def test_rerank_settings_max_candidates_and_top_n(tmp_path: Path, monkeypa
     assert kb2._rerank_top_n is None
 
 
+# ───────────────────────── leg scores & quality gate ─────────────────────────
+class _FixedEmbedder:
+    """text → vector 固定映射：构造可控相似度（质量门过滤测试用）。"""
+
+    def __init__(self, table: dict[str, list[float]]) -> None:
+        import numpy as np
+
+        self._np = np
+        self.table = {k: np.asarray(v, dtype=np.float32) for k, v in table.items()}
+        self.calls = 0
+
+    async def embed(self, texts: list[str]):
+        self.calls += 1
+        return self._np.stack([self.table[t] for t in texts])
+
+    async def embed_one(self, text: str):
+        return self.table[text]
+
+
+def test_retrieved_chunk_carries_leg_scores(embedder: FakeEmbedder):
+    """混合命中带 vector/lexical/fused 三腿分数；to_dict 输出四字段；纯词法命中无向量分。"""
+
+    class FakeChunk:
+        def __init__(self, cid: str, text: str, embedding):
+            self.id, self.text, self.embedding = cid, text, embedding
+            self.document_id, self.kb, self.page, self.heading = "d", "kb", None, ""
+
+    import numpy as np
+
+    docs = [
+        FakeChunk("1", "7 天无理由退货政策说明", np.asarray(embedder.embed_sync(["7 天无理由退货政策说明"])[0])),
+        FakeChunk("2", "订单 ORD999 已发货", np.asarray(embedder.embed_sync(["订单 ORD999 已发货"])[0])),
+    ]
+    retriever = HybridRetriever()
+    for doc in docs:
+        retriever.bm25.add(doc.id, doc.text)
+    query_vec = np.asarray(embedder.embed_sync(["无理由退货"])[0])
+    hits = retriever.search("无理由退货", docs, query_vec, top_k=2)
+    assert hits[0].vector_score is not None and hits[0].lexical_score is not None
+    assert hits[0].fused_score == hits[0].score
+    payload = hits[0].to_dict()
+    assert {"vector_score", "lexical_score", "fused_score", "rerank_score"} <= set(payload)
+    assert payload["rerank_score"] is None
+    # 纯词法（query_vec=None，词法路由路径）：vector_score 为 None
+    lex_only = retriever.search("无理由退货", docs, None, top_k=2)
+    assert lex_only[0].vector_score is None and lex_only[0].lexical_score is not None
+
+
+async def test_min_score_filters_low_relevance(tmp_path: Path):
+    """质量门：vector_score 低于下限的命中剔除；默认 0 = 关闭（历史行为）。"""
+    table = {"q": [1.0, 0.0], "近的块文本": [0.99, 0.14], "远的块文本": [0.0, 1.0]}
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), _FixedEmbedder(table), min_score=0.5)
+    await kb.ingest_text("近的块文本", title="近")
+    await kb.ingest_text("远的块文本", title="远")
+    hits = await kb.search("q", top_k=5)
+    assert len(hits) == 1, f"cos=0 的块应被 min_score=0.5 过滤：{[h.chunk_id for h in hits]}"
+    assert hits[0].vector_score is not None and hits[0].vector_score >= 0.5
+    # 默认 0 = 关闭：两条都返回
+    kb2 = KnowledgeService(VectorStore(tmp_path / "kb2.db"), _FixedEmbedder(table))
+    await kb2.ingest_text("近的块文本", title="近")
+    await kb2.ingest_text("远的块文本", title="远")
+    assert len(await kb2.search("q", top_k=5)) == 2
+
+
+async def test_min_score_applies_to_rerank_scores(tmp_path: Path):
+    """质量门优先用重排分：注入带 rerank_score 的鸭子重排器（非 LLMReranker）验证。"""
+
+    class _FakeCEReranker:
+        max_candidates = 20
+
+        def __init__(self, scores: list[float]) -> None:
+            self.scores = scores
+
+        async def rerank(self, query: str, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+            for chunk, score in zip(chunks, self.scores, strict=False):
+                chunk.rerank_score = score
+                chunk.score = score
+            return sorted(chunks, key=lambda c: c.rerank_score or 0.0, reverse=True)
+
+    table = {"q": [1.0, 0.0], "近的块文本": [0.99, 0.14], "远的块文本": [0.0, 1.0]}
+    kb = KnowledgeService(
+        VectorStore(tmp_path / "kb.db"), _FixedEmbedder(table), reranker=_FakeCEReranker([0.9, 0.05]), min_score=0.3
+    )
+    await kb.ingest_text("近的块文本", title="近")
+    await kb.ingest_text("远的块文本", title="远")
+    hits = await kb.search("q", top_k=5, rerank=True)
+    assert len(hits) == 1 and hits[0].rerank_score == 0.9
+
+
+async def test_min_score_keeps_lexical_only_hits(tmp_path: Path, embedder: FakeEmbedder):
+    """词法路由命中无向量分，不受 min_score 过滤（BM25 分数量纲不可比，宁可放行）。"""
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder, router="rules", min_score=0.9)
+    await kb.ingest_text("订单 ORD20240001 已发货，物流已揽收。", title="物流")
+    hits = await kb.search("ORD20240001")
+    assert hits, "词法命中不应被 min_score 过滤"
+    assert hits[0].vector_score is None and hits[0].lexical_score is not None
+
+
 async def test_delete_document_removes_chunks_and_index(kb: KnowledgeService):
     doc = await kb.ingest_text(POLICY_MD, title="售后政策")
     stats = await kb.stats("default")

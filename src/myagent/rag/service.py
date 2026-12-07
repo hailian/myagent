@@ -44,6 +44,7 @@ class KnowledgeService:
         bm25_b: float = 0.75,
         router: str = "off",
         rerank_top_n: int | None = None,
+        min_score: float = 0.0,
     ) -> None:
         self.ocr = ocr
         self.store = store
@@ -61,6 +62,8 @@ class KnowledgeService:
         self._bm25_params: dict[str, float] = {"k1": bm25_k1, "b": bm25_b}
         # 重排后保留数上限（None = 跟随请求 top_k；来自 RerankSettings.top_n）
         self._rerank_top_n: int | None = rerank_top_n
+        # 相关度质量门下限（0 = 关闭；来自 RetrievalSettings.min_score）
+        self.min_score = min_score
         self.reranker = reranker
         self.metrics = metrics
         self._index_by_kb: dict[str, BM25Index] = {}
@@ -383,16 +386,28 @@ class KnowledgeService:
                 hit.title, hit.source = doc.title, doc.source or doc.metadata.get("filename", "")
             else:
                 hit.title, hit.source = "(已删除文档)", ""
-        if not will_rerank:
-            results = hits[:top_k]
-        else:
-            # _maybe_rerank 返回全量重排序；top_n（若配置）是重排后保留上限
-            ranked = await self._maybe_rerank(query, hits)
-            limit = min(top_k, self._rerank_top_n) if self._rerank_top_n else top_k
-            results = ranked[:limit]
+        # 质量门先于截断：不足 top_k 时由后续候选补位
+        ranked = hits if not will_rerank else await self._maybe_rerank(query, hits)
+        if self.min_score > 0:
+            ranked = self._apply_min_score(ranked)
+        limit = min(top_k, self._rerank_top_n) if (will_rerank and self._rerank_top_n) else top_k
+        results = ranked[:limit]
         if self.metrics is not None:
             self.metrics.observe("retrieval_latency_seconds", {"kb": kb or "all"}, time.perf_counter() - started)
         return results
+
+    def _apply_min_score(self, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        """相关度质量门：rerank_score（重排过）否则 vector_score 低于下限的命中剔除。
+
+        两者皆无（词法路由的纯 BM25 命中）不过滤——BM25 分数量纲与余弦/重排分
+        不可比，没有可靠的下限；宁可放行交给模型自行判断。
+        """
+        kept: list[RetrievedChunk] = []
+        for chunk in chunks:
+            reference = chunk.rerank_score if chunk.rerank_score is not None else chunk.vector_score
+            if reference is None or reference >= self.min_score:
+                kept.append(chunk)
+        return kept
 
     async def _maybe_rerank(self, query: str, hits: list[RetrievedChunk]) -> list[RetrievedChunk]:
         """鸭子类型调用重排器（任何带 ``async rerank(query, chunks)`` 的对象）。"""
@@ -545,6 +560,7 @@ def build_knowledge(
             "bm25_k1": retrieval.bm25_k1,
             "bm25_b": retrieval.bm25_b,
             "router": getattr(retrieval, "router", "off"),
+            "min_score": getattr(retrieval, "min_score", 0.0),
         }
         if retrieval is not None
         else {}

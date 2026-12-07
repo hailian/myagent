@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type KBDocument, type KBSearchHit } from "../api";
+import { formatLegScores } from "../lib/legScores";
 
 const ACCEPT = ".pdf,.md,.markdown,.txt,.docx,.html,.htm,.csv,.json";
 
@@ -166,15 +167,19 @@ export function KBView() {
         {hits !== null && (
           <div className="kb-hits">
             {hits.length === 0 && <div className="empty">没有命中的知识块</div>}
-            {hits.map((hit) => (
-              <div key={hit.chunk_id} className="kb-hit">
-                <div className="head">
-                  score={hit.score.toFixed(4)} · {hit.title}
-                  {hit.page ? ` · 第 ${hit.page} 页` : ""} · {hit.kb}
+            {hits.map((hit) => {
+              const legScores = formatLegScores(hit);
+              return (
+                <div key={hit.chunk_id} className="kb-hit">
+                  <div className="head">
+                    score={hit.score.toFixed(4)}
+                    {legScores ? ` · ${legScores}` : ""} · {hit.title}
+                    {hit.page ? ` · 第 ${hit.page} 页` : ""} · {hit.kb}
+                  </div>
+                  <pre>{hit.text.slice(0, 300)}</pre>
                 </div>
-                <pre>{hit.text.slice(0, 300)}</pre>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

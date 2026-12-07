@@ -97,6 +97,11 @@ export interface KBSearchHit {
   score: number;
   page: number | null;
   heading: string;
+  // 各腿分数（相关度质量门诊断用；旧后端/词法路由命中可为 null/缺省）
+  vector_score?: number | null;
+  lexical_score?: number | null;
+  fused_score?: number | null;
+  rerank_score?: number | null;
 }
 
 export interface EvalReport {
