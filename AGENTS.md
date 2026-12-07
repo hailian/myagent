@@ -9,10 +9,11 @@
 ## 黄金法则
 
 1. **测试必须离线**：`make test` 不允许任何真实网络调用。代理循环用 `ScriptedLLM`（`tests/test_agent_kernel.py::make_kernel`），Provider 路径用进程内 ASGI 假服务（`tests/mock_openai.py`），嵌入用 `FakeEmbedder`，OCR 模型权重缺失时测试要 `skipif` 跳过（参照 `tests/test_rag.py::_ocr_model_available`）。
-2. **改完必跑**：`make lint && make test`。当前基线 540 个用例（本机 539 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过；另控制台 89 个 vitest 用例：`make web-test`；前端 lint：`make web-lint`）——新增功能必须带测试，不允许让基线倒退。
+2. **改完必跑**：`make lint && make test`。当前基线 592 个用例（本机 590 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例 `test_approval_race_keeps_resumed_execution_events`（本机偶发：模拟的竞态窗口取决于 decide_approval 与停车事件落库的相对时机，HEAD 基线上亦偶发；排查回归前先复跑多次确认）；另控制台 100 个 vitest 用例：`make web-test`；前端 lint：`make web-lint`）——新增功能必须带测试，不允许让基线倒退。
 3. **core 层不 import fastapi**：`src/myagent/core/` 是纯领域层；HTTP 语义只属于 `server/`。错误用 `errors.py` 的领域异常体系（对外统一序列化为 `{"error": {code, message, details, retryable}}`）。
 4. **事件协议是唯一出口**：运行期事件一律通过 `core/events.py` 的 `EventEmitter` 发出，SSE 推送、run_events 持久化、评测回放三处共用；新增事件类型要三处消费者都能处理。
 5. **弱模型不信任裸 JSON**：所有解析模型 JSON 输出的地方走 `utils.extract_json`（含修复），并设计好解析失败的降级路径（参照 `SupervisorLoop._decide` 的重试 + 原文兜底）。
+6. **引用编号只有一个出处**：给模型看编号的证据一律经 `core/provenance.py::EvidencePool` 登记（检索类工具先登记再渲染），正文 `[n]` 解析与句级归属走 `core/provenance.py`（`find_markers`/`resolve_citations`），评测器与前端共用同一识别口径，不另写正则；接地判定走 `core/grounding.py`。
 
 ## 常用命令
 
@@ -44,6 +45,8 @@ src/myagent/
 │   ├── agents/spec.py   # AgentSpec + AgentRegistry + PromptAssets（agents.yaml 热加载——手动触发：改文件后调 POST /api/v1/agents/refresh-assets，无文件监听）
 │   ├── llm/             # OpenAI 兼容 Provider、重试熔断降级、路由、Embedding
 │   ├── runtime/runner.py# 会话/run 生命周期、SSE、审批恢复、增量会话持久化
+│   ├── provenance.py    # 证据台账（EvidencePool：run 级统一编号/审批接回）+ 正文 [n] 解析与句级归属
+│   ├── grounding.py     # 答案级接地检查（逐结论词法/NLI/LLM、弃答、flag/annotate/block）
 │   ├── cache.py         # 精确+语义应答缓存（进程内存态）
 │   └── context_engineering.py / memory.py / guardrails.py
 ├── rag/                 # 解析/分块/混合检索（BM25+向量，RRF/加权和融合、规则路由）/重排（LLM/cross-encoder）/PP-OCRv6 OCR/Qdrant 后端

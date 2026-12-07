@@ -78,7 +78,7 @@ make test                     # 全量测试（离线，无需网络）
 - **API**：SSRF 防护的 HTTP 工具（私网/元数据地址拦截、逐跳重定向校验）
 - **数据库**：只读 SQL 工具——单语句 SELECT 白名单 + SQLite authorizer 双保险
 - **搜索**：Tavily / 静态语料后端可插拔
-- **RAG 知识库**：文档解析（MD/PDF/DOCX/HTML，含扫描件 OCR 回退）→ 结构感知分块 → 混合检索（BM25+向量，RRF / 逐路归一化加权和两档融合可调）→ 规则查询路由（编号型查询只走词法腿）→ 重排（LLM 清单式 / 本地 cross-encoder 二选一）→ 相关度质量门（`min_score` 过滤，各腿分数随命中返回）→ 引用溯源（`rag/`）
+- **RAG 知识库**：文档解析（MD/PDF/DOCX/HTML，含扫描件 OCR 回退）→ 结构感知分块 → 混合检索（BM25+向量，RRF / 逐路归一化加权和两档融合可调）→ 规则查询路由（编号型查询只走词法腿）→ 重排（LLM 清单式 / 本地 cross-encoder 二选一）→ 相关度质量门（`min_score` 过滤，各腿分数随命中返回）→ 引用溯源（run 级证据台账统一编号 + 正文 `[n]` 解析与句级归属 + 答案级接地检查与弃答路径，`core/provenance.py`、`core/grounding.py`）
 - **MCP**：客户端桥接 stdio/Streamable HTTP 远端服务器（含重连与注解→风险级映射），服务端把平台工具反向暴露为 MCP server（`core/tools/mcp_client.py`、`mcp_server.py`）
 - **扫描版 PDF OCR**：无文本层的扫描件自动回退到 OCR——官方 PP-OCRv6 small ONNX 权重（纯 CPU、无 paddle 运行时，`rag/ocr_ppocrv6.py`），pymupdf 栅格化 + DB 检测 + CTC 识别，`MYAGENT_OCR__ENABLED=auto` 默认在文本层少于 30 字符时触发（装 `myagent[ocr]` extra 启用）；rec 整页批量推理、det 短边按文字密度自适应（736→1280，密集小字页提检出率）、扫描件倾斜自动校正（`MYAGENT_OCR__DESKEW=false` 可关）
 - **企业内部系统**：订单/工单等业务工具（`tools/business.py`）演示内部系统集成模式
@@ -95,8 +95,8 @@ make test                     # 全量测试（离线，无需网络）
 
 ### 评测与可观测
 
-- **评测**：JSON 评测集（内容断言/工具召回/引用义务/延迟成本预算）+ LLM 评审员；运行器走与生产同一条 Runner 路径；报告持久化 + 控制台可视化（`evals/`、`datasets/`）
-- **指标**：Prometheus 文本端点 `/metrics`（LLM 延迟/Token/成本、工具成功率、检索延迟、缓存命中）
+- **评测**：JSON 评测集（内容断言/工具召回/引用义务与实际引用/弃答义务/接地度下限/延迟成本预算）+ LLM 评审员（带被引来源片段核依据）；运行器走与生产同一条 Runner 路径；报告持久化 + 控制台可视化（`evals/`、`datasets/`）
+- **指标**：Prometheus 文本端点 `/metrics`（LLM 延迟/Token/成本、工具成功率、检索延迟与零召回率、缓存命中、接地检查与接地度分布）
 - **追踪**：run/tool span 经 OTLP 桥接导出 OpenTelemetry（可配 endpoint）；控制台时间线为运行事件时间轴（LLM/工具分项耗时；trace_json 持久化未启用）
 
 ### 效果/稳定性/成本优化
@@ -136,7 +136,7 @@ src/myagent/
 ```
 
 **请求路径**（一次对话）：
-`POST /chat` → 订阅事件队列 → Runner 启动 run → 护栏检查 → 缓存查询 → 循环（路由选模型 → 流式调用 → 工具权限/审批门 → 结果回传）→ 输出护栏/脱敏 → 事件扇出（SSE）→ 会话/事件/审计持久化 → 记忆抽取 → 缓存写入。
+`POST /chat` → 订阅事件队列 → Runner 启动 run → 护栏检查 → 缓存查询 → 循环（路由选模型 → 流式调用 → 工具权限/审批门 → 结果回传）→ 输出护栏/脱敏 → 引用解析与答案级接地检查（`grounding.checked` 事件；默认 flag 不改写）→ 事件扇出（SSE）→ 会话/事件/审计持久化 → 记忆抽取 → 缓存写入。
 
 ## 安全设计（LLM 写代码 = 敌意输入）
 
@@ -156,7 +156,7 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 make coverage    # 测试 + 覆盖率报告（门槛 78%；本机禁网口径约 91.4%（`make coverage`），CI 口径随可选依赖跳过略有漂移）
 ```
 
-21 个测试文件、540 用例（本机 539 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、重排鲁棒性、质量门、cross-encoder 降级）；评测通过率。控制台前端另有 89 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示）+ eslint。
+23 个测试文件、592 用例（本机 590 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例，本机与上一基线 HEAD 上均偶发、与本批改动无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、重排鲁棒性、质量门、cross-encoder 降级）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率。控制台前端另有 100 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度）+ eslint。
 
 ```bash
 cd web && npm test && npm run lint   # 或 make web-test / make web-lint
@@ -197,6 +197,7 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 | `MYAGENT_MEMORY__*` / `CONTEXT__*` / `CACHE__*` / `AGENT__*` | 记忆/上下文预算/缓存/预算与审批策略 |
 | `MYAGENT_RETRIEVAL__*` | 混合检索：`FUSION`（rrf/weighted）、`RRF_K`、`VECTOR_WEIGHT`/`LEXICAL_WEIGHT`、`CANDIDATE_K`（每路召回数）、`BM25_K1`/`BM25_B`、`ROUTER`（rules=编号型查询只走词法腿，默认；off）、`MIN_SCORE`（相关度下限，0=关闭） |
 | `MYAGENT_RERANK__*` | 重排：`ENABLED`（默认 false）、`PROVIDER`（llm=清单式 / cross_encoder=本地交叉编码器，后者需 `pip install -e ".[rerank]"`）、`MODEL`、`MAX_CANDIDATES`（进入重排的融合候选上限，默认 20）、`TOP_N`（重排后保留上限，缺省跟随请求 top_k）、`BATCH_SIZE`、`CACHE_DIR` |
+| `MYAGENT_GROUNDING__*` | 答案级接地检查（防幻觉，默认 flag 只记录不改写）：`ACTION`（flag/annotate/block/off）、`MIN_SCORE`（接地度下限 0.6）、`MIN_SUPPORT`（单条结论词法支撑下限 0.45）、`PROVIDER`（lexical/nli/llm）、`NLI_MODEL`、`NLI_THRESHOLD`（0.5）、`REGENERATE`（未接地时带未支撑结论重问一次，默认 false）、`MAX_CLAIMS`（40）。代理分档经 agents.yaml 的 `grounding` 字段覆盖（strict/advisory/off，缺省 use_knowledge→strict） |
 | `MYAGENT_RATE_LIMIT__*` / `MYAGENT_CACHE__REDIS_URL` | 限流（每分钟 general/chat 配额、每会话并发 run 上限）与应答缓存的 Redis 共享层（多副本；不可达自动回退进程内） |
 | `MYAGENT_OPS_PUBLIC` | `true` 时豁免 `/metrics` `/docs` `/redoc` `/openapi.json` 的认证（仅限网关/网络隔离的可信边界，如 Prometheus 无凭据抓取）；默认 false 一律需认证 |
 | `MYAGENT_ENVIRONMENT` | `development`（默认）/ `test` / `production`——production 启动时逐项拒绝不安全配置（弱 key、debug、CORS `*`、审计/限流关闭、默认沙箱目录、弱 JWT secret），**生产部署必须显式设置** |
@@ -204,6 +205,10 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 
 ## 已知边界
 
+- 引用溯源与接地检查（`MYAGENT_GROUNDING__*`）：词法层对强改写（同义换句且低词面重叠）会误报"支撑不足"——需要更准的判定时启用 `PROVIDER=nli`（本地 NLI，数字核对照常）或 `llm`（chat 模型评审）；默认阈值 `MIN_SUPPORT`/`MIN_SCORE` 未经真实语料校准，接入业务前先用自带评测集验证；NLI 默认模型的中文准确率以模型卡 XNLI 数字为准，短句蕴含判断需业务语料复核
+- 语义缓存命中的回答直接回放（不重新接地）——KB 更新依赖既有失效机制（KB 变更清缓存）兜底；跨轮（多轮会话）来源编号不保证稳定——每轮重新编号，映射随每条消息的 citations 自带
+- `annotate`/`block` 对正文的改写发生在 `message.completed` 之后：已流出的 delta 无法撤回，控制台以 `grounding.checked` 的最终正文整段替换（与输出护栏同一边界，见「安全设计」）
+- 评测的 `must_abstain` 断言前提是知识库确为空——有历史数据的环境会命中旧文档作答，按部署环境显式启用
 - RAG 检索为进程内暴力扫描：每次查询把 KB 全部块（文本+向量）读入内存做 NumPy 余弦 + BM25 融合，无 ANN 索引、无 top-k 下推——千块级 KB 适用。Qdrant 后端（`vector_store.backend=qdrant`）只把向量**存储**外置，检索路径仍是全量拉取后本地打分（无服务端检索下推），不改变该规模上限；更大规模需自行加召回下推或接带 ANN 的检索服务
 - 扫描版 PDF 的 OCR 依赖官方 PP-OCRv6 small ONNX 权重（首次使用自动从 hf-mirror 下载到 `data/models/ppocrv6/`，约 30MB）；纯图片型手写字/艺术字识别精度有限
 - 本地 cross-encoder 重排（`MYAGENT_RERANK__PROVIDER=cross_encoder`）依赖 sentence-transformers（`pip install -e ".[rerank]"`，拉起 torch——CPU 部署建议先装 CPU 版 torch 再装本 extra）；`bge-reranker-base` 权重约 1.1GB，首次重排自动从 hf-mirror 下载到 `data/models/reranker/`，加载/推理失败自动回落融合序（60s 冷却后重试），不阻断检索
