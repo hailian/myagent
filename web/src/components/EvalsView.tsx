@@ -8,8 +8,41 @@ interface Comparison {
   pass_rate: { current: number; baseline: number; delta: number };
   avg_latency_ms: { current: number; baseline: number; delta: number };
   total_cost_usd: { current: number; baseline: number; delta: number };
+  quality?: Record<string, { current: number; baseline: number; delta: number }>;
   transitions: { fixed: string[]; regressed: string[]; still_passing: string[]; still_failing: string[] };
   verdict: string;
+}
+
+// 质量指标中文标签（与后端 QUALITY_KEYS 对应；未知键原样展示）
+const QUALITY_LABELS: Record<string, string> = {
+  faithfulness: "忠实度",
+  answer_recall: "答案召回",
+  context_recall: "上下文召回",
+  source_recall: "来源召回",
+  citation_recall: "引用召回",
+};
+
+/** 逐用例 scores 里的质量条目（键在标签表内且值为对象）。 */
+function qualityEntries(scores: EvalReport["results"][number]["scores"]): { key: string; label: string; entry: Record<string, unknown> }[] {
+  return Object.entries(scores)
+    .filter(([key, value]) => QUALITY_LABELS[key] && value !== null && typeof value === "object")
+    .map(([key, value]) => ({ key, label: QUALITY_LABELS[key], entry: value as Record<string, unknown> }));
+}
+
+function qualityScoreText(entry: Record<string, unknown>): string {
+  return typeof entry.score === "number" ? String(entry.score) : "N/A";
+}
+
+/** 质量条目明细：未支撑结论 / 遗漏要点（后端截断到前 3 条）。 */
+function qualityDetailText(entry: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (Array.isArray(entry.unsupported) && entry.unsupported.length > 0) {
+    parts.push(`未支撑：${(entry.unsupported as unknown[]).map(String).join("；")}`);
+  }
+  if (Array.isArray(entry.missing) && entry.missing.length > 0) {
+    parts.push(`遗漏：${(entry.missing as unknown[]).map(String).join("；")}`);
+  }
+  return parts.join(" · ");
 }
 
 const LAST_REPORT_KEY = "myagent.lastEvalReport";
@@ -100,7 +133,8 @@ export function EvalsView() {
   const openHistoryReport = async (evalId: string, row: Record<string, unknown>) => {
     setError("");
     try {
-      const { results } = await api.evalResults(evalId);
+      // 服务端随行返回质量均值（条目存于 score_json 现算）；旧后端/旧评测无该键 → undefined
+      const { results, quality } = await api.evalResults(evalId);
       setReport({
         eval_id: evalId,
         dataset: String(row.dataset ?? ""),
@@ -111,6 +145,7 @@ export function EvalsView() {
         avg_latency_ms: Number(row.avg_latency_ms ?? 0),
         total_cost_usd: Number(row.cost_usd ?? 0),
         avg_judge_score: row.avg_judge_score === undefined ? null : Number(row.avg_judge_score),
+        quality,
         metric_failures: {},
         results: results.map((r) => ({
           ...r,
@@ -232,8 +267,19 @@ export function EvalsView() {
               <pre style={{ whiteSpace: "pre-wrap" }}>
                 {`通过率  ${comparison.pass_rate.baseline} → ${comparison.pass_rate.current} (Δ${comparison.pass_rate.delta})\n` +
                   `平均延迟 ${Math.round(comparison.avg_latency_ms.baseline)} → ${Math.round(comparison.avg_latency_ms.current)}ms\n` +
-                  `成本    $${comparison.total_cost_usd.baseline.toFixed(4)} → $${comparison.total_cost_usd.current.toFixed(4)}`}
+                  `成本    $${comparison.total_cost_usd.baseline.toFixed(4)} → $${comparison.total_cost_usd.current.toFixed(4)}` +
+                  Object.entries(comparison.quality ?? {})
+                    .map(([key, v]) => `\n${QUALITY_LABELS[key] ?? key}  ${v.baseline} → ${v.current} (Δ${v.delta})`)
+                    .join("")}
               </pre>
+              {comparison.quality && (
+                <div style={{ color: "var(--red)", fontSize: 12 }}>
+                  {Object.entries(comparison.quality)
+                    .filter(([, v]) => v.delta < 0)
+                    .map(([key, v]) => `${QUALITY_LABELS[key] ?? key}退化 ${v.delta}`)
+                    .join("，")}
+                </div>
+              )}
               {comparison.transitions.fixed.length > 0 && (
                 <div style={{ color: "var(--green)", fontSize: 12 }}>修复：{comparison.transitions.fixed.join(", ")}</div>
               )}
@@ -264,22 +310,48 @@ export function EvalsView() {
               {report.avg_judge_score !== null && report.avg_judge_score !== undefined && (
                 <div className="card">LLM 评分<b>{report.avg_judge_score}</b></div>
               )}
+              {Object.entries(report.quality ?? {})
+                .filter(([, v]) => v && typeof v.avg === "number")
+                .map(([key, v]) => (
+                  <div key={key} className="card" title={`质量均值（${v.cases} 例有分，N/A 不参与）`}>
+                    {QUALITY_LABELS[key] ?? key}<b>{v.avg.toFixed(2)}</b>
+                  </div>
+                ))}
             </div>
             <table className="grid">
               <thead>
-                <tr><th>用例</th><th>结果</th><th>失败指标</th><th>工具</th><th>延迟</th></tr>
+                <tr><th>用例</th><th>结果</th><th>失败指标</th><th>质量</th><th>工具</th><th>延迟</th></tr>
               </thead>
               <tbody>
                 {report.results.map((row) => {
-                  // 与后端 failed_metric_names 同款：llm_judge 条目无 pass 键（通过与否已联动 row.passed），不计为失败指标
+                  // 与后端 failed_metric_names 同款：llm_judge/未设阈值的质量条目无 pass 键
+                  // （通过与否已联动 row.passed），不计为失败指标
                   const failedMetrics = Object.entries(row.scores)
                     .filter(([, v]) => v !== null && typeof v === "object" && "pass" in v && !(v as { pass?: boolean }).pass)
                     .map(([k]) => k);
+                  const quality = qualityEntries(row.scores);
                   return (
                     <tr key={row.case_id}>
                       <td><b>{row.case_id}</b></td>
                       <td className={row.passed ? "pass" : "fail"}>{row.passed ? "✓ 通过" : "✗ 失败"}</td>
                       <td style={{ color: "var(--amber)", fontSize: 12 }}>{failedMetrics.join(", ") || "—"}</td>
+                      <td style={{ fontSize: 12 }}>
+                        {quality.length === 0 ? (
+                          <span style={{ color: "var(--muted)" }}>—</span>
+                        ) : (
+                          <details>
+                            <summary style={{ cursor: "pointer" }}>
+                              {quality.map((q) => `${q.label} ${qualityScoreText(q.entry)}`).join(" · ")}
+                            </summary>
+                            <div style={{ color: "var(--muted)", marginTop: 4 }}>
+                              {quality.map((q) => {
+                                const detail = qualityDetailText(q.entry);
+                                return <div key={q.key}>{detail ? `${q.label} · ${detail}` : q.label}</div>;
+                              })}
+                            </div>
+                          </details>
+                        )}
+                      </td>
                       <td style={{ fontSize: 12, color: "var(--muted)" }}>{row.tool_calls.join(", ") || "—"}</td>
                       <td>{Math.round(row.latency_ms)}ms</td>
                     </tr>

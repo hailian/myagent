@@ -116,6 +116,12 @@ export interface KBSearchHit {
   rerank_score?: number | null;
 }
 
+/** 论点级质量均值（faithfulness/各召回；只统计有分的用例，键按产出情况出现）。 */
+export interface QualityMeans {
+  avg: number;
+  cases: number;
+}
+
 export interface EvalReport {
   eval_id: string;
   dataset: string;
@@ -126,11 +132,12 @@ export interface EvalReport {
   avg_latency_ms: number;
   total_cost_usd: number;
   avg_judge_score?: number | null;
+  quality?: Record<string, QualityMeans>;
   metric_failures: Record<string, number>;
   results: {
     case_id: string;
     passed: boolean;
-    scores: Record<string, { pass?: boolean; [k: string]: unknown }>;  // llm_judge 条目无 pass 键
+    scores: Record<string, { pass?: boolean; [k: string]: unknown }>;  // llm_judge 与质量条目（未设阈值）无 pass 键
     output: string;
     tool_calls: string[];
     latency_ms: number;
@@ -218,7 +225,7 @@ export const api = {
   agents: () => request<{ agents: AgentInfo[] }>("/api/v1/agents"),
   evals: () => request<{ runs: Record<string, unknown>[] }>("/api/v1/evals"),
   evalResults: (evalId: string) =>
-    request<{ results: { case_id: string; passed: boolean; scores: Record<string, unknown>; output: string; latency_ms: number; cost_usd: number; tool_calls?: string[] }[] }>(
+    request<{ results: { case_id: string; passed: boolean; scores: Record<string, unknown>; output: string; latency_ms: number; cost_usd: number; tool_calls?: string[] }[]; quality?: Record<string, QualityMeans> }>(
       `/api/v1/evals/${evalId}`,
     ),
   evalCompare: (current: string, baseline: string) =>
