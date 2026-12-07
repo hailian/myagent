@@ -158,7 +158,7 @@ class BM25Index:
 
 def rrf_fuse(
     *rankings: list[tuple[str, float]],
-    k: int = 60,
+    k: float = 60,
     weights: list[float] | None = None,
 ) -> list[tuple[str, float]]:
     """Reciprocal Rank Fusion over ranked (id, score) lists."""
@@ -167,6 +167,30 @@ def rrf_fuse(
     for weight, ranking in zip(weights, rankings, strict=False):
         for rank, (chunk_id, _score) in enumerate(ranking):
             fused[chunk_id] = fused.get(chunk_id, 0.0) + weight / (k + rank + 1)
+    return sorted(fused.items(), key=lambda item: item[1], reverse=True)
+
+
+def weighted_fuse(
+    *rankings: list[tuple[str, float]],
+    weights: list[float] | None = None,
+) -> list[tuple[str, float]]:
+    """加权求和融合：各路分数先按该路最大值归一化再加权累加。
+
+    与 RRF 的取舍（Enterprise-RAG-System 同款）：RRF 只用名次、对分数量纲免疫；
+    weighted 保留"第 1 名比第 5 名相关多少"的信息，适合各路分数自身可比的场景。
+    某路最大分 ≤ 0（BM25 全零命中、全负相似度）时跳过该路——0 作除数会把该路
+    全体放大成 NaN/inf，参照实现此处会用负数归一化得出错误排序。
+    """
+    weights = weights or [1.0] * len(rankings)
+    fused: dict[str, float] = {}
+    for weight, ranking in zip(weights, rankings, strict=False):
+        if not ranking or weight <= 0:
+            continue
+        max_score = max(score for _cid, score in ranking)
+        if max_score <= 0:
+            continue
+        for chunk_id, score in ranking:
+            fused[chunk_id] = fused.get(chunk_id, 0.0) + weight * (score / max_score)
     return sorted(fused.items(), key=lambda item: item[1], reverse=True)
 
 
@@ -180,11 +204,17 @@ class HybridRetriever:
         metrics: Any | None = None,
         vector_weight: float = 1.0,
         lexical_weight: float = 1.0,
+        fusion: str = "rrf",
+        rrf_k: float = 60.0,
+        candidate_k: int = 30,
     ) -> None:
         self.bm25 = bm25 or BM25Index()
         self.metrics = metrics
         self.vector_weight = vector_weight
         self.lexical_weight = lexical_weight
+        self.fusion = fusion
+        self.rrf_k = rrf_k
+        self.candidate_k = candidate_k
 
     def search(
         self,
@@ -193,18 +223,20 @@ class HybridRetriever:
         embedder: Any,
         *,
         top_k: int = 8,
-        candidate_k: int = 30,
+        candidate_k: int | None = None,
         bm25: BM25Index | None = None,
     ) -> list[RetrievedChunk]:
         """Return fused candidates as :class:`RetrievedChunk` (documents resolved by caller).
 
         ``bm25``：与本次检索范围一致的词法索引（单 KB 或全库合并视图）；
         缺省回落到构造时传入的索引。调用方不传且构造时也无索引时词法腿为空。
+        ``candidate_k``：每路召回数，缺省用构造时的实例值。
         """
         if not chunks:
             return []
+        per_leg = candidate_k if candidate_k is not None else self.candidate_k
         # lexical leg
-        lexical = (bm25 or self.bm25).search(query, top_k=candidate_k)
+        lexical = (bm25 or self.bm25).search(query, top_k=per_leg)
         # semantic leg — chunks embedded with a *different* model (dimension
         # mismatch) must not poison the stack; they simply drop out of the
         # vector leg and remain reachable through the BM25 leg.
@@ -224,13 +256,21 @@ class HybridRetriever:
         if embedded:
             matrix = np.stack([chunk.embedding for chunk in embedded])
             sims = cosine_similarity_rows(query_vec, matrix)
-            order = np.argsort(-sims)[:candidate_k]
+            order = np.argsort(-sims)[:per_leg]
             vector = [(embedded[int(i)].id, float(sims[int(i)])) for i in order]
-        fused = rrf_fuse(
-            lexical,
-            vector,
-            weights=[self.lexical_weight, self.vector_weight if vector else 0.0],
-        )
+        if self.fusion == "weighted":
+            fused = weighted_fuse(
+                lexical,
+                vector,
+                weights=[self.lexical_weight, self.vector_weight if vector else 0.0],
+            )
+        else:
+            fused = rrf_fuse(
+                lexical,
+                vector,
+                k=self.rrf_k,
+                weights=[self.lexical_weight, self.vector_weight if vector else 0.0],
+            )
         by_id = {chunk.id: chunk for chunk in chunks}
         results: list[RetrievedChunk] = []
         for _rank, (chunk_id, score) in enumerate(fused[:top_k]):
@@ -321,4 +361,4 @@ class LLMReranker:
             return chunks
 
 
-__all__ = ["BM25Index", "HybridRetriever", "LLMReranker", "RetrievedChunk", "rrf_fuse"]
+__all__ = ["BM25Index", "HybridRetriever", "LLMReranker", "RetrievedChunk", "rrf_fuse", "weighted_fuse"]

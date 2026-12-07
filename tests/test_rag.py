@@ -12,7 +12,7 @@ from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.errors import PermissionDeniedError, RetrievalError
 from myagent.rag.chunking import Chunk, chunk_text, chunk_with_metadata
 from myagent.rag.parsers import guess_title, parse_file
-from myagent.rag.retriever import BM25Index, HybridRetriever, LLMReranker, rrf_fuse
+from myagent.rag.retriever import BM25Index, HybridRetriever, LLMReranker, rrf_fuse, weighted_fuse
 from myagent.rag.service import KnowledgeService
 from myagent.rag.store import Document, StoredChunk, VectorStore
 from myagent.security.permissions import Principal
@@ -443,6 +443,100 @@ def test_rrf_fusion_prefers_consensus():
     fused = rrf_fuse([("a", 10.0), ("b", 9.0), ("c", 8.0)], [("b", 0.9), ("a", 0.8)])
     assert fused[0][0] == "a"  # top of both lists wins
     assert {cid for cid, _ in fused} == {"a", "b", "c"}
+
+
+def test_rrf_fuse_k_and_weights_by_formula():
+    """RRF 的 k 与权重按公式生效（融合参数配置化的契约）。"""
+    lex, vec = [("a", 10.0), ("b", 9.0)], [("c", 0.9)]
+    scores = dict(rrf_fuse(lex, vec))
+    assert abs(scores["a"] - 1 / 61) < 1e-12 and abs(scores["c"] - 1 / 61) < 1e-12
+    assert abs(scores["b"] - 1 / 62) < 1e-12
+    weighted = dict(rrf_fuse(lex, vec, weights=[3.0, 1.0]))
+    assert abs(weighted["a"] - 3 / 61) < 1e-12 and abs(weighted["b"] - 3 / 62) < 1e-12
+    assert abs(weighted["c"] - 1 / 61) < 1e-12
+    assert abs(dict(rrf_fuse(lex, vec, k=1))["b"] - 1 / 3) < 1e-12
+
+
+def test_weighted_fuse_normalizes_per_list():
+    """加权和融合：各路分数先按该路最大值归一化再加权累加（保留分差信息）。"""
+    fused = weighted_fuse([("a", 10.0), ("b", 5.0)], [("b", 0.9), ("c", 0.3)])
+    scores = dict(fused)
+    assert [cid for cid, _ in fused] == ["b", "a", "c"]
+    assert abs(scores["b"] - 1.5) < 1e-9  # 0.5（词法归一化）+ 1.0（向量第 1）
+    assert abs(scores["a"] - 1.0) < 1e-9
+    assert abs(scores["c"] - 1 / 3) < 1e-9
+    half = dict(weighted_fuse([("a", 10.0)], [("b", 1.0)], weights=[0.5, 0.5]))
+    assert abs(half["a"] - 0.5) < 1e-9 and abs(half["b"] - 0.5) < 1e-9
+
+
+def test_weighted_fuse_skips_empty_and_nonpositive_lists():
+    """空列表与最大分 ≤ 0 的列表跳过（0 作除数会产生 NaN/inf）。"""
+    assert weighted_fuse([], [("a", 2.0)]) == [("a", 1.0)]
+    assert weighted_fuse([("a", 0.0), ("b", -1.0)], [("c", 1.0)]) == [("c", 1.0)]
+    assert weighted_fuse([], []) == []
+
+
+def test_hybrid_retriever_weighted_fusion(embedder: FakeEmbedder):
+    """fusion="weighted" 走原始归一化分路径：双路第 1 的块分数接近 1（RRF 只有 1/61 量级）。"""
+
+    class FakeChunk:
+        def __init__(self, cid: str, text: str, embedding):
+            self.id, self.text, self.embedding = cid, text, embedding
+            self.document_id, self.kb, self.page, self.heading = "d", "kb", None, ""
+
+    import numpy as np
+
+    docs = [
+        FakeChunk("1", "7 天无理由退货政策说明", np.asarray(embedder.embed_sync(["7 天无理由退货政策说明"])[0])),
+        FakeChunk("2", "订单 ORD999 已发货", np.asarray(embedder.embed_sync(["订单 ORD999 已发货"])[0])),
+    ]
+    retriever = HybridRetriever(fusion="weighted")
+    for doc in docs:
+        retriever.bm25.add(doc.id, doc.text)
+    query_vec = np.asarray(embedder.embed_sync(["无理由退货"])[0])
+    hits = retriever.search("无理由退货", docs, query_vec, top_k=2)
+    assert hits and hits[0].chunk_id == "1"
+    # weighted 走原始归一化分（各路头名 1.0 量级）；同数据下 RRF 只有 1/61 量级
+    assert hits[0].score > 0.5, f"weighted 融合应保留归一化分差：{hits[0].score}"
+    rrf_hits = HybridRetriever().search("无理由退货", docs, query_vec, top_k=2)
+    assert rrf_hits[0].score < 0.05, f"RRF 分数应为 1/(k+rank) 量级：{rrf_hits[0].score}"
+
+
+async def test_build_knowledge_applies_retrieval_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """嵌套环境变量驱动的融合/召回参数经 build_knowledge 全部生效（原先全部硬编码）。"""
+    from myagent.config import Settings
+    from myagent.rag.service import build_knowledge
+
+    monkeypatch.setenv("MYAGENT_RETRIEVAL__FUSION", "weighted")
+    monkeypatch.setenv("MYAGENT_RETRIEVAL__RRF_K", "90")
+    monkeypatch.setenv("MYAGENT_RETRIEVAL__VECTOR_WEIGHT", "0.7")
+    monkeypatch.setenv("MYAGENT_RETRIEVAL__LEXICAL_WEIGHT", "0.3")
+    monkeypatch.setenv("MYAGENT_RETRIEVAL__CANDIDATE_K", "12")
+    monkeypatch.setenv("MYAGENT_RETRIEVAL__BM25_K1", "1.2")
+    monkeypatch.setenv("MYAGENT_RETRIEVAL__BM25_B", "0.6")
+    settings = Settings(environment="test", data_dir=tmp_path / "data", _env_file=None)
+    kb = build_knowledge(settings, FakeEmbedder(64))
+    assert kb.retriever.fusion == "weighted"
+    assert kb.retriever.rrf_k == 90
+    assert kb.retriever.vector_weight == 0.7 and kb.retriever.lexical_weight == 0.3
+    assert kb.retriever.candidate_k == 12
+    assert kb._bm25_params == {"k1": 1.2, "b": 0.6}
+    assert kb._kb_index("fresh").k1 == 1.2 and kb._kb_index("fresh").b == 0.6
+
+
+async def test_build_knowledge_defaults_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """不配置 retrieval 时回落历史硬编码值（行为不变）。"""
+    from myagent.config import Settings
+    from myagent.rag.service import build_knowledge
+
+    for var in ("MYAGENT_RETRIEVAL__FUSION", "MYAGENT_RETRIEVAL__RRF_K", "MYAGENT_RETRIEVAL__BM25_K1"):
+        monkeypatch.delenv(var, raising=False)
+    settings = Settings(environment="test", data_dir=tmp_path / "data", _env_file=None)
+    kb = build_knowledge(settings, FakeEmbedder(64))
+    assert kb.retriever.fusion == "rrf" and kb.retriever.rrf_k == 60.0
+    assert kb.retriever.vector_weight == 1.0 and kb.retriever.lexical_weight == 1.0
+    assert kb.retriever.candidate_k == 30
+    assert kb._bm25_params == {"k1": 1.5, "b": 0.75}
 
 
 # ───────────────────────── hybrid retriever ─────────────────────────

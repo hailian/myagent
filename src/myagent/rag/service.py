@@ -37,11 +37,25 @@ class KnowledgeService:
         vector_weight: float = 1.0,
         lexical_weight: float = 1.0,
         ocr: Any | None = None,
+        fusion: str = "rrf",
+        rrf_k: float = 60.0,
+        candidate_k: int = 30,
+        bm25_k1: float = 1.5,
+        bm25_b: float = 0.75,
     ) -> None:
         self.ocr = ocr
         self.store = store
         self.embedder = embedder
-        self.retriever = HybridRetriever(metrics=metrics, vector_weight=vector_weight, lexical_weight=lexical_weight)
+        self.retriever = HybridRetriever(
+            metrics=metrics,
+            vector_weight=vector_weight,
+            lexical_weight=lexical_weight,
+            fusion=fusion,
+            rrf_k=rrf_k,
+            candidate_k=candidate_k,
+        )
+        # BM25 参数下沉到索引构造（_kb_index/_ensure_all_index 共用）
+        self._bm25_params: dict[str, float] = {"k1": bm25_k1, "b": bm25_b}
         self.reranker = reranker
         self.metrics = metrics
         self._index_by_kb: dict[str, BM25Index] = {}
@@ -64,7 +78,7 @@ class KnowledgeService:
     def _kb_index(self, kb: str) -> BM25Index:
         index = self._index_by_kb.get(kb)
         if index is None:
-            index = BM25Index()
+            index = BM25Index(**self._bm25_params)
             self._index_by_kb[kb] = index
         return index
 
@@ -87,7 +101,7 @@ class KnowledgeService:
         """全库合并 BM25 视图（kb=None 的跨库检索用），首次使用时全量构建。"""
         async with self._index_lock(self._ALL_INDEX_KEY):
             if self._all_index is None:
-                self._all_index = BM25Index()
+                self._all_index = BM25Index(**self._bm25_params)
             if not self._all_indexed:
                 rows: list[StoredChunk] = []
                 for name in await self._all_kbs():
@@ -496,17 +510,32 @@ def build_knowledge(
 
     ``metrics``：装配方传入的 Metrics——检索延迟/检索计数指标此前在生产装配下
     永不产生（全库核对一 低-4：KnowledgeService 构造时拿不到 metrics）。
+    retrieval 参数经 getattr 鸭子读取（AGENTS 约定）：自造 Settings 缺 retrieval
+    字段时回落历史硬编码值。
     """
     store = build_vector_store(settings)
     reranker = LLMReranker(llm) if (llm is not None and settings.rerank.enabled) else None
+    retrieval = getattr(settings, "retrieval", None)
+    retrieval_kwargs = (
+        {
+            "fusion": retrieval.fusion,
+            "rrf_k": retrieval.rrf_k,
+            "vector_weight": retrieval.vector_weight,
+            "lexical_weight": retrieval.lexical_weight,
+            "candidate_k": retrieval.candidate_k,
+            "bm25_k1": retrieval.bm25_k1,
+            "bm25_b": retrieval.bm25_b,
+        }
+        if retrieval is not None
+        else {}
+    )
     return KnowledgeService(
         store,
         embedder,
         reranker=reranker,
         metrics=metrics,
-        vector_weight=1.0,
-        lexical_weight=1.0,
         ocr=ocr_settings(settings),
+        **retrieval_kwargs,
     )
 
 

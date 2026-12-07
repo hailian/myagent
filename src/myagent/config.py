@@ -156,6 +156,23 @@ class OCRSettings(BaseModel):
     model_dir: Path | None = None  # 默认 <data_dir>/models/ppocrv6
 
 
+class RetrievalSettings(BaseModel):
+    """混合检索的融合与召回参数（默认值即历史硬编码值，行为不变）。
+
+    fusion="rrf"：Reciprocal Rank Fusion，只看名次不看分差（rrf_k 越大各名次差距越小）；
+    fusion="weighted"：逐路最大值归一化的加权求和——信任各路分数的相对大小时用，
+    词法/向量分数量纲不同场景下 rrf 更稳。权重全为 0 时融合退化为单纯并集去重。
+    """
+
+    fusion: Literal["rrf", "weighted"] = "rrf"
+    rrf_k: float = Field(default=60.0, gt=0)
+    vector_weight: float = Field(default=1.0, ge=0)
+    lexical_weight: float = Field(default=1.0, ge=0)
+    candidate_k: int = Field(default=30, ge=1)  # 每路召回进入融合的候选数
+    bm25_k1: float = Field(default=1.5, ge=0)
+    bm25_b: float = Field(default=0.75, ge=0, le=1)
+
+
 class RerankSettings(BaseModel):
     enabled: bool = False
     provider: Literal["llm"] = "llm"
@@ -371,6 +388,7 @@ class Settings(BaseSettings):
     routing: RoutingSettings = Field(default_factory=RoutingSettings)
     embeddings: EmbeddingSettings = Field(default_factory=EmbeddingSettings)
     rerank: RerankSettings = Field(default_factory=RerankSettings)
+    retrieval: RetrievalSettings = Field(default_factory=RetrievalSettings)
     ocr: OCRSettings = Field(default_factory=OCRSettings)
     vector_store: VectorStoreSettings = Field(default_factory=VectorStoreSettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)

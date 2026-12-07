@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### Added
+
+#### 2026-12-07 检索/融合/重排改进批（参照 Enterprise-RAG-System 的混合检索与融合重排设计）
+
+> 对照 `../Enterprise-RAG-System` 的 route → 多路召回 → fuse → rerank 链路逐行读码后落地的改进批：本项目在中文分词、结构感知分块、BM25 并发安全、重排兜底上本就领先，本轮补齐融合参数可调、查询路由、重排候选池、cross-encoder 与相关度质量门五项差距。新增配置 `MYAGENT_RETRIEVAL__*`（fusion/rrf_k/权重/candidate_k/bm25_k1·b/router/min_score）与 `MYAGENT_RERANK__*` 扩展（provider/max_candidates/top_n/model 等），默认值全部等于历史硬编码值。
+
+- **融合参数配置化 + 逐路归一化加权和融合**：`rrf_fuse` 的 `k` 与两路权重原先写死（`build_knowledge` 恒 1.0/1.0、`k=60`、`candidate_k=30`、BM25 `k1/b` 不可调）；新增 `RetrievalSettings`（env 如 `MYAGENT_RETRIEVAL__FUSION=weighted`、`MYAGENT_RETRIEVAL__RRF_K`、`MYAGENT_RETRIEVAL__VECTOR_WEIGHT` 等）经 `build_knowledge` 装配进 `HybridRetriever`/`BM25Index`，`build_knowledge` 对缺 `retrieval` 字段的鸭子 Settings 回落原值。新增 `weighted_fuse`（各路分数按该路最大值归一化后加权求和；最大分 ≤ 0 的路跳过——参照实现会以负数做除数）：RRF 只用名次、丢弃"第 1 名比第 5 名相关多少"的信息，各路分数可比的场景用 `fusion=weighted` 保留分差。回归 6 条（公式逐项、归一化/跳过边界、双融合分数尺度对比、装配生效与缺省回落）。
+
 ### Fixed
 
 #### 2026-12-02 全库核对第七轮（对应 list.md「第七轮」，条目编号即其 高/中/低-N）
