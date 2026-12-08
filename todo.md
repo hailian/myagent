@@ -1,6 +1,6 @@
 # myagent 待办清单
 
-> 更新日期：2026-11-30。已完成的核心能力见 README「功能地图」，本文件只记录待办与已知边界。
+> 更新日期：2026-12-08。已完成的核心能力见 README「功能地图」，本文件只记录待办与已知边界。
 > 优先级：P1 = 影响生产可用性，P2 = 明显提升质量/体验，P3 = 锦上添花。
 > 2026-11-29 全库代码审计补充：新增条目标**（审计）**，证据为 文件:行/符号；标【实测】=已复现验证，【读码】=静态阅读确认。
 > 2026-11-30：第一轮全库核对缺点清单（070a76d–1c568a9，32 项，已全部修复并逐条附 hash）成为本文件末尾「全库核对」节；CHANGELOG 历史条目中的「高/中/低-N」编号引用即该节条目号。
@@ -13,6 +13,7 @@
 > 2026-12-02/03：第七轮全库核对（清单在 **list.md** 第七轮节：优点 8 / 高 1 / 中 10 / 低 11 含死代码 + 设计观察 + 覆盖范围声明）当日全部修复（22 笔提交，逐项 hash 见 list.md 各条末尾；全部新测试先放到修复前源码上复跑确认失败，3 处初版测试返工）。设计观察一节仍为建议项。
 > 2026-12-03：**真实模型在线验证**（GLM glm-5.3-flash coding 端点，七场景：工具链路流式 / 退款审批停车→批准 / 停车→取消→追问 ×2 / 缓存跨会话 / KB 引用问答 / CLI eval→eval-compare）——第七轮修复全部生效；顺带抓出两个**预先存在**的停车/审批竞态缺陷（停车写入窗口取消丢闭合消息、approve 与停车事件落库并发丢恢复段执行证据），当轮修复并回归（见 CHANGELOG「第七轮在线验证补充修复」）。最终基线：**507 用例全绿**、前端 vitest **84 用例**、`make coverage` 禁网 **91.4% ≥ 78**。
 > 2026-12-02：第六轮**修复质量复查**完成（方法、变异复核结果、返工 6 笔与未闭合点见 **list.md** 第五节）：修复自身引入的回归 4 组返工（沙箱 d55b133 / 高-1 兼容 460534d / 文件工具 11a474a / 流式与停车取消 dc8a634）、前端低项批三处补全（7ea8c88）、回归测试补强——修正 5 条空转测试（39a1022）。复查后基线：**445 用例全绿**、前端 vitest **78 用例**。
+> 2026-12-08：**多租户检索隔离批**（对照 `../Enterprise-RAG-System` 的 collection_id 过滤形态：借"作用域是检索契约必带参数、降级不扩权"，避其"客户端自报作用域、不传即全量、缓存不分租户"三个 fail-open 硬伤）——身份层（`Principal.tenant` + `kb_scope` 唯一解析点）、存储层（SQLite 租户列 + 轻量迁移 / Qdrant payload 过滤）、服务层（单一出口、BM25 按 (租户, kb) 分键）、代理侧（`AgentSpec.kbs` 绑定、模型只能收窄）、HTTP/CLI（按租户过滤、`/kb/search` 权限把门、`kb ingest --tenant`）、隔离回归 24 条。基线：**638 用例全绿**、前端 vitest **104 用例**。不配租户的部署行为完全不变（全部落默认租户）。
 
 ## 已完成概览
 
@@ -43,6 +44,7 @@
 - [x] **（审计）httpx2 是未声明的直接依赖**【实测】：mcp_client.py Streamable HTTP 分支与 test_llm/test_api 直接 `import httpx2`，pyproject 只声明 httpx；httpx2 现仅为 openai/mcp 的传递依赖（pip show Required-by 无 myagent），上游一变即崩 —— 加入 dependencies 或改回 httpx —— 已完成：pyproject dependencies 显式声明 httpx2>=2.15（82002c3）
 - [x] **（审计）会话并发 slot 可被楔死**【读码】：waiting_approval run 不可取消（见技术债 _cancel_requested）+ 进程硬崩溃后 run 永久 running（state.py startup 无非终态 run 收口）+ `_tasks` 泄漏（runner.py 两处写入、移除仅覆盖等待路径）——叠加 3 次后该会话永久 429 —— 修复：启动时收口非终态 run 为 failed；接线取消或加审批等待超时 —— 已完成：启动时 reconcile_orphan_runs 收口崩溃遗留 run；waiting_approval run 可直接取消（终态化+推终态事件）；删除只写不读的 _cancel_requested；_tasks 用 done_callback 清理（2acdb3d）
 - [x] **（审计）用户主动取消计入熔断失败**【读码】：resilient.py stream 的 finally 对消费者提前关流（GeneratorExit/CancelledError 不被 except Exception 捕获）一律 record_failure()——5 次"停止"/断连即打开熔断器 60s —— 需区分"上游失败"与"下游放弃" —— 已完成：resilient.stream 区分消费者放弃（CancelledError/GeneratorExit）与上游故障，前者不计入熔断失败（b6b94b0）
+- [x] **多租户检索隔离**：`kb` 是自由字符串标签，无租户边界——模型发起的每次检索横跨全部知识库、`principal=None` 鉴权整段跳过、同名知识库共享 BM25 索引、审批恢复丢租户 —— 已完成：`Principal.tenant`（API Key `tenant` 字段 / JWT `tenant` claim，非法 claim 拒绝）+ `kb_scope` 唯一解析点（c3d0ca8）；SQLite 租户列 + 旧库自动补列 / Qdrant payload 过滤（b82afd9）；`KnowledgeService` 单一出口、BM25 按 (租户, kb) 分键、跨租户文档视为不存在（ee6c35f）；`AgentSpec.kbs` 绑定 + `ToolContext.kbs` 注入 + Supervisor 兜底携带发起方身份（f66b0b4）；HTTP 按租户过滤 + `/kb/search` 补 `kb:read` + CLI `--tenant`（ea253a0）；隔离回归 24 条 `tests/test_kb_isolation.py`（e150933）。租户内知识库级 ACL（属主 + 授权名单）仍为后续批
 
 ## P2 质量与体验
 

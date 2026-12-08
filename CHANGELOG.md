@@ -7,6 +7,19 @@
 
 ### Added
 
+#### 2026-12-08 多租户检索隔离批（对照 Enterprise-RAG-System 的 collection_id 过滤）
+
+> 对照 `../Enterprise-RAG-System` 的 `retrieval/strategies.py` 逐文件读码后落地的隔离批：该实现没有任何租户边界——`collection_id` 是客户端在请求体里**自报**的可选字符串、三种检索策略都只在 `if collection_id:` 为真时才加过滤（**不传就是全租户无过滤检索**）、语义缓存只按查询哈希做键（租户 A 拿得到基于租户 B 资料的缓存答案）。借其三处形态：①作用域是检索契约的必带参数（自定义策略无法悄悄忽略）；②hybrid 降级到 dense+sparse 时保持同一作用域（降级不扩权）；③统一过滤条件让融合/重排天然继承作用域。核心决策：租户只从**已认证身份**解析（绝不从请求体/查询参数/工具参数读），在**存储层**强制（SQLite WHERE / Qdrant payload 过滤），所有入口共用一个解析出口；fail-closed——`kb=None` 恒为"调用方可见范围内"，跨租户文档 id 视为不存在；不配租户的部署全部落默认租户，行为与单租户时期完全一致（零配置不变）。
+
+- **身份层**：`Principal.tenant`（短 slug 校验，`public()` 带 tenant）；API Key 每把可配 `tenant` 字段（`ApiKeySpec`），JWT 可选 `tenant` claim（非字符串或不合法 slug 拒绝令牌——租户是存储层过滤的键，脏值比拒绝危险）；新增 `KbScope`（frozen dataclass：tenant / all_tenants / kbs）与 `kb_scope(principal, kbs=...)`——检索作用域唯一解析点，admin（`*` 通配）跨租户、与会话属主规则同口径；审批恢复保留租户（`RunRecord.principal_tenant` 快照 + `runs.principal_tenant` 可空列走 `_add_missing_columns` 轻量迁移，恢复分支带回）。（c3d0ca8）
+- **存储层**：SQLite `documents`/`chunks` 加 `tenant TEXT NOT NULL DEFAULT ''`（`knowledge.db` 是裸 sqlite3，打开时 `PRAGMA table_info` 对照、缺列 `ALTER TABLE` 补齐——旧行归默认租户，零配置升级可见性不变）；`list_documents`/`get_document`/`delete_document`/`all_chunks`/`get_chunk`/`dim_histogram`/`stats`/`update_embedding` 全部带 `scope` 参数，租户谓词统一 `_tenant_clause`；新增 `list_kbs(scope)`。Qdrant 文档点与分块点 payload 加 `tenant`，过滤抽 `_scope_filter`（tenant + kb 两个 FieldCondition），建库时对旧点一次性回填空串。（b82afd9）
+- **服务层**：`KnowledgeService` 所有公开方法入口 `kb_scope` 解析、store 调用一律带 scope——融合、重排、相关度质量门都在已过滤的候选集上工作；`search(..., kbs=...)`：请求的 `kb` 不在绑定集合内按无权限拒绝（不是"检索为空"，那会泄露其存在性），`kb=None` 的候选知识库改取 `store.list_kbs(scope)` 取代全库枚举；进程内 BM25 索引按 **(租户, kb)** 分键（原先同名知识库的词法索引会合并），admin 跨租户搜索用独立的全租户合并视图；同标题去重限定在 (租户, kb) 内；`delete_document` 先按 scope 取文档，跨租户返回 False；`reembed_mismatched`：SQLite 路径按 scope 过滤，Qdrant 共享集合的重建物理上影响全部租户、要求 admin（维护路径不扩权）；kb 名校验 `^[A-Za-z0-9_.-]{1,64}$`；检索指标标签加 `tenant`。（ee6c35f）
+- **代理侧**：`AgentSpec.kbs`（agents.yaml 可热加载）+ `ToolContext.kbs`（runner 按 run 的 agent spec 注入）——平台注入，模型只能收窄不能扩权；`knowledge_search` 工具增 `kb` 参数（绑定外拒绝、租户不可指定）；自动召回 `knowledge_block` 透传 spec.kbs；Supervisor 无委派兜底 `_StubContext` 携带发起方 principal 与绑定（原先恒 `principal=None`，兜底直答的检索曾绕过租户作用域与服务层权限检查）。（f66b0b4）
+- **HTTP 与 CLI**：`/kb/documents` 传 principal 服务端按租户过滤（控制台不再拿到全量元数据）；`/kb/search` 补 `require(principal, "kb:read")`（此前漏检，仅靠服务层租户过滤）；kb.ingest/reembed/delete 审计 detail 带 tenant；CLI `kb ingest --tenant`（数据落哪个租户由导入者声明）、`kb-reembed` 改用 admin principal（共享集合重建是平台级操作）；`web/src/api.ts` 的 `KBDocument.tenant` 类型对齐。（ea253a0）
+- **回归 24 条**（`tests/test_kb_isolation.py`，全部离线 FakeEmbedder）：作用域解析四态、API Key/JWT 租户来源（含非法 claim 拒绝与空白 claim 归默认）、旧 schema knowledge.db 自动补列与跨租户不可见、A 入库后 B 检索（`kb=None` 与同名 `kb`）为空而 A/admin 命中、同名知识库分属两租户全链路隔离（含同标题去重）、BM25 编号型查询租户不串、列表/删除/reembed 租户限定、kb 名校验、工具租户与绑定收窄、自动召回透传、Supervisor 兜底携带身份、审批恢复租户保留、HTTP 双租户端到端（列表空/检索空/删除 404/admin 可见/viewer 与无凭据分档）。基线：**638 Python 用例** + 前端 vitest 104 用例全绿。（e150933）
+
+**未采纳的参考做法**：客户端自报作用域（改为只认已认证身份）；不传作用域即全量检索（改为 `kb=None` 恒为调用方可见范围）；语义缓存不分租户（本项目已按 subject+agent 做键，不存在该路径）；每个 kb 一套物理索引（维持共享存储 + 行过滤，仅进程内 BM25 分键）。已知边界：租户内知识库级 ACL（属主 + 授权名单）为后续批；租户轴只落在检索层，subject 需跨租户全局唯一；Qdrant 仍是共享集合 + payload 过滤；应答缓存 `_invalidate_kb_cache` 仍是全局失效（性能问题，不是泄露）。
+
 #### 2026-12-07 评估体系改进批：论点级忠实度/召回（参照 Enterprise-RAG-System 的评估体系）
 
 > 对照 `../Enterprise-RAG-System` 的 `evaluation/metrics.py` 逐行读码后落地的改进批：该实现的 faithfulness/recall 是「整段丢给裁判模型要一个 0–1 数」——无论点拆解、`context_recall` 不用标准答案（实为忠实度的另一种问法）、解析失败整 run 400、依据按字符硬截断。借其「四指标每评必产出、配置选指标、统一指标签名」的**产品形态**，指标本身改为论点级：忠实度复用运行期接地检查的逐结论判定（同一套拆句/数字核对/词法支撑公式，`grounding.lexical_support` 公开复用点），召回补上真正的标准答案口径（`expected_answer` 拆要点，分生成侧 answer_recall 与检索侧 context_recall）与黄金来源口径（`expected_sources` 分检索到 source_recall 与被引用 citation_recall）。默认零模型调用只报分；开 LLM 评审时 `ClaimVerifier` 逐结论双向复核——评测口径必须能**下调**词法判定才可信（运行期语义层只上调防误拦），且评测依据不含用户提问词（提问算依据会垫高词面召回）。改进同批评审员 prompt 防注入声明。

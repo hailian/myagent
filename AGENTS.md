@@ -9,11 +9,12 @@
 ## 黄金法则
 
 1. **测试必须离线**：`make test` 不允许任何真实网络调用。代理循环用 `ScriptedLLM`（`tests/test_agent_kernel.py::make_kernel`），Provider 路径用进程内 ASGI 假服务（`tests/mock_openai.py`），嵌入用 `FakeEmbedder`，OCR 模型权重缺失时测试要 `skipif` 跳过（参照 `tests/test_rag.py::_ocr_model_available`）。
-2. **改完必跑**：`make lint && make test`。当前基线 614 个用例（本机 612 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例 `test_approval_race_keeps_resumed_execution_events`（本机偶发：模拟的竞态窗口取决于 decide_approval 与停车事件落库的相对时机，HEAD 基线上亦偶发；排查回归前先复跑多次确认）；另控制台 104 个 vitest 用例：`make web-test`；前端 lint：`make web-lint`）——新增功能必须带测试，不允许让基线倒退。
+2. **改完必跑**：`make lint && make test`。当前基线 638 个用例（本机 637 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例 `test_approval_race_keeps_resumed_execution_events`（本机偶发：模拟的竞态窗口取决于 decide_approval 与停车事件落库的相对时机，HEAD 基线上亦偶发；排查回归前先复跑多次确认）；另控制台 104 个 vitest 用例：`make web-test`；前端 lint：`make web-lint`）——新增功能必须带测试，不允许让基线倒退。
 3. **core 层不 import fastapi**：`src/myagent/core/` 是纯领域层；HTTP 语义只属于 `server/`。错误用 `errors.py` 的领域异常体系（对外统一序列化为 `{"error": {code, message, details, retryable}}`）。
 4. **事件协议是唯一出口**：运行期事件一律通过 `core/events.py` 的 `EventEmitter` 发出，SSE 推送、run_events 持久化、评测回放三处共用；新增事件类型要三处消费者都能处理。
 5. **弱模型不信任裸 JSON**：所有解析模型 JSON 输出的地方走 `utils.extract_json`（含修复），并设计好解析失败的降级路径（参照 `SupervisorLoop._decide` 的重试 + 原文兜底）。
 6. **引用编号只有一个出处**：给模型看编号的证据一律经 `core/provenance.py::EvidencePool` 登记（检索类工具先登记再渲染），正文 `[n]` 解析与句级归属走 `core/provenance.py`（`find_markers`/`resolve_citations`），评测器与前端共用同一识别口径，不另写正则；接地判定走 `core/grounding.py`。
+7. **检索作用域只有一个解析点**：租户只来自已认证 `Principal`（API Key `tenant` 字段 / JWT `tenant` claim），一律经 `security/permissions.py::kb_scope` 解析并下推存储层（SQLite WHERE / Qdrant payload 过滤）；**绝不让租户来自请求体、查询参数或工具参数**——代理的 `kbs` 绑定（`AgentSpec.kbs`/`ToolContext.kbs`）只能让模型收窄，`kb=None` 恒为"调用方可见范围内"；进程内 BM25 索引按 (租户, kb) 分键；回归测试见 `tests/test_kb_isolation.py`。
 
 ## 常用命令
 
@@ -55,7 +56,7 @@ src/myagent/
 ├── db/                  # SQLAlchemy 异步仓储（SQLite WAL / PostgreSQL）
 ├── evals/               # 评测集/指标/运行器/趋势对比/质量指标（quality.py：忠实度与召回）
 ├── observability/       # Prometheus 指标、Trace、OTel 桥
-├── security/            # API Key+JWT、RBAC、审计脱敏
+├── security/            # API Key+JWT、RBAC、检索作用域解析（kb_scope）、审计脱敏
 └── integrations/        # LangGraph 对照实现
 web/                     # React+TS 控制台（Vite）；API 客户端统一在 web/src/api.ts
 examples/                # 五个业务场景，离线可跑

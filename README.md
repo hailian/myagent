@@ -90,6 +90,7 @@ make test                     # 全量测试（离线，无需网络）
 - **流式输出**：token 级 delta 事件 → SSE，含推理通道（`reasoning_content`/`<think>` 解析）
 - **会话管理**：属主隔离（viewer 不能读他人会话）、归档、消息级存储
 - **权限控制**：API Key + JWT 认证；RBAC（admin/editor/viewer + 通配符权限）；工具风险分级授权；`/metrics` `/docs` `/openapi.json` 运维端点默认同样需认证（可信网络边界可用 `MYAGENT_OPS_PUBLIC=true` 豁免）
+- **多租户检索隔离**：租户只来自已认证身份（API Key 的 `tenant` 字段 / JWT 的 `tenant` claim），在存储层强制（SQLite WHERE / Qdrant payload 过滤），所有检索入口共用一个解析点（`core.security.kb_scope`）；fail-closed——`kb=None` 恒为"调用方可见范围内"而非全库，跨租户文档 id 视为不存在；代理经 agents.yaml 的 `kbs` 绑定知识库后模型只能收窄不能扩权；进程内 BM25 索引按 (租户, kb) 分键，同名知识库分属不同租户互不串扰；admin（`*` 通配）跨租户，与会话属主规则同口径。不配租户的部署全部落默认租户，行为与单租户时期完全一致
 - **日志审计**：结构化 JSON 日志（trace/run/session 关联）+ 审计表（敏感参数自动脱敏）
 - **异常处理**：全错误体系统一 `{"error": {code, message, details, retryable}}`；工具失败转模型可见结果
 
@@ -156,7 +157,7 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 make coverage    # 测试 + 覆盖率报告（门槛 78%；本机禁网口径约 91.4%（`make coverage`），CI 口径随可选依赖跳过略有漂移）
 ```
 
-24 个测试文件、614 用例（本机 612 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例，本机与上一基线 HEAD 上均偶发、与本批改动无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、重排鲁棒性、质量门、cross-encoder 降级）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率与论点级质量指标（忠实度/召回、LLM 复核降级）。控制台前端另有 104 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度、评测质量展示）+ eslint。
+25 个测试文件、638 用例（本机 637 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例，本机与上一基线 HEAD 上均偶发、与本批改动无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、重排鲁棒性、质量门、cross-encoder 降级）；多租户检索隔离（作用域解析、身份来源、存储迁移、跨租户不泄露、BM25 分键、代理绑定收窄、HTTP 双租户端到端）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率与论点级质量指标（忠实度/召回、LLM 复核降级）。控制台前端另有 104 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度、评测质量展示）+ eslint。
 
 ```bash
 cd web && npm test && npm run lint   # 或 make web-test / make web-lint
@@ -189,8 +190,8 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 | `MYAGENT_LLM__STREAM_IDLE_TIMEOUT` | 流式相邻 chunk 的最大等待（默认 120s，`None` 关闭）——provider 首包后挂起按 mid_stream 失败收口，不再无限悬挂 run |
 | `MYAGENT_MODELS` | 多模型表（tier/capabilities/fallbacks/价格），供路由 |
 | `MYAGENT_ROUTING__POLICY` | static / complexity / cost / quality |
-| `MYAGENT_AUTH__API_KEYS` | API Key → 角色/权限 |
-| `MYAGENT_AUTH__JWT_SECRET` | 启用 JWT **校验**（接受外部签发的 Bearer token；平台不提供签发端点——签发方是你们的身份服务） |
+| `MYAGENT_AUTH__API_KEYS` | API Key → 角色/权限；每把 key 可带 `tenant` 字段（短 slug，`[A-Za-z0-9_.-]{1,64}`）声明其租户归属——该 key 的一切知识检索/入库/删除都限定在租户内（多租户检索隔离） |
+| `MYAGENT_AUTH__JWT_SECRET` | 启用 JWT **校验**（接受外部签发的 Bearer token；平台不提供签发端点——签发方是你们的身份服务）；token 可选 `tenant` claim 声明租户（非字符串或不合法 slug 拒绝令牌） |
 | `MYAGENT_MCP_SERVERS` | MCP 服务器清单（stdio/http） |
 | `MYAGENT_TOOLS__TAVILY_API_KEY` | 启用联网搜索 |
 | `MYAGENT_DATABASE_URL` | SQLite（默认）/ PostgreSQL |
@@ -211,6 +212,7 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 - 评测的 `must_abstain` 断言前提是知识库确为空——有历史数据的环境会命中旧文档作答，按部署环境显式启用
 - 评测质量指标（`evals/quality.py`）沿用运行期词法口径：忠实度不含用户提问词（提问算依据会垫高词面召回），无数字的结论词面召回 ≥ `MIN_SUPPORT` 即判有支撑——强改写仍需开 `use_judge` 拿逐结论双向复核；缓存命中 run 无证据台账（命中不重接地的既有边界）、审批停车未收尾的 run 不产出忠实度；`expected_answer`/`expected_sources` 与 `min_*` 阈值全可选，阈值未经真实语料校准
 - RAG 检索为进程内暴力扫描：每次查询把 KB 全部块（文本+向量）读入内存做 NumPy 余弦 + BM25 融合，无 ANN 索引、无 top-k 下推——千块级 KB 适用。Qdrant 后端（`vector_store.backend=qdrant`）只把向量**存储**外置，检索路径仍是全量拉取后本地打分（无服务端检索下推），不改变该规模上限；更大规模需自行加召回下推或接带 ANN 的检索服务
+- 多租户隔离是租户级（租户内知识库仍共享）：知识库级 ACL（属主 + 授权名单、私有知识库）尚未实现；租户轴只落在检索层——会话、记忆、缓存、限流仍按 subject，**subject 需跨租户全局唯一**（建议 `租户/用户` 命名）；Qdrant 仍是共享集合 + payload 过滤，不是每租户一集合；更换某把 key 的租户归属后建议清一次应答缓存（缓存按 subject 做键，隔离无泄露，但失效是全局的）
 - 扫描版 PDF 的 OCR 依赖官方 PP-OCRv6 small ONNX 权重（首次使用自动从 hf-mirror 下载到 `data/models/ppocrv6/`，约 30MB）；纯图片型手写字/艺术字识别精度有限
 - 本地 cross-encoder 重排（`MYAGENT_RERANK__PROVIDER=cross_encoder`）依赖 sentence-transformers（`pip install -e ".[rerank]"`，拉起 torch——CPU 部署建议先装 CPU 版 torch 再装本 extra）；`bge-reranker-base` 权重约 1.1GB，首次重排自动从 hf-mirror 下载到 `data/models/reranker/`，加载/推理失败自动回落融合序（60s 冷却后重试），不阻断检索
 
