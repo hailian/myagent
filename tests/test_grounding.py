@@ -181,7 +181,7 @@ async def test_strict_rule_in_system_prompt(settings):
 
 
 class _EmptyKB:
-    async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+    async def search(self, query: str, principal=None, top_k: int = 5, kbs=None):  # noqa: ANN001, ANN202
         return []
 
 
@@ -275,7 +275,7 @@ async def test_off_action_resolves_citations_without_checks(settings):
 
 
 class _PolicyKB:
-    async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+    async def search(self, query: str, principal=None, top_k: int = 5, kbs=None):  # noqa: ANN001, ANN202
         return [
             type(
                 "H",

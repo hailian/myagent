@@ -346,7 +346,7 @@ async def test_memory_recall_injected_and_extraction_stored(settings, tmp_path: 
 
 
 class _KnowledgeStub:
-    async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+    async def search(self, query: str, principal=None, top_k: int = 5, kbs=None):  # noqa: ANN001, ANN202
         return [
             SimpleNamespace(
                 document_id="d1",
@@ -382,7 +382,7 @@ class _CountingKnowledge:
 
     calls = 0
 
-    async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+    async def search(self, query: str, principal=None, top_k: int = 5, kbs=None):  # noqa: ANN001, ANN202
         _CountingKnowledge.calls += 1
         return [
             SimpleNamespace(
@@ -418,7 +418,7 @@ async def test_knowledge_failure_is_logged_not_silent(settings, caplog):
     from myagent.core.agents.loops import logger as loops_logger
 
     class BrokenKnowledge:
-        async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+        async def search(self, query: str, principal=None, top_k: int = 5, kbs=None):  # noqa: ANN001, ANN202
             raise RuntimeError("vector store down")
 
     runner, llm = make_kernel(

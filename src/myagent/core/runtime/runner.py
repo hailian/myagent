@@ -1323,12 +1323,16 @@ class AgentRunner:
     def _tool_context(self, run: RunRecord, session: SessionRecord, principal: Principal, state: ConversationState) -> Any:
         from ...core.tools.base import ToolContext
 
+        # 知识库绑定取自 run 的 agent spec（多租户隔离）：模型只能收窄不能扩权；
+        # 未知名字（不会发生，run.agent 在 prepare 时已校验）按无绑定处理
+        agent_spec = self.agents.get(run.agent) if run.agent in self.agents.names() else None
         ctx = ToolContext(
             run_id=run.id,
             session_id=session.id,
             user_id=session.subject,
             agent=session.agent,
             principal=principal,
+            kbs=tuple(getattr(agent_spec, "kbs", ()) or ()),
             scratchpad=session.scratchpad,
             services=self.services.container,  # AppServices: settings/knowledge/memory/workspace
             evidence=EvidencePool(),  # run 级证据台账：循环与工具共用，编号 run 内唯一

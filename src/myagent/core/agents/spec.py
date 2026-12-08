@@ -33,6 +33,9 @@ class AgentSpec(BaseModel):
     use_memory: bool = True
     use_knowledge: bool = False
     knowledge_top_k: int = 5
+    # 知识库绑定（多租户检索隔离）：空 = 调用方租户内全部知识库；非空时模型发起的
+    # 检索（自动召回与 knowledge_search）只能在其中收窄，越界按无权限拒绝
+    kbs: list[str] = Field(default_factory=list)
     # 接地检查分档：None 时按 use_knowledge 推导（use_knowledge→strict，其余
     # advisory）；strict 额外做零召回"未找到"提示与 no_evidence 判定（grounding.py）
     grounding: Literal["strict", "advisory", "off"] | None = None
@@ -215,6 +218,7 @@ class AgentRegistry:
                 "max_steps",
                 "use_knowledge",
                 "use_memory",
+                "kbs",
                 "grounding",
                 "subagents",
                 "tools",

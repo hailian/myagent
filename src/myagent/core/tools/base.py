@@ -103,6 +103,9 @@ class ToolContext(BaseModel):
     user_id: str = ""
     agent: str | None = None
     principal: Principal | None = None
+    # 知识库绑定（多租户检索隔离）：runner 从 agent spec 注入；检索类工具透传服务，
+    # 模型的 kb 参数只能在此集合内收窄
+    kbs: tuple[str, ...] = ()
     scratchpad: dict[str, Any] = Field(default_factory=dict)  # working memory shared with the agent
     approved: set[str] = Field(default_factory=set)  # tool_call ids approved by a human
     services: Any = None  # service container (knowledge base, memory, workspace...), set by the runtime

@@ -319,7 +319,10 @@ class BaseLoop:
         if not (self.spec.use_knowledge and self.services.knowledge):
             return "", []
         try:
-            hits = await self.services.knowledge.search(query, principal=ctx.principal, top_k=self.spec.knowledge_top_k)
+            # 知识库绑定随 spec 透传（多租户隔离）：自动召回与工具同口径，模型无法扩权
+            hits = await self.services.knowledge.search(
+                query, principal=ctx.principal, top_k=self.spec.knowledge_top_k, kbs=list(self.spec.kbs)
+            )
         except Exception:  # noqa: BLE001 - 检索故障不阻断对话，但必须留痕（严格引用代理静默无知识作答曾无迹可循）
             logger.warning("knowledge search failed (query=%.80s) — continuing without knowledge block", query, exc_info=True)
             hits = []
@@ -776,7 +779,7 @@ class SupervisorLoop(BaseLoop):
                     # fan-out 是终止性派发：在途子代理续跑完成后直接进入整合。
                     if isinstance(state.scratchpad, dict):
                         state.scratchpad.pop("supervisor", None)
-                    final = await self._integrate(state, budget, reports, pool, subject)
+                    final = await self._integrate(state, budget, reports, pool, subject, ctx=ctx)
                     return LoopResult(
                         final=final, usage=budget.usage, budget=budget, citations=pool.citations(), handoffs=handoffs
                     )
@@ -836,7 +839,7 @@ class SupervisorLoop(BaseLoop):
         # 编排完成：清掉恢复快照，防同会话下一次 supervisor run 误入恢复分支。
         if isinstance(state.scratchpad, dict):
             state.scratchpad.pop("supervisor", None)
-        final = await self._integrate(state, budget, reports, pool, subject)
+        final = await self._integrate(state, budget, reports, pool, subject, ctx=ctx)
         return LoopResult(final=final, usage=budget.usage, budget=budget, citations=pool.citations(), handoffs=handoffs)
 
     @staticmethod
@@ -1104,13 +1107,22 @@ class SupervisorLoop(BaseLoop):
         reports: list[dict[str, Any]],
         pool: EvidencePool,
         subject: str,
+        ctx: Any = None,
     ) -> Message:
         budget.check()  # 整合前先查预算（全库核对五 中-6）：预算耗尽不得再调模型
         if not reports:
             # Nothing delegated: answer directly with a react turn.
             fallback = ReActLoop(self.services, self.spec, self.events)
-            # 台账传给兜底循环：直答路径的引用不丢（原先只返回 .final，citations 恒空）
-            return (await fallback.run(state, _StubContext(pool), budget, subject=subject)).final
+            # 台账传给兜底循环：直答路径的引用不丢（原先只返回 .final，citations 恒空）；
+            # 发起者身份与知识库绑定一并透传——兜底直答的检索作用域与正常路径一致
+            # （多租户隔离：原 _StubContext.principal 恒 None，兜底路径的检索曾绕过
+            # 租户作用域与服务层权限检查）
+            stub = _StubContext(
+                pool,
+                principal=getattr(ctx, "principal", None),
+                kbs=tuple(getattr(ctx, "kbs", ()) or ()),
+            )
+            return (await fallback.run(state, stub, budget, subject=subject)).final
         digest = "\n\n".join(f"【{r['agent']}】{r['report']}" for r in reports)
         from ..grounding import KEEP_INDEX_RULE
 
@@ -1142,10 +1154,12 @@ class SupervisorLoop(BaseLoop):
 class _StubContext:
     """Placeholder tool context when the supervisor answers without delegation."""
 
-    def __init__(self, evidence: Any = None) -> None:
+    def __init__(self, evidence: Any = None, *, principal: Any = None, kbs: tuple[str, ...] = ()) -> None:
         self.evidence = evidence  # 与主管共享证据台账（直答路径引用不丢）
+        # 发起者身份与知识库绑定（多租户隔离）：兜底直答的检索作用域与正常路径一致
+        self.principal = principal
+        self.kbs = kbs
 
-    principal = None
     approved: set[str] = set()
     scratchpad: dict = {}
 

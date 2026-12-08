@@ -816,7 +816,7 @@ async def test_cache_hit_carries_citations_and_kb_change_invalidates(settings):
     class KB:
         policy = "退货需在 7 天内申请"
 
-        async def search(self, query, principal=None, top_k=5):
+        async def search(self, query, principal=None, top_k=5, kbs=None):
             nonlocal kb_calls
             kb_calls += 1
             hit = SimpleNamespace(

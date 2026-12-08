@@ -231,7 +231,7 @@ async def test_knowledge_and_memory_tools_forward_principal(settings):
     seen: dict[str, Any] = {}
 
     class Knowledge:
-        async def search(self, query, principal=None, top_k=5):
+        async def search(self, query, principal=None, top_k=5, kb=None, kbs=None):
             seen["principal"] = principal
             return [
                 SimpleNamespace(

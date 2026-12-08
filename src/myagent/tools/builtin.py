@@ -558,10 +558,20 @@ def _service(ctx: ToolContext, name: str) -> Any:
     permissions=("kb:read",),
     annotations=ToolAnnotations(read_only_hint=True),
 )
-async def knowledge_search(query: str, k: int = 5, ctx: ToolContext = None) -> ToolResult:  # type: ignore[assignment]
-    """Search the knowledge base (policies, manuals, FAQs). Cite sources as [n] in your answer."""
+async def knowledge_search(query: str, k: int = 5, kb: str | None = None, ctx: ToolContext = None) -> ToolResult:  # type: ignore[assignment]
+    """Search the knowledge base (policies, manuals, FAQs). Cite sources as [n] in your answer.
+
+    ``kb`` 可选：进一步收窄到某个知识库（不在本代理绑定的知识库集合内会被拒绝）；
+    不传则在允许范围内检索。租户由登录身份决定，无法通过本工具指定。
+    """
     knowledge = _service(ctx, "knowledge")
-    results = await knowledge.search(query, principal=ctx.principal, top_k=max(1, min(k, 10)))
+    results = await knowledge.search(
+        query,
+        principal=ctx.principal,
+        top_k=max(1, min(k, 10)),
+        kb=kb,
+        kbs=list(getattr(ctx, "kbs", ()) or ()),
+    )
     if not results:
         return ToolResult.ok("No relevant documents found in the knowledge base.", data={"results": []})
     # 先登记进 run 级证据台账再渲染：编号与自动召回块 / web_search 共用一个序列

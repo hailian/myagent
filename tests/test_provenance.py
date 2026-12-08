@@ -121,7 +121,7 @@ class _KB:
     def __init__(self, *chunks: SimpleNamespace) -> None:
         self.chunks = list(chunks)
 
-    async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+    async def search(self, query: str, principal=None, top_k: int = 5, kb=None, kbs=None):  # noqa: ANN001, ANN202
         return list(self.chunks)
 
 
@@ -173,7 +173,7 @@ async def test_tool_call_indexes_do_not_collide_across_calls(settings):
         def __init__(self, *chunks: SimpleNamespace) -> None:
             self.chunks = list(chunks)
 
-        async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+        async def search(self, query: str, principal=None, top_k: int = 5, kb=None, kbs=None):  # noqa: ANN001, ANN202
             return [self.chunks.pop(0)] if self.chunks else []
 
     kb = _SequentialKB(_hit(), _hit(document_id="d2", chunk_id="c2", title="保修政策"))
@@ -244,7 +244,7 @@ async def test_supervisor_fanout_indexes_unique_after_merge(settings):
     class _SplitKB:
         """按查询内容分流：指令并入最后一条用户消息后，kb1 只含「退货」、kb2 只含「保修」。"""
 
-        async def search(self, query: str, principal=None, top_k: int = 5):  # noqa: ANN001, ANN202
+        async def search(self, query: str, principal=None, top_k: int = 5, kb=None, kbs=None):  # noqa: ANN001, ANN202
             if "保修" in query:
                 return [_hit(document_id="d2", chunk_id="c2", title="保修政策")]
             return [_hit()]
@@ -393,7 +393,7 @@ async def test_cache_hit_replays_resolved_citations_and_reemits_event(settings):
     from myagent.core.cache import SemanticCache
 
     class KB:
-        async def search(self, query, principal=None, top_k=5):
+        async def search(self, query, principal=None, top_k=5, kb=None, kbs=None):
             return [
                 SimpleNamespace(
                     text="退货需在 7 天内申请", title="售后手册", page=1,
