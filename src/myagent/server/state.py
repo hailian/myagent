@@ -112,7 +112,9 @@ def build_state(settings: Settings, *, with_db: bool = True) -> AppState:
         _install_demo_models(router)
 
     knowledge_llm = router.llm() if not settings.offline else _demo_llm(router)
-    knowledge = build_knowledge(settings, embedder, metrics=metrics, llm=knowledge_llm)
+    knowledge = build_knowledge(
+        settings, embedder, metrics=metrics, llm=knowledge_llm, rewriter=_rewrite_llm(settings, router)
+    )
     memory_llm = router.llm() if not settings.offline else _demo_llm(router)
     # 记忆抽取按 MYAGENT_MEMORY__EXTRACT_TIER 选档（全库核对七 中-4：原 _small_llm 写死
     # small，配置改 large 毫无效果）
@@ -296,6 +298,26 @@ def _tier_llm(router: ModelRouter, *, tier: str):
     """The router's model for a tier (cheap extraction/judging etc.)."""
     decision = router.select(tier=tier)
     return decision.llm
+
+
+def _rewrite_llm(settings: Settings, router: ModelRouter):
+    """查询改写器：任一开关开启且非离线时按 tier 装配，否则 None（search_with_rewrite 回落单查询）。
+
+    离线演示不装——演示模型产不出合法规划 JSON，只会每次超时/降级空耗；
+    在线但开关全关同样不装（零额外开销，检索路径与改写引入前一致）。
+    """
+    from ..rag.query_rewrite import QueryRewriter, any_switch_enabled
+
+    rewrite_cfg = getattr(getattr(settings, "retrieval", None), "rewrite", None)
+    if rewrite_cfg is None or settings.offline or not any_switch_enabled(rewrite_cfg):
+        return None
+    return QueryRewriter(
+        _tier_llm(router, tier=getattr(rewrite_cfg, "tier", "small") or "small"),
+        max_sub_queries=getattr(rewrite_cfg, "max_sub_queries", 3),
+        max_history_turns=getattr(rewrite_cfg, "max_history_turns", 3),
+        timeout=getattr(rewrite_cfg, "timeout", 8.0),
+        cache_size=getattr(rewrite_cfg, "cache_size", 256),
+    )
 
 
 # 兼容旧名（测试/外部按原名引用）

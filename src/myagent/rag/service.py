@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -28,12 +30,23 @@ from ..security.permissions import TENANT_RE, KbScope, Principal, has_permission
 from ..utils import new_id
 from .chunking import chunk_with_metadata
 from .parsers import guess_title, parse_bytes, parse_file
-from .retriever import BM25Index, HybridRetriever, LLMReranker, RetrievedChunk
+from .query_rewrite import RewritePlan, normalize_options
+from .retriever import BM25Index, HybridRetriever, LLMReranker, RetrievedChunk, rrf_fuse
 from .store import Document, StoredChunk, VectorStore, _to_thread
+
+logger = logging.getLogger(__name__)
 
 # BM25 索引键的分隔与通配段（kb 名/租户名不允许 \x00，键无歧义）
 _ALL_TENANTS_KEY = "\0all-tenants"  # admin 跨租户作用域的租户段
 _ALL_KBS_KEY = "\0all-kbs"  # kb=None 合并视图的知识库段
+
+
+@dataclass
+class SearchOutcome:
+    """search_with_rewrite 的结果：融合后的命中 + 改写过程信息（retrieval 事件/评测用）。"""
+
+    hits: list[RetrievedChunk]
+    plan: RewritePlan
 
 
 class KnowledgeService:
@@ -55,6 +68,7 @@ class KnowledgeService:
         router: str = "off",
         rerank_top_n: int | None = None,
         min_score: float = 0.0,
+        rewriter: Any | None = None,
     ) -> None:
         self.ocr = ocr
         self.store = store
@@ -75,6 +89,8 @@ class KnowledgeService:
         # 相关度质量门下限（0 = 关闭；来自 RetrievalSettings.min_score）
         self.min_score = min_score
         self.reranker = reranker
+        # 查询改写器（rag/query_rewrite.py；None = 未装配，search_with_rewrite 回落单查询）
+        self.rewriter = rewriter
         self.metrics = metrics
         # BM25 索引按 (租户, kb) 复合键管理：每 KB 一份 + kb=None 的作用域合并视图
         # 统一存放——同名知识库分属不同租户绝不共用词法索引（多租户隔离）。
@@ -359,6 +375,86 @@ class KnowledgeService:
         return removed
 
     # ───────────────────────── search ─────────────────────────
+    async def _prepare(
+        self, *, principal: Principal | None, kb: str | None, kbs: list[str] | None
+    ) -> tuple[KbScope, list[StoredChunk], BM25Index]:
+        """作用域/权限解析 + 候选加载（search 与 search_with_rewrite 共用）。
+
+        租户只来自已认证 principal（黄金法则 7）；``kb`` 只能收窄。词法腿用与检索
+        范围一致的 BM25 索引，按 (作用域, kb) 分键——租户 A 的编号型查询命中不了
+        租户 B 同名知识库的词法索引。
+        """
+        self._require_read(principal)
+        scope = kb_scope(principal, kbs=kbs)
+        if kb is not None:
+            self._validate_kb(kb)
+            if scope.kbs and kb not in scope.kbs:
+                # 绑定之外的知识库按无权限处理——不是"检索为空"（那会泄露其存在性）
+                raise PermissionDeniedError(f"knowledge base '{kb}' is not bound to this principal's scope")
+        bm25_index = await self._ensure_scope_index(scope, kb)
+        names = [kb] if kb else await self._candidate_kbs(scope)
+        chunks: list[StoredChunk] = []
+        for name in names:
+            chunks.extend(await _to_thread(self.store.all_chunks, name, scope=scope))
+        return scope, chunks, bm25_index
+
+    async def _search_one(
+        self,
+        query: str,
+        chunks: list[StoredChunk],
+        bm25_index: BM25Index,
+        *,
+        pool: int,
+        query_vec: Any = None,
+        vector_only: bool = False,
+    ) -> list[RetrievedChunk]:
+        """单通道检索：``query_vec`` 由调用方预算（多通道共享一次批量嵌入）。"""
+        if query_vec is None and not vector_only:
+            # 规则路由先判：编号型查询只走词法腿（BM25 精确命中不被两腿都在场的
+            # 常见词兄弟块反超），且省一次查询嵌入
+            query_vec = None if self.retriever.route(query) == "lexical" else await self.embedder.embed_one(query)
+        # BM25 全库打分 + 余弦矩阵是 CPU 密集（AGENTS 约定走离载，全库核对二 低-32）
+        return await _to_thread(
+            functools.partial(
+                self.retriever.search, query, chunks, query_vec, top_k=pool, bm25=bm25_index, vector_only=vector_only
+            )
+        )
+
+    async def _finalize(
+        self,
+        anchor: str,
+        hits: list[RetrievedChunk],
+        *,
+        scope: KbScope,
+        kb: str | None,
+        top_k: int,
+        will_rerank: bool,
+        started: float,
+    ) -> list[RetrievedChunk]:
+        """标题解析 → 重排（至多一次，以 anchor 为查询）→ 质量门 → 截断 → 指标。"""
+        documents: dict[str, Document] = {}
+        for hit in hits:
+            if hit.document_id not in documents:
+                doc = await _to_thread(self.store.get_document, hit.document_id)
+                documents[hit.document_id] = doc  # type: ignore[assignment]
+            doc = documents[hit.document_id]
+            if doc is not None:
+                hit.title, hit.source = doc.title, doc.source or doc.metadata.get("filename", "")
+            else:
+                hit.title, hit.source = "(已删除文档)", ""
+        # 质量门先于截断：不足 top_k 时由后续候选补位
+        ranked = hits if not will_rerank else await self._maybe_rerank(anchor, hits)
+        if self.min_score > 0:
+            ranked = self._apply_min_score(ranked)
+        limit = min(top_k, self._rerank_top_n) if (will_rerank and self._rerank_top_n) else top_k
+        results = ranked[:limit]
+        if self.metrics is not None:
+            tenant_label = "all" if scope.all_tenants else scope.tenant or "default"
+            self.metrics.observe(
+                "retrieval_latency_seconds", {"kb": kb or "all", "tenant": tenant_label}, time.perf_counter() - started
+            )
+        return results
+
     async def search(
         self,
         query: str,
@@ -371,58 +467,170 @@ class KnowledgeService:
     ) -> list[RetrievedChunk]:
         """混合检索。``kbs`` 为平台注入的代理绑定（模型只能在其中收窄）；
         ``kb`` 为调用方指定的进一步收窄，不在绑定内即拒绝。"""
-        self._require_read(principal)
-        scope = kb_scope(principal, kbs=kbs)
-        if kb is not None:
-            self._validate_kb(kb)
-            if scope.kbs and kb not in scope.kbs:
-                # 绑定之外的知识库按无权限处理——不是"检索为空"（那会泄露其存在性）
-                raise PermissionDeniedError(f"knowledge base '{kb}' is not bound to this principal's scope")
-        if not query.strip():
+        scope, chunks, bm25_index = await self._prepare(principal=principal, kb=kb, kbs=kbs)
+        if not query.strip() or not chunks:
             return []
         started = time.perf_counter()
-        # 词法腿用与检索范围一致的 BM25 索引（全库核对一 高-8：原实现从不传入，
-        # retriever 落到空索引，BM25+向量融合的词法腿恒为空）；索引按 (作用域, kb)
-        # 分键——租户 A 的编号型查询命中不了租户 B 同名知识库的词法索引
-        bm25_index = await self._ensure_scope_index(scope, kb)
-        names = [kb] if kb else await self._candidate_kbs(scope)
-        chunks: list[StoredChunk] = []
-        for name in names:
-            chunks.extend(await _to_thread(self.store.all_chunks, name, scope=scope))
-        if not chunks:
-            return []
-        # 规则路由先判：编号型查询只走词法腿（BM25 精确命中不被两腿都在场的
-        # 常见词兄弟块反超），且省一次查询嵌入
-        query_vec = None if self.retriever.route(query) == "lexical" else await self.embedder.embed_one(query)
         # 候选池与 top_k 解耦：重排器要看足够多的融合候选才有排序价值——原先检索
         # 池恒 max(top_k, 8)，top_k=5 时重排器只见 8 个候选、融合末位的优质块永远
         # 进不了重排视野。池大小 = max(top_k, reranker.max_candidates)。
         will_rerank = self.reranker is not None and rerank is not False
         pool = max(top_k, getattr(self.reranker, "max_candidates", 0)) if will_rerank else top_k
-        # BM25 全库打分 + 余弦矩阵是 CPU 密集（AGENTS 约定走离载，全库核对二 低-32）
-        hits = await _to_thread(functools.partial(self.retriever.search, query, chunks, query_vec, top_k=pool, bm25=bm25_index))
-        # resolve document titles/sources
-        documents: dict[str, Document] = {}
-        for hit in hits:
-            if hit.document_id not in documents:
-                doc = await _to_thread(self.store.get_document, hit.document_id)
-                documents[hit.document_id] = doc  # type: ignore[assignment]
-            doc = documents[hit.document_id]
-            if doc is not None:
-                hit.title, hit.source = doc.title, doc.source or doc.metadata.get("filename", "")
+        hits = await self._search_one(query, chunks, bm25_index, pool=pool)
+        return await self._finalize(
+            query, hits, scope=scope, kb=kb, top_k=top_k, will_rerank=will_rerank, started=started
+        )
+
+    async def search_with_rewrite(
+        self,
+        query: str,
+        *,
+        history: list[Any] | None = None,
+        options: Any = None,
+        principal: Principal | None = None,
+        top_k: int = 5,
+        kb: str | None = None,
+        rerank: bool | None = None,
+        kbs: list[str] | None = None,
+    ) -> SearchOutcome:
+        """多通道检索：原问题 + 改写派生查询并出检索，跨通道 RRF 融合去重。
+
+        改写输出只是查询文本——作用域仍只解析一次、只来自 principal；规划结果里
+        即使夹带 kb/tenant 字段也被忽略（黄金法则 7）。重排只做一次且以 anchor
+        （standalone 或原问题）为查询，LLM 重排的调用数不随通道数放大。未装配
+        改写器或开关未生效时与 ``search()`` 等价。
+        """
+        opts = normalize_options(options)
+        plan = RewritePlan(original=query)
+        if self.rewriter is None or not opts.enabled:
+            # 未装配/未开启：与 search() 完全同路径（trace 里诚实标注请求未生效）
+            if self.rewriter is None and opts.enabled:
+                plan.fallback = "改写器未装配（离线部署或未配置规划模型）"
+            hits = await self.search(query, principal=principal, top_k=top_k, kb=kb, rerank=rerank, kbs=kbs)
+            return SearchOutcome(hits=hits, plan=plan)
+        plan = await self.rewriter.rewrite(query, history, opts)
+        self._observe_rewrite(plan)
+        scope, chunks, bm25_index = await self._prepare(principal=principal, kb=kb, kbs=kbs)
+        if not query.strip() or not chunks or not plan.enabled:
+            # 无候选或无派生通道：单查询收尾（与 search() 同一后续路径）
+            hits: list[RetrievedChunk] = []
+            if query.strip() and chunks:
+                started = time.perf_counter()
+                will_rerank = self.reranker is not None and rerank is not False
+                pool = max(top_k, getattr(self.reranker, "max_candidates", 0)) if will_rerank else top_k
+                hits = await self._search_one(query, chunks, bm25_index, pool=pool)
+                hits = await self._finalize(
+                    query, hits, scope=scope, kb=kb, top_k=top_k, will_rerank=will_rerank, started=started
+                )
+            return SearchOutcome(hits=hits, plan=plan)
+        started = time.perf_counter()
+        will_rerank = self.reranker is not None and rerank is not False
+        pool = max(top_k, getattr(self.reranker, "max_candidates", 0)) if will_rerank else top_k
+        merged = await self._multi_channel_search(plan, chunks, bm25_index, pool=pool)
+        anchor = plan.standalone or query
+        results = await self._finalize(anchor, merged, scope=scope, kb=kb, top_k=top_k, will_rerank=will_rerank, started=started)
+        return SearchOutcome(hits=results, plan=plan)
+
+    def _observe_rewrite(self, plan: RewritePlan) -> None:
+        if self.metrics is None:
+            return
+        outcome = "cached" if plan.cached else ("ok" if plan.enabled else "skip")
+        self.metrics.incr("query_rewrite_total", {"outcome": outcome})
+        if plan.latency_ms:
+            self.metrics.observe("query_rewrite_latency_seconds", {}, plan.latency_ms / 1000)
+
+    async def _multi_channel_search(
+        self, plan: RewritePlan, chunks: list[StoredChunk], bm25_index: BM25Index, *, pool: int
+    ) -> list[RetrievedChunk]:
+        """原问题 + 派生通道并出检索 → 跨通道 RRF 融合去重 → 回填腿分与命中通道。
+
+        非词法路由的通道共享一次批量嵌入；HyDE 通道纯向量腿。派生通道故障只丢弃
+        该通道（检索永不因改写失败），原问题通道抛错则照常上抛。
+        """
+        channels: list[tuple[str, bool]] = [(text, False) for text in plan.mixed_queries()]
+        if plan.hyde:
+            channels.append((plan.hyde, True))
+        # 一次批量嵌入：词法路由的通道不消耗嵌入（query_vec=None 走纯词法），
+        # 其余通道（含 HyDE 纯向量腿）统一进入这一个 embed 调用
+        need_vec = [
+            i for i, (text, vector_only) in enumerate(channels) if vector_only or self.retriever.route(text) != "lexical"
+        ]
+        vectors: dict[int, Any] = {}
+        if need_vec:
+            batch = await self.embedder.embed([channels[i][0] for i in need_vec])
+            for row, i in enumerate(need_vec):
+                vectors[i] = batch[row]
+        outcomes = await asyncio.gather(
+            *(
+                _to_thread(
+                    functools.partial(
+                        self.retriever.search,
+                        text,
+                        chunks,
+                        vectors.get(i),
+                        top_k=pool,
+                        bm25=bm25_index,
+                        vector_only=vector_only,
+                    )
+                )
+                for i, (text, vector_only) in enumerate(channels)
+            ),
+            return_exceptions=True,
+        )
+        if not outcomes:
+            return []
+        if isinstance(outcomes[0], BaseException):
+            raise outcomes[0]  # 原问题通道失败 = 检索本身失败，照常上抛
+        channel_hits: list[list[RetrievedChunk]] = [outcomes[0]]
+        for i, outcome in enumerate(outcomes[1:], start=1):
+            if isinstance(outcome, BaseException):
+                logger.warning(
+                    "rewrite channel %d (%.40s…) failed — dropped: %s", i, channels[i][0], outcome.__class__.__name__
+                )
+                channel_hits.append([])
             else:
-                hit.title, hit.source = "(已删除文档)", ""
-        # 质量门先于截断：不足 top_k 时由后续候选补位
-        ranked = hits if not will_rerank else await self._maybe_rerank(query, hits)
-        if self.min_score > 0:
-            ranked = self._apply_min_score(ranked)
-        limit = min(top_k, self._rerank_top_n) if (will_rerank and self._rerank_top_n) else top_k
-        results = ranked[:limit]
-        if self.metrics is not None:
-            tenant_label = "all" if scope.all_tenants else scope.tenant or "default"
-            self.metrics.observe(
-                "retrieval_latency_seconds", {"kb": kb or "all", "tenant": tenant_label}, time.perf_counter() - started
-            )
+                channel_hits.append(outcome)
+        if not any(channel_hits[1:]):
+            return channel_hits[0]  # 无有效派生通道：原问题结果原样返回（单查询等价）
+        return self._fuse_channels(channels, channel_hits)
+
+    def _fuse_channels(
+        self, channels: list[tuple[str, bool]], channel_hits: list[list[RetrievedChunk]]
+    ) -> list[RetrievedChunk]:
+        """跨通道 RRF（复用 retriever.rrf_fuse）：去重合并、回填最优腿分与命中通道列表。
+
+        融合后 score/fused_score 为跨通道 RRF 分（单通道融合分被覆盖，各腿分取该块
+        在所有通道中的最优值）；matched_queries 记录命中本块的查询文本（含原问题）。
+        """
+        rankings = [[(hit.chunk_id, hit.score) for hit in hits] for hits in channel_hits]
+        fused = rrf_fuse(*rankings, k=self.retriever.rrf_k)
+        best: dict[str, RetrievedChunk] = {}
+        vector_best: dict[str, float] = {}
+        lexical_best: dict[str, float] = {}
+        matched: dict[str, list[str]] = {}
+        for (text, _vector_only), hits in zip(channels, channel_hits, strict=False):
+            for hit in hits:
+                current = best.get(hit.chunk_id)
+                if current is None or hit.score > current.score:
+                    best[hit.chunk_id] = hit  # 保留单通道表现最好的副本（页码/标题等元数据最全）
+                if hit.vector_score is not None:
+                    vector_best[hit.chunk_id] = max(vector_best.get(hit.chunk_id, 0.0), hit.vector_score)
+                if hit.lexical_score is not None:
+                    lexical_best[hit.chunk_id] = max(lexical_best.get(hit.chunk_id, 0.0), hit.lexical_score)
+                entry = matched.setdefault(hit.chunk_id, [])
+                if text not in entry:
+                    entry.append(text)
+        results: list[RetrievedChunk] = []
+        for _rank, (chunk_id, score) in enumerate(fused):
+            hit = best.get(chunk_id)
+            if hit is None:
+                continue
+            hit.score = score
+            hit.fused_score = score
+            hit.vector_score = vector_best.get(chunk_id)
+            hit.lexical_score = lexical_best.get(chunk_id)
+            hit.matched_queries = matched.get(chunk_id, [])
+            results.append(hit)
         return results
 
     def _apply_min_score(self, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
@@ -575,12 +783,17 @@ def build_vector_store(settings: Any) -> Any:
 
 
 def build_knowledge(
-    settings: Any, embedder: Any, llm: Callable[..., Any] | None = None, metrics: Any | None = None
+    settings: Any,
+    embedder: Any,
+    llm: Callable[..., Any] | None = None,
+    metrics: Any | None = None,
+    rewriter: Any | None = None,
 ) -> KnowledgeService:
     """Assemble the service from Settings (SQLite store under data_dir).
 
     ``metrics``：装配方传入的 Metrics——检索延迟/检索计数指标此前在生产装配下
     永不产生（全库核对一 低-4：KnowledgeService 构造时拿不到 metrics）。
+    ``rewriter``：查询改写器（server/state.py 按 RewriteSettings 开关 + 非离线装配）。
     retrieval 参数经 getattr 鸭子读取（AGENTS 约定）：自造 Settings 缺 retrieval
     字段时回落历史硬编码值。
     """
@@ -634,8 +847,9 @@ def build_knowledge(
         metrics=metrics,
         ocr=ocr_settings(settings),
         rerank_top_n=getattr(rerank_cfg, "top_n", None),
+        rewriter=rewriter,
         **retrieval_kwargs,
     )
 
 
-__all__ = ["KnowledgeService", "build_knowledge"]
+__all__ = ["KnowledgeService", "SearchOutcome", "build_knowledge"]

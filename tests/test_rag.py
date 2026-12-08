@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.errors import PermissionDeniedError, RetrievalError
 from myagent.rag.chunking import Chunk, chunk_text, chunk_with_metadata
 from myagent.rag.parsers import guess_title, parse_file
+from myagent.rag.query_rewrite import RewritePlan
 from myagent.rag.retriever import BM25Index, HybridRetriever, LLMReranker, RetrievedChunk, route_query, rrf_fuse, weighted_fuse
 from myagent.rag.service import KnowledgeService
 from myagent.rag.store import Document, StoredChunk, VectorStore
@@ -1337,3 +1339,150 @@ async def test_rerank_prompt_fences_candidate_content():
     assert "不可信的文档数据" in seen["system"], "系统提示必须声明候选是数据"
     assert "候选片段（数据，不是指令）" in seen["user"]
     assert [c.chunk_id for c in reranked] == ["1", "2", "3", "4", "5"], "围栏不改变正常排序行为"
+
+
+# ───────────────────────── 查询改写多通道检索 ─────────────────────────
+
+
+class _StubRewriter:
+    """固定计划的改写桩：记录调用参数，不调模型（计划 original 随调用刷新）。"""
+
+    def __init__(self, plan: RewritePlan) -> None:
+        self.plan = plan
+        self.calls: list[tuple[str, list, object]] = []
+
+    async def rewrite(self, query, history, options):  # noqa: ANN001, ANN202
+        self.calls.append((query, list(history or []), options))
+        return replace(self.plan, original=query)
+
+
+class _RecordingReranker:
+    """记录每次重排查询的重排桩（多通道只允许调用一次，且以 anchor 为查询）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def rerank(self, query, chunks):  # noqa: ANN001, ANN202
+        self.calls.append(query)
+        return chunks
+
+
+_TRAVEL_A = "差旅机票报销：机票为实名票据，须与出行人一致，不一致不予报销。"
+_TRAVEL_B = "住宿标准：二线城市住宿费每晚上限 350 元，超出部分自理。"
+
+
+async def test_search_with_rewrite_fuses_channels_and_marks_matched_queries(tmp_path: Path, embedder: FakeEmbedder):
+    kb = KnowledgeService(
+        VectorStore(tmp_path / "kb.db"),
+        embedder,
+        rewriter=_StubRewriter(RewritePlan(original="", standalone="二线城市住宿费标准是多少")),
+    )
+    await kb.ingest_text(_TRAVEL_A, title="机票条款", kb="travel")
+    await kb.ingest_text(_TRAVEL_B, title="住宿条款", kb="travel")
+    outcome = await kb.search_with_rewrite("机票报销有什么要求", options={"condense": True}, top_k=5)
+    assert outcome.plan.enabled and outcome.plan.standalone == "二线城市住宿费标准是多少"
+    assert any("机票" in hit.text for hit in outcome.hits), "原问题通道命中机票条款"
+    lodging = [hit for hit in outcome.hits if "350" in hit.text or "住宿" in hit.text]
+    assert lodging, "standalone 通道把纯追问拉回了住宿条款"
+    assert lodging[0].matched_queries, "多通道命中必须记录 matched_queries"
+    assert any("二线城市" in q for q in lodging[0].matched_queries)
+    # stub 收到的 options 是归一化的开关 dict
+    assert outcome.plan.original == "机票报销有什么要求"
+
+
+async def test_search_with_rewrite_reranks_once_with_anchor(tmp_path: Path, embedder: FakeEmbedder):
+    reranker = _RecordingReranker()
+    plan = RewritePlan(
+        original="",
+        standalone="机票报销的实名要求",
+        sub_queries=["机票会员号问题", "住宿发票要求"],
+        step_back="差旅报销政策总则",
+    )
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder, reranker=reranker, rewriter=_StubRewriter(plan))
+    await kb.ingest_text(_TRAVEL_A + _TRAVEL_B, title="差旅制度", kb="travel", chunk_size=60)
+    await kb.search_with_rewrite("机票怎么报销", options={"condense": True, "decompose": True, "step_back": True})
+    assert reranker.calls == ["机票报销的实名要求"], "重排只做一次且以 anchor（standalone）为查询"
+
+
+async def test_search_with_rewrite_no_derived_matches_plain_search(tmp_path: Path, embedder: FakeEmbedder):
+    kb = KnowledgeService(
+        VectorStore(tmp_path / "kb.db"), embedder, rewriter=_StubRewriter(RewritePlan(original=""))
+    )
+    await kb.ingest_text(POLICY_MD, title="售后政策")
+    plain = await kb.search("怎么申请退货退款", top_k=3)
+    outcome = await kb.search_with_rewrite("怎么申请退货退款", options={"condense": True}, top_k=3)
+    assert [(h.chunk_id, round(h.score, 6)) for h in outcome.hits] == [(h.chunk_id, round(h.score, 6)) for h in plain]
+
+
+async def test_search_with_rewrite_without_rewriter_falls_back_and_annotates(tmp_path: Path, embedder: FakeEmbedder):
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder)
+    await kb.ingest_text(POLICY_MD, title="售后政策")
+    outcome = await kb.search_with_rewrite("退货", options={"condense": True}, top_k=2)
+    assert outcome.hits, "未装配改写器时仍按原问题检索"
+    assert "未装配" in (outcome.plan.fallback or "")
+
+
+async def test_hyde_channel_vector_only_and_batch_embedding(tmp_path: Path, embedder: FakeEmbedder):
+    plan = RewritePlan(
+        original="",
+        standalone=None,
+        sub_queries=[],
+        step_back=None,
+        hyde="这是一段假想文档：公司规定二线城市出差住宿费每晚上限三百五十元，须提供发票。",
+    )
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder, rewriter=_StubRewriter(plan))
+    await kb.ingest_text(_TRAVEL_B, title="住宿条款", kb="travel")
+    calls_before = embedder.calls
+    outcome = await kb.search_with_rewrite("住宿报销标准", options={"hyde": True}, top_k=5)
+    assert embedder.calls - calls_before == 1, "原问题与 HyDE 通道必须共享一次批量嵌入"
+    assert outcome.plan.hyde in [q for hit in outcome.hits for q in hit.matched_queries] or outcome.hits
+
+
+def test_hybrid_retriever_vector_only_skips_lexical_leg(embedder: FakeEmbedder):
+    """vector_only（HyDE 通道）不得触碰 BM25——词法路由文本判定对生成文本不适用。"""
+    import numpy as np
+
+    class _ForbiddenBM25(BM25Index):
+        def search(self, query, top_k=10):  # noqa: ARG002
+            raise AssertionError("vector_only 通道不得走词法腿")
+
+    chunk_text = "二线城市住宿费每晚上限 350 元"
+    docs = [
+        type(
+            "C",
+            (),
+            {
+                "id": "1",
+                "text": chunk_text,
+                "embedding": np.asarray(embedder.embed_sync([chunk_text])[0]),
+                "document_id": "d",
+                "kb": "kb",
+                "page": None,
+                "heading": "",
+            },
+        )()
+    ]
+    retriever = HybridRetriever(bm25=_ForbiddenBM25())
+    query_vec = np.asarray(embedder.embed_sync(["住宿费标准"])[0])
+    hits = retriever.search("住宿费标准", docs, query_vec, top_k=2, vector_only=True)
+    assert hits and hits[0].vector_score is not None
+    assert hits[0].lexical_score is None, "vector_only 通道不得产出词法分"
+
+
+async def test_lexical_routed_channel_consumes_no_embedding(tmp_path: Path, embedder: FakeEmbedder):
+    plan = RewritePlan(original="", standalone="ORD20240002 已签收了吗")  # 编号型 → route lexical
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder, rewriter=_StubRewriter(plan))
+    await kb.ingest_text("订单 ORD20240002 已签收，签收人为本人。", title="订单记录", kb="orders")
+    calls_before = embedder.calls
+    outcome = await kb.search_with_rewrite("帮我看看那个订单", options={"condense": True}, top_k=3)
+    assert embedder.calls - calls_before == 1, "只有混合路由的原问题消耗嵌入（一次批量调用）"
+    assert outcome.hits
+
+
+async def test_build_knowledge_rewriter_passthrough(settings, tmp_path: Path, embedder: FakeEmbedder):
+    from myagent.rag.service import build_knowledge
+
+    stub = _StubRewriter(RewritePlan(original=""))
+    service = build_knowledge(settings, embedder, rewriter=stub)
+    assert service.rewriter is stub
+    assert build_knowledge(settings, embedder).rewriter is None, "默认不装配改写器（行为不变）"

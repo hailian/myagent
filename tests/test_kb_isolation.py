@@ -481,3 +481,36 @@ async def test_http_requires_kb_read_for_search(tmp_path: Path):
         resp = await http.post("/api/v1/kb/search", headers=_key("iso-key-viewer"), json={"query": "x"})
         assert resp.status_code == 200  # viewer 有 kb:read
         assert (await http.post("/api/v1/kb/search", json={"query": "x"})).status_code == 401
+
+
+# ───────────────────────── 查询改写：派生查询不越过租户边界 ─────────────────────────
+
+
+async def test_rewrite_channels_cannot_cross_tenant(tmp_path: Path):
+    """改写派生查询字面命中另一租户的独有词也不可见——候选集在作用域解析时就已过滤。"""
+    from dataclasses import replace as dc_replace
+
+    from myagent.rag.query_rewrite import RewritePlan
+
+    svc = _service(tmp_path)
+    alice = Principal.from_roles("alice", ["editor"], tenant="acme")
+    bob = Principal.from_roles("bob", ["editor"], tenant="globex")
+    await svc.ingest_text("Globex 内部独有条款：章鱼计划预算上限为九百万元。", title="机密", kb="secret", principal=bob)
+
+    class _Stub:
+        async def rewrite(self, query, history, options):  # noqa: ANN001, ANN202
+            # 规划输出（哪怕是幻觉/注入）夹带另一租户的独有词，也只能是查询文本
+            return dc_replace(plan, original=query)
+
+    plan = RewritePlan(original="", standalone="章鱼计划预算上限是多少")
+    svc.rewriter = _Stub()
+    outcome = await svc.search_with_rewrite(
+        "预算制度是什么", history=[], options={"condense": True}, principal=alice, top_k=5
+    )
+    assert outcome.hits == [], "B 租户的文档对 A 的任何通道不可见"
+    assert outcome.plan.standalone == "章鱼计划预算上限是多少"
+    # 同一检索对 B 自己可见（对照组）
+    outcome_b = await svc.search_with_rewrite(
+        "预算制度是什么", history=[], options={"condense": True}, principal=bob, top_k=5
+    )
+    assert outcome_b.hits and "章鱼" in outcome_b.hits[0].text

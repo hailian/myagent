@@ -156,6 +156,27 @@ class OCRSettings(BaseModel):
     model_dir: Path | None = None  # 默认 <data_dir>/models/ppocrv6
 
 
+class RewriteSettings(BaseModel):
+    """查询改写开关（对照 INexusRAG 的 plan_question，框架搬默认值不搬）。
+
+    condense：追问结合对话历史改写成独立问题（指代消解，多轮会话价值最大）；
+    decompose：复合问题拆成可独立检索的子问题；step_back：细节问题退一步抽象；
+    hyde：生成假想文档片段做纯向量检索。默认全关——参照实现的 LLM 规划通道
+    自述"两次消融结果可能全是方差"且无实测数据，本项目用 evals 消融决定开启。
+    失败契约：规划调用任何失败（超时/乱输出/无模型）→ 只查原问题，检索不因改写失败。
+    """
+
+    condense: bool = False
+    decompose: bool = False
+    step_back: bool = False
+    hyde: bool = False
+    max_sub_queries: int = Field(default=3, ge=1, le=5)
+    max_history_turns: int = Field(default=3, ge=0, le=10)  # 参与规划的最近对话轮数
+    timeout: float = Field(default=8.0, gt=0)  # 规划调用超时；超时回落原查询
+    tier: str = "small"  # 规划用模型档位（RouterSettings tier；回答用主模型）
+    cache_size: int = Field(default=256, ge=0)  # 规划结果 LRU；0 = 关闭
+
+
 class RetrievalSettings(BaseModel):
     """混合检索的融合与召回参数（默认值即历史硬编码值，行为不变）。
 
@@ -178,6 +199,8 @@ class RetrievalSettings(BaseModel):
     # 相关度质量门：0 = 关闭（历史行为）。>0 时按 rerank_score（重排过）否则
     # vector_score 过滤低相关命中；词法路由命中（无向量分）不受过滤。
     min_score: float = Field(default=0.0, ge=0)
+    # 查询改写（自动召回多通道检索）：默认全关，见 RewriteSettings
+    rewrite: RewriteSettings = Field(default_factory=RewriteSettings)
 
 
 class RerankSettings(BaseModel):

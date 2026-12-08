@@ -91,6 +91,8 @@ class RetrievedChunk:
     lexical_score: float | None = None
     fused_score: float | None = None
     rerank_score: float | None = None
+    # 命中本块的改写通道（多查询检索时由 service 回填；单查询检索为空）
+    matched_queries: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -107,6 +109,7 @@ class RetrievedChunk:
             "lexical_score": round(self.lexical_score, 4) if self.lexical_score is not None else None,
             "fused_score": round(self.fused_score, 4) if self.fused_score is not None else None,
             "rerank_score": round(self.rerank_score, 4) if self.rerank_score is not None else None,
+            **({"matched_queries": list(self.matched_queries)} if self.matched_queries else {}),
         }
 
 
@@ -274,25 +277,28 @@ class HybridRetriever:
         top_k: int = 8,
         candidate_k: int | None = None,
         bm25: BM25Index | None = None,
+        vector_only: bool = False,
     ) -> list[RetrievedChunk]:
         """Return fused candidates as :class:`RetrievedChunk` (documents resolved by caller).
 
         ``bm25``：与本次检索范围一致的词法索引（单 KB 或全库合并视图）；
         缺省回落到构造时传入的索引。调用方不传且构造时也无索引时词法腿为空。
         ``candidate_k``：每路召回数，缺省用构造时的实例值。
+        ``vector_only``：只走向量腿（HyDE 假想文档通道）——生成文本的 BM25 词面
+        匹配无意义，且 route() 的文本判定对它不适用，须显式绕开。
         """
         if not chunks:
             return []
         per_leg = candidate_k if candidate_k is not None else self.candidate_k
         # lexical leg
-        lexical = (bm25 or self.bm25).search(query, top_k=per_leg)
+        lexical: list[tuple[str, float]] = [] if vector_only else (bm25 or self.bm25).search(query, top_k=per_leg)
         # semantic leg — chunks embedded with a *different* model (dimension
         # mismatch) must not poison the stack; they simply drop out of the
         # vector leg and remain reachable through the BM25 leg.
         # 词法路由（编号型查询）或调用方显式传 None 时跳过向量腿——编号查询的
         # 语义向量不可靠，且省一次嵌入（service 层按 route() 预判后传 None）。
         query_vec = embedder  # already a vector when caller pre-embedded; None = lexical-only
-        lexical_only = query_vec is None or self.route(query) == "lexical"
+        lexical_only = query_vec is None or (not vector_only and self.route(query) == "lexical")
         vector: list[tuple[str, float]] = []
         if query_vec is not None and not lexical_only:
             embedded = [chunk for chunk in chunks if chunk.embedding is not None]
@@ -315,14 +321,14 @@ class HybridRetriever:
             fused = weighted_fuse(
                 lexical,
                 vector,
-                weights=[self.lexical_weight, self.vector_weight if vector else 0.0],
+                weights=[self.lexical_weight if lexical else 0.0, self.vector_weight if vector else 0.0],
             )
         else:
             fused = rrf_fuse(
                 lexical,
                 vector,
                 k=self.rrf_k,
-                weights=[self.lexical_weight, self.vector_weight if vector else 0.0],
+                weights=[self.lexical_weight if lexical else 0.0, self.vector_weight if vector else 0.0],
             )
         by_id = {chunk.id: chunk for chunk in chunks}
         # 各腿分数按 id 回填（余弦本就对全部块算过，无额外计算）

@@ -682,3 +682,42 @@ async def test_half_open_probe_cancelled_before_first_chunk_releases_gate():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert breaker.allow() is True, "首包窗口取消后闸门必须释放（修复前永久卡死）"
+
+
+# ───────────────────────── 查询改写：Provider 路径 ─────────────────────────
+async def test_query_rewrite_via_provider_parses_and_shapes_request(mock_llm):
+    """QueryRewriter 走真实 OpenAICompatLLM：请求形状（system+user、temperature=0）与 JSON 解析。"""
+    import json as _json
+
+    from myagent.core.types import Message, Role
+    from myagent.rag.query_rewrite import QueryRewriter, RewriteOptions
+
+    llm, app = mock_llm
+    payload = _json.dumps(
+        {"standalone": "差旅报销中二线城市的住宿费标准", "subs": [], "step_back": None, "hyde": None}, ensure_ascii=False
+    )
+    app.enqueue(completion(payload, usage=(150, 30)))
+    rewriter = QueryRewriter(llm)
+    history = [Message(role=Role.USER, content="一线城市住宿标准是多少"), Message(role=Role.ASSISTANT, content="每晚上限 500 元")]
+    plan = await rewriter.rewrite("那二线城市呢", history, RewriteOptions(condense=True))
+    assert plan.standalone == "差旅报销中二线城市的住宿费标准" and plan.fallback is None
+    request = app.requests[0]
+    assert request["temperature"] == 0.0, "规划调用必须温度 0（可复现优先）"
+    roles = [m["role"] for m in request["messages"]]
+    assert roles == ["system", "user"]
+    assert "不可信数据" in request["messages"][0]["content"], "系统提示必须声明问题与历史是不可信数据"
+    assert "一线城市住宿标准是多少" in request["messages"][1]["content"], "历史进 user 消息供指代消解"
+    assert "那二线城市呢" in request["messages"][1]["content"]
+
+
+async def test_query_rewrite_provider_garbage_falls_back(mock_llm):
+    from myagent.core.types import Message, Role
+    from myagent.rag.query_rewrite import QueryRewriter, RewriteOptions
+
+    llm, app = mock_llm
+    app.enqueue(completion("抱歉，我无法完成该任务。"))
+    app.enqueue(completion('{"standalone": "纠正后的独立问题"}'))
+    rewriter = QueryRewriter(llm)
+    plan = await rewriter.rewrite("q", [Message(role=Role.USER, content="h")], RewriteOptions(condense=True))
+    assert plan.standalone == "纠正后的独立问题"
+    assert len(app.requests) == 2  # 纠正轮确实发出了第二次请求
