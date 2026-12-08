@@ -339,6 +339,7 @@ class BaseLoop:
         options = self._rewrite_options()
         rewrite_requested = any(options.values())
         plan: Any | None = None
+        search_error: BaseException | None = None
         try:
             if rewriter is not None and rewrite_requested:
                 outcome = await self.services.knowledge.search_with_rewrite(
@@ -355,19 +356,35 @@ class BaseLoop:
                 hits = await self.services.knowledge.search(
                     query, principal=ctx.principal, top_k=self.spec.knowledge_top_k, kbs=list(self.spec.kbs)
                 )
-        except Exception:  # noqa: BLE001 - 检索故障不阻断对话，但必须留痕（严格引用代理静默无知识作答曾无迹可循）
+        except Exception as exc:  # noqa: BLE001 - 检索故障不阻断对话，但必须留痕（严格引用代理静默无知识作答曾无迹可循）
             logger.warning("knowledge search failed (query=%.80s) — continuing without knowledge block", query, exc_info=True)
-            hits = []
+            hits, search_error = [], exc
         if not hits:
             # 空召回可观测：零召回率是防幻觉的核心运营指标
             if self.services.metrics is not None:
                 self.services.metrics.incr("retrieval_empty_total", {"agent": self.spec.name})
-            if self.spec.grounding_level() == "strict":
-                # 严格代理零召回给显式"未找到"资料块（纯数据陈述；怎么作答由系统
-                # 提示的 strict 规则约束）——原先静默返回空串，弃答完全靠模型自觉。
-                # 措辞避开【x】记号（context_engineering 围栏注释：演示模型靠它识别专家块）
-                return "知识库检索结果：未找到与当前问题相关的资料。", []
-            return "", []
+            # 严格代理零召回给显式"未找到"资料块（纯数据陈述；怎么作答由系统
+            # 提示的 strict 规则约束）——原先静默返回空串，弃答完全靠模型自觉。
+            # 措辞避开【x】记号（context_engineering 围栏注释：演示模型靠它识别专家块）
+            block = "知识库检索结果：未找到与当前问题相关的资料。" if self.spec.grounding_level() == "strict" else ""
+            # 零召回（改写/检索故障/零命中）同样要发 RETRIEVAL 事件：改写 trace 与
+            # 故障痕是消融观察失败场景（如预算打穿、重排超时）的唯一窗口；事件里
+            # hits=0 区分零命中与故障（故障带 error.failed）
+            if search_error is not None:
+                events_data: dict[str, Any] = {
+                    "query": query,
+                    "hits": 0,
+                    "error": {"failed": True, "reason": search_error.__class__.__name__},
+                }
+            else:
+                events_data = {"query": query, "hits": 0}
+            if plan is not None:
+                events_data["rewrite"] = plan.trace()
+            elif rewrite_requested:
+                # 请求了改写但服务未装配改写器（离线演示/未配模型）：如实标注而不是静默忽略
+                events_data["rewrite"] = {"requested": [key for key, on in options.items() if on], "available": False}
+            await self.events.emit(EventType.RETRIEVAL, events_data)
+            return block, []
         # 登记进 run 级证据台账再渲染：与 knowledge_search / web_search 共用一套编号
         # （原先召回块自己从 [1] 编号，kb_qa 同时启用工具时正文 [n] 无法判定指谁）
         pool = getattr(ctx, "evidence", None) or EvidencePool()

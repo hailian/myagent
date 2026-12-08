@@ -1143,3 +1143,55 @@ async def test_rewrite_requested_but_unassembled_is_annotated(settings):
     run = await runner.start_run(session.id, "那二线城市呢", wait=True)
     retrieval = [e for e in run.events if e.type == EventType.RETRIEVAL.value]
     assert retrieval[0].data["rewrite"] == {"requested": ["condense"], "available": False}
+
+
+class _EmptyKB:
+    """零召回桩：search 恒返回空列表。"""
+
+    async def search(self, query: str, principal=None, top_k: int = 5, kb=None, kbs=None):  # noqa: ANN001, ANN202
+        return []
+
+
+class _FailingKB:
+    """检索故障桩：search 恒抛异常。"""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def search(self, query: str, principal=None, top_k: int = 5, kb=None, kbs=None):  # noqa: ANN001, ANN202
+        self.calls += 1
+        raise RuntimeError("retrieval boom")
+
+
+async def test_knowledge_search_failure_emits_retrieval_event(settings):
+    """检索故障不阻断对话，但必须发 RETRIEVAL 事件且 error.failed 留痕（修复 2/3）。"""
+    kb = _FailingKB()
+    runner, _ = make_kernel(
+        [turn(content="没关系，不查知识库也能回答。")],
+        settings,
+        specs=[AgentSpec(name="kb", mode="react", use_knowledge=True, max_steps=3)],
+        knowledge=kb,
+    )
+    session = await runner.create_session("alice", "kb")
+    run = await runner.start_run(session.id, "住宿标准", wait=True)
+    retrieval = [e for e in run.events if e.type == EventType.RETRIEVAL.value]
+    assert len(retrieval) == 1, "检索故障也要发事件（否则消融观察不到失败场景）"
+    assert retrieval[0].data["hits"] == 0
+    assert retrieval[0].data["error"] == {"failed": True, "reason": "RuntimeError"}
+
+
+async def test_empty_recall_emits_retrieval_event(settings):
+    """零召回同样发 RETRIEVAL 事件（hits=0），改写 trace 可达。"""
+    settings.retrieval.rewrite.condense = True
+    kb = _EmptyKB()  # 无改写器 → available=False 标注路径，同时钉住零召回出事件
+    runner, _ = make_kernel(
+        [turn(content="根据条款 [1]，一线城市每晚上限 500 元。")],
+        settings,
+        specs=[AgentSpec(name="kb", mode="react", use_knowledge=True, max_steps=3)],
+        knowledge=kb,
+    )
+    session = await runner.create_session("alice", "kb")
+    run = await runner.start_run(session.id, "那二线城市呢", wait=True)
+    retrieval = [e for e in run.events if e.type == EventType.RETRIEVAL.value]
+    assert len(retrieval) == 1
+    assert retrieval[0].data == {"query": "那二线城市呢", "hits": 0, "rewrite": {"requested": ["condense"], "available": False}}
