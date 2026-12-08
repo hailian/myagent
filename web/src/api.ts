@@ -97,6 +97,8 @@ export interface KBDocument {
   source: string;
   chunk_count: number;
   created_at: number;
+  /** 所属租户（多租户隔离）：空串 = 默认租户；列表天然只含本租户可见文档 */
+  tenant?: string;
 }
 
 export interface KBSearchHit {

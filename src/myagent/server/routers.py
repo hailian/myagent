@@ -578,7 +578,11 @@ async def ingest_file(
     )
     await _invalidate_kb_cache(state)
     await state.store.audit(
-        actor=principal.subject, action="kb.ingest", resource=document.id, detail={"kb": kb, "filename": file.filename}
+        actor=principal.subject,
+        action="kb.ingest",
+        resource=document.id,
+        # 租户入审计（多租户隔离）：跨租户数据操作的留痕可追查
+        detail={"kb": kb, "filename": file.filename, "tenant": principal.tenant},
     )
     return {"document": document.public()}
 
@@ -587,7 +591,8 @@ async def ingest_file(
 async def kb_documents(state: StateDep, principal: PrincipalDep, kb: str | None = None):
     # 与 /kb/search 同口径把门（全库核对二 低-18）：文档元数据不能对零权限 key 枚举
     require(principal, "kb:read")
-    docs = await state.services.knowledge.list_documents(kb)
+    # 传 principal：服务端按租户过滤（多租户隔离），控制台只拿到本租户可见的元数据
+    docs = await state.services.knowledge.list_documents(kb, principal=principal)
     return {"documents": [d.public() for d in docs]}
 
 
@@ -597,7 +602,9 @@ async def kb_reembed(state: StateDep, principal: PrincipalDep, kb: str | None = 
     require(principal, "kb:write")
     report = await state.services.knowledge.reembed_mismatched(kb=kb, principal=principal)
     await _invalidate_kb_cache(state)  # KB 变更失效应答缓存（中-9）
-    await state.store.audit(actor=principal.subject, action="kb.reembed", outcome="ok", detail=report)
+    await state.store.audit(
+        actor=principal.subject, action="kb.reembed", outcome="ok", detail={**report, "tenant": principal.tenant}
+    )
     return {"report": report}
 
 
@@ -608,12 +615,16 @@ async def kb_delete(document_id: str, state: StateDep, principal: PrincipalDep):
     if not deleted:
         raise HTTPException(404, detail="document not found")
     await _invalidate_kb_cache(state)  # KB 变更失效应答缓存（中-9）
-    await state.store.audit(actor=principal.subject, action="kb.delete", resource=document_id)
+    await state.store.audit(
+        actor=principal.subject, action="kb.delete", resource=document_id, detail={"tenant": principal.tenant}
+    )
     return {"deleted": True}
 
 
 @kb_router.post("/search")
 async def kb_search(body: KBSearch, state: StateDep, principal: PrincipalDep):
+    # 与其余 kb.* 端点同口径把门：检索也需要 kb:read（此前漏检，仅靠服务层租户过滤）
+    require(principal, "kb:read")
     hits = await state.services.knowledge.search(
         body.query,
         principal=principal,

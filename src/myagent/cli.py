@@ -154,7 +154,7 @@ async def cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
     from .security.permissions import Principal
 
     state = _build_state(settings)
-    principal = Principal.from_roles("cli", ["editor"])
+    principal = Principal.from_roles("cli", ["editor"], tenant=getattr(args, "tenant", None))
     knowledge = state.services.knowledge
     targets = [Path(p) for p in args.paths]
     total = 0
@@ -180,7 +180,7 @@ async def cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
         print(f"✗ 入库失败：{exc}")
         await state.services.aclose()
         return 1
-    stats = await knowledge.stats(args.kb)
+    stats = await knowledge.stats(args.kb, principal=principal)
     print(f"知识库 {args.kb}: {stats['documents']} 篇文档 / {stats['chunks']} 个块")
     if rejected:
         print(f"{rejected} 个文件未能入库（见上）")
@@ -217,7 +217,9 @@ async def cmd_reembed(args: argparse.Namespace, settings: Settings) -> int:
     try:
         report = await knowledge.reembed_mismatched(
             kb=args.kb if args.kb != "all" else None,
-            principal=Principal.from_roles("cli", ["editor"]),
+            # 共享集合后端的重建物理上影响全部租户，是平台级操作——CLI 以 admin
+            # 身份执行（服务层对非 admin 的共享集合重建路径直接拒绝）
+            principal=Principal.from_roles("cli", ["admin"]),
         )
     except EmbeddingError as exc:
         print(f"✗ 重嵌入失败：{exc}")
@@ -434,6 +436,8 @@ def build_parser() -> argparse.ArgumentParser:
     ingest = sub.add_parser("ingest", help="导入文档到知识库")
     ingest.add_argument("paths", nargs="+")
     ingest.add_argument("--kb", default="default")
+    # 租户归属（多租户隔离）：数据落到哪个租户由导入者声明，检索侧只认身份
+    ingest.add_argument("--tenant", default=None, help="目标租户（缺省为默认租户）")
     ingest.set_defaults(func=cmd_ingest)
 
     eval_cmd = sub.add_parser("eval", help="运行评测集")
