@@ -7,12 +7,18 @@ trailing ``*`` grants the prefix (``session:*`` ⇒ all session actions).
 
 from __future__ import annotations
 
+import re
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from ..errors import PermissionDeniedError
+
+# 租户标识：短 slug（存储层行过滤的键；kb 名同规，供 auth 与 rag 共用）
+TENANT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     # admin 的 "*" 通配一切（agent:run 显式列出只为可读性）
@@ -69,6 +75,9 @@ class Principal(BaseModel):
     permissions: frozenset[str] = frozenset()  # explicit grants beyond the roles
     key_name: str | None = None
     auth_method: str = "none"  # none | api_key | jwt
+    # 检索层租户（多租户隔离）：只来自已认证身份（API Key 配置 / JWT tenant claim），
+    # 绝不从请求体或工具参数读取；None = 未配置租户 → 归默认租户（零配置部署不变）
+    tenant: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
     issued_at: float = Field(default_factory=time.time)
     expires_at: float | None = None
     attributes: dict[str, Any] = Field(default_factory=dict)
@@ -98,7 +107,36 @@ class Principal(BaseModel):
             "roles": sorted(self.roles),
             "permissions": sorted(self.permissions),
             "auth_method": self.auth_method,
+            "tenant": self.tenant,
         }
+
+
+@dataclass(frozen=True)
+class KbScope:
+    """检索作用域：租户边界 + 可见知识库集合（存储层过滤的唯一依据）。
+
+    ``tenant=""`` 为默认租户（零配置部署的全部数据）；``all_tenants`` 仅 admin
+    （``*`` 通配，与会话属主规则同口径）；``kbs`` 为平台注入的代理绑定——模型
+    只能在其中收窄，不能借此扩权。
+    """
+
+    tenant: str = ""
+    all_tenants: bool = False
+    kbs: tuple[str, ...] = ()
+
+
+def kb_scope(principal: Principal | None, *, kbs: Sequence[str] | None = None) -> KbScope:
+    """检索作用域唯一解析点：租户只取自已认证 principal，绝不取自调用方输入。
+
+    ``principal=None``（进程内可信调用）→ 默认租户——租户数据不可达，但维持
+    "服务层不重复认证" 的既有契约。admin → 跨租户（all_tenants）。
+    """
+    binding = tuple(kbs or ())
+    if principal is None:
+        return KbScope(tenant="", kbs=binding)
+    if principal.is_admin:
+        return KbScope(tenant=principal.tenant or "", all_tenants=True, kbs=binding)
+    return KbScope(tenant=principal.tenant or "", kbs=binding)
 
 
 def has_permission(principal: Principal | None, required: str | None) -> bool:

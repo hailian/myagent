@@ -347,6 +347,8 @@ class ApiKeySpec(BaseModel):
     subject: str = Field("user", max_length=128)
     roles: list[str] = Field(default_factory=lambda: ["viewer"])
     permissions: list[str] = Field(default_factory=list)  # extra grants beyond the role
+    # 检索层租户（多租户隔离）：该 key 发起的 KB 读写只落在该租户内；None = 默认租户
+    tenant: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
 
 
 class RateLimitSettings(BaseModel):

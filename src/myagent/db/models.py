@@ -82,6 +82,8 @@ class RunRow(Base):
     usage_json: Mapped[str] = mapped_column(Text, default="{}")
     routed_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     principal_roles_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 发起者租户快照（多租户检索隔离）：审批恢复时按原租户重建检索作用域
+    principal_tenant: Mapped[str | None] = mapped_column(String(64), nullable=True)
     trace_json: Mapped[str] = mapped_column(Text, default="[]")  # span tree for the trace viewer
     created_at: Mapped[float] = mapped_column(Float, default=_now, index=True)
     finished_at: Mapped[float | None] = mapped_column(Float, nullable=True)

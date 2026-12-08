@@ -73,6 +73,8 @@ class RunRecord:
     # 发起者角色快照（全库核对二 低-24）：_principals 是进程内存，重启后恢复分支
     # 回落 editor——viewer 发起的危险工具 run 经"重启→审批"以 editor 权限执行。
     principal_roles: list[str] | None = None
+    # 发起者租户快照（多租户检索隔离）：与角色同批持久化，审批恢复时检索作用域不变
+    principal_tenant: str | None = None
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
     events: list[AgentEvent] = field(default_factory=list)
@@ -467,6 +469,8 @@ class AgentRunner:
             # 发起者角色随 run 持久化（全库核对二 低-24）：进程内 _principals 重启即失，
             # 审批恢复只能回落 editor——viewer 发起的危险工具 run 会以 editor 权限执行。
             run.principal_roles = list(effective.roles)
+            # 租户随角色同批快照：审批恢复的检索作用域与发起时一致（多租户隔离）
+            run.principal_tenant = effective.tenant
             # build_loop 前置到任何持久化之前（全库核对六 高-2）：supervisor 配
             # subagents: []（热加载/自定义 spec 均可产生，第五轮 高-3 的"未知名字"
             # 校验罩不住空列表）时 SupervisorLoop.__init__ 抛 ValueError——原先在
@@ -1411,11 +1415,12 @@ class AgentRunner:
         # editor 并产生告警日志。
         principal = self._principals.get(run_id)
         if principal is None and run.principal_roles:
-            # 重启后进程内登记表已失——用随 run 持久化的角色快照重建（全库核对二 低-24）
-            principal = Principal.from_roles(session.subject, run.principal_roles)
+            # 重启后进程内登记表已失——用随 run 持久化的角色快照重建（全库核对二 低-24）；
+            # 租户随角色同批恢复，检索作用域不因重启漂移（多租户隔离）
+            principal = Principal.from_roles(session.subject, run.principal_roles, tenant=run.principal_tenant)
             logger.info("run %s resumed from persisted principal roles %s", run_id, run.principal_roles)
         if principal is None:
-            principal = Principal.from_roles(session.subject, ["editor"])
+            principal = Principal.from_roles(session.subject, ["editor"], tenant=run.principal_tenant)
             logger.warning("run %s resumed without a recorded principal (legacy row); using editor roles", run_id)
         self._attach_audit(loop.events, run.id, session, principal)
 

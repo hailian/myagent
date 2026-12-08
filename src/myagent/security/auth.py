@@ -10,7 +10,7 @@ import jwt
 
 from ..config import AuthSettings
 from ..errors import AuthenticationError
-from .permissions import ROLE_PERMISSIONS, Principal
+from .permissions import ROLE_PERMISSIONS, TENANT_RE, Principal
 
 
 class Authenticator:
@@ -33,6 +33,7 @@ class Authenticator:
                     permissions=frozenset(spec.permissions),
                     key_name=name,
                     auth_method="api_key",
+                    tenant=spec.tenant,
                 )
         return None
 
@@ -66,6 +67,15 @@ class Authenticator:
             # sessions.subject 列 String(128)（全库核对七 低项）：超长 sub 的 token 在
             # SQLite 上畅通、PG 上建会话即 500——认证期拒绝而不是把它放进来炸存储
             raise AuthenticationError("bearer token subject exceeds 128 characters")
+        # 租户 claim（多租户检索隔离）：可选；非字符串或不合法 slug 拒绝令牌——
+        # 租户是存储层过滤的键，放进来的脏值比拒绝整个请求危险
+        tenant_value = claims.get("tenant")
+        if tenant_value is not None:
+            if not isinstance(tenant_value, str):
+                raise AuthenticationError("invalid bearer token: tenant claim must be a string")
+            tenant_value = tenant_value.strip()
+            if tenant_value and not TENANT_RE.fullmatch(tenant_value):
+                raise AuthenticationError("invalid bearer token: tenant claim must match [A-Za-z0-9_.-]{1,64}")
         known_roles = [role for role in role_names if role in ROLE_PERMISSIONS]
         return Principal(
             subject=subject,
@@ -73,6 +83,7 @@ class Authenticator:
             permissions=perm_names,
             auth_method="jwt",
             expires_at=claims.get("exp"),
+            tenant=tenant_value or None,
         )
 
     def authenticate(self, headers: Any) -> Principal:
