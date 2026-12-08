@@ -1037,3 +1037,109 @@ async def test_approval_resume_keeps_original_principal(settings):
     assert runner._principals[run.id].roles == frozenset({"admin"})  # noqa: SLF001 - 登记表即被测对象
     run = await runner.decide_approval(run.id, "approve")
     assert runner._principals[run.id].roles == frozenset({"admin"})  # noqa: SLF001 - 恢复沿用发起者，而非硬编码 editor
+
+
+# ───────────────────────── 查询改写：自动召回接入 ─────────────────────────
+
+
+class _SearchRecordingKB:
+    """只带 search 的知识库桩（默认路径）：记录每次检索的原始 query。"""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def search(self, query: str, principal=None, top_k: int = 5, kb=None, kbs=None):  # noqa: ANN001, ANN202
+        self.calls.append(query)
+        return [
+            SimpleNamespace(document_id="d1", title="条款", source="", page=None, chunk_id="c1", score=0.9, text="一线城市每晚上限 500 元。")
+        ]
+
+
+class _RewriteKB:
+    """带改写器洞的知识库桩：记录 search_with_rewrite 参数并返回可登记命中。"""
+
+    def __init__(self) -> None:
+        self.rewriter = object()  # 真值即可：knowledge_block 只判存在
+        self.calls: list[dict] = []
+
+    async def search_with_rewrite(  # noqa: ANN202
+        self, query: str, *, history=None, options=None, principal=None, top_k: int = 5, kb=None, kbs=None
+    ):
+        self.calls.append(
+            {
+                "query": query,
+                "history": [getattr(m, "content", "") for m in history or []],
+                "options": dict(options or {}),
+                "kbs": list(kbs or ()),
+                "principal": getattr(principal, "subject", None),
+            }
+        )
+        from myagent.rag.query_rewrite import RewritePlan
+
+        return SimpleNamespace(
+            hits=[
+                SimpleNamespace(
+                    document_id="d9", title="住宿条款", source="", page=None, chunk_id="c9", score=0.9, text="二线城市每晚上限 350 元。"
+                )
+            ],
+            plan=RewritePlan(original=query, standalone="二线城市住宿标准是多少", latency_ms=1.0),
+        )
+
+
+async def test_rewrite_off_passes_raw_query_per_run(settings):
+    """开关关：仍走 search 原路径，query 是原始最后一条用户消息，事件不带 rewrite。"""
+    kb = _SearchRecordingKB()
+    runner, _ = make_kernel(
+        [turn(content="根据条款 [1]，一线城市每晚上限 500 元。"), turn(content="根据条款 [1]，二线城市每晚上限 350 元。")],
+        settings,
+        specs=[AgentSpec(name="kb", mode="react", use_knowledge=True, max_steps=3)],
+        knowledge=kb,
+    )
+    session = await runner.create_session("alice", "kb")
+    await runner.start_run(session.id, "一线城市住宿标准是多少", wait=True)
+    run = await runner.start_run(session.id, "那二线城市呢", wait=True)
+    assert kb.calls == ["一线城市住宿标准是多少", "那二线城市呢"], "关闭改写时按原始消息检索（行为不变）"
+    retrieval = [e for e in run.events if e.type == EventType.RETRIEVAL.value]
+    assert retrieval and "rewrite" not in retrieval[0].data
+
+
+async def test_rewrite_enabled_spec_override_passes_history_and_options(settings):
+    """全局关 + spec.query_rewrite 开（agents.yaml 覆盖路径）：走 search_with_rewrite 且带历史。"""
+    kb = _RewriteKB()
+    spec = AgentSpec(name="kb", mode="react", use_knowledge=True, max_steps=3, query_rewrite={"condense": True})
+    runner, _ = make_kernel(
+        [turn(content="根据条款 [1]，一线城市每晚上限 500 元。"), turn(content="根据条款 [1]，二线城市每晚上限 350 元。")],
+        settings,
+        specs=[spec],
+        knowledge=kb,
+    )
+    session = await runner.create_session("alice", "kb")
+    await runner.start_run(session.id, "一线城市住宿标准是多少", wait=True)
+    run = await runner.start_run(session.id, "那二线城市呢", wait=True)
+    assert len(kb.calls) == 2
+    followup = kb.calls[1]
+    assert followup["query"] == "那二线城市呢"
+    assert followup["options"] == {"condense": True, "decompose": False, "step_back": False, "hyde": False}
+    assert "一线城市住宿标准是多少" in " ".join(followup["history"]), "历史必须是最后一条用户消息之前的消息"
+    assert "那二线城市呢" not in " ".join(followup["history"])
+    retrieval = [e for e in run.events if e.type == EventType.RETRIEVAL.value]
+    rewrite_trace = retrieval[0].data["rewrite"]
+    assert rewrite_trace["queries"] == ["二线城市住宿标准是多少"]
+    assert "fallback" not in rewrite_trace, "规划成功时 trace 不得带降级原因"
+
+
+async def test_rewrite_requested_but_unassembled_is_annotated(settings):
+    """离线（无改写器）+ 开关开：检索照常、事件如实标注 available=False，不静默吞掉。"""
+    settings.retrieval.rewrite.condense = True  # 全局开关开
+    kb = _SearchRecordingKB()  # 没有 rewriter 属性 → 未装配
+    runner, _ = make_kernel(
+        [turn(content="根据条款 [1]，一线城市每晚上限 500 元。"), turn(content="根据条款 [1]，二线城市每晚上限 350 元。")],
+        settings,
+        specs=[AgentSpec(name="kb", mode="react", use_knowledge=True, max_steps=3)],
+        knowledge=kb,
+    )
+    session = await runner.create_session("alice", "kb")
+    await runner.start_run(session.id, "一线城市住宿标准是多少", wait=True)
+    run = await runner.start_run(session.id, "那二线城市呢", wait=True)
+    retrieval = [e for e in run.events if e.type == EventType.RETRIEVAL.value]
+    assert retrieval[0].data["rewrite"] == {"requested": ["condense"], "available": False}

@@ -39,6 +39,10 @@ class AgentSpec(BaseModel):
     # 接地检查分档：None 时按 use_knowledge 推导（use_knowledge→strict，其余
     # advisory）；strict 额外做零召回"未找到"提示与 no_evidence 判定（grounding.py）
     grounding: Literal["strict", "advisory", "off"] | None = None
+    # 查询改写按代理覆盖（agents.yaml 可热加载）：None = 跟随全局
+    # RetrievalSettings.rewrite；dict 仅认 condense/decompose/step_back/hyde 四键，
+    # 缺席的键继续跟随全局（未知键被忽略——改写输出永远只是查询文本）
+    query_rewrite: dict[str, bool] | None = None
     subagents: list[str] = Field(default_factory=list)  # for supervisor mode
     output_style: str = ""  # appended formatting instructions
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -220,6 +224,7 @@ class AgentRegistry:
                 "use_memory",
                 "kbs",
                 "grounding",
+                "query_rewrite",
                 "subagents",
                 "tools",
             )

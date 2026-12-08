@@ -754,3 +754,53 @@ async def test_admin_ops_endpoints(client):
     assert cache_stats.status_code == 200 and cache_stats.json()["cache"] is None  # 测试设置禁用缓存
     invalidate = await http.post("/api/v1/cache/invalidate", headers=auth_headers(ADMIN_KEY))
     assert invalidate.status_code == 200 and invalidate.json() == {"invalidated": 0}
+
+
+# ───────────────────────── 查询改写：/chat 端到端 ─────────────────────────
+async def test_chat_sse_rewrite_wired_and_charged(tmp_path: Path):
+    """改写器装配 + condense 开：自动召回走多通道，retrieval 事件带 rewrite trace，
+    规划调用经 charge_run_budget 计入 run.usage。离线桩全程无网络。"""
+    import json as _json
+
+    from myagent.core.llm.fake import ScriptedLLM, turn
+    from myagent.core.types import Usage
+    from myagent.rag.query_rewrite import QueryRewriter
+
+    settings = make_settings(tmp_path)
+    settings.retrieval.rewrite.condense = True
+    async with _live_server(settings) as bundle:
+        http, platform = bundle
+        # 预置知识库 + 换 FakeEmbedder 后的 rewriter 注入：ScriptedLLM 回放规划 JSON
+        await platform.services.knowledge.ingest_text(
+            "差旅住宿标准：一线城市每晚上限 500 元，二线城市每晚上限 350 元。", title="差旅制度", kb="hr"
+        )
+        scripted = ScriptedLLM(
+            [turn(_json.dumps({"standalone": "二线城市住宿费标准是多少", "subs": [], "step_back": None, "hyde": None}, ensure_ascii=False), usage=Usage(input_tokens=120, output_tokens=30))]
+        )
+        platform.services.knowledge.rewriter = QueryRewriter(scripted)
+        # 第一轮建立历史（condense 需要对话历史：无历史短路口径在 kernel 层已测）
+        first = await http.post(
+            "/api/v1/chat", headers=auth_headers(ADMIN_KEY), json={"content": "一线城市住宿标准是多少", "agent": "kb_qa"}
+        )
+        assert first.status_code == 200
+        first_events = parse_sse(first.text)
+        assert first_events[-1]["event"] == "run.completed"
+        sessions = (await http.get("/api/v1/sessions", headers=auth_headers(ADMIN_KEY))).json()["sessions"]
+        session_id = sessions[0]["id"]
+        response = await http.post(
+            "/api/v1/chat",
+            headers=auth_headers(ADMIN_KEY),
+            json={"content": "那二线城市呢", "agent": "kb_qa", "session_id": session_id},
+        )
+        assert response.status_code == 200
+        events = parse_sse(response.text)
+        assert events[-1]["event"] == "run.completed"
+        retrieval = next(e for e in events if e["event"] == "retrieval")
+        rewrite = retrieval["data"].get("rewrite")
+        assert rewrite, "retrieval 事件必须带 rewrite 载荷"
+        assert rewrite["queries"] == ["二线城市住宿费标准是多少"]
+        run_id = events[-1].get("run_id")
+        assert run_id, "终帧 id 字段必须可取回 run_id（SSE id: run_id:seq）"
+        run = (await http.get(f"/api/v1/runs/{run_id}", headers=auth_headers(ADMIN_KEY))).json()["run"]
+        # 规划调用记账进 run.usage（ScriptedLLM usage 120 in / 30 out）
+        assert run["usage"]["input_tokens"] >= 120

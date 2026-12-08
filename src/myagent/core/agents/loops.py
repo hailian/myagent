@@ -315,14 +315,46 @@ class BaseLoop:
             logger.warning("memory recall failed (subject=%s) — continuing without memory block", subject, exc_info=True)
             return ""
 
-    async def knowledge_block(self, query: str, ctx: Any) -> tuple[str, list[dict[str, Any]]]:
+    def _rewrite_options(self) -> dict[str, bool]:
+        """查询改写开关：全局 RetrievalSettings.rewrite 为基线，spec.query_rewrite 按键覆盖。
+
+        全程 getattr 鸭子读取（AGENTS 约定）——core 层不 import rag，缺字段回落 False。
+        """
+        cfg = getattr(getattr(self.services.settings, "retrieval", None), "rewrite", None)
+        options = {key: bool(getattr(cfg, key, False)) for key in ("condense", "decompose", "step_back", "hyde")}
+        override = self.spec.query_rewrite or {}
+        for key in options:
+            if key in override:
+                options[key] = bool(override[key])
+        return options
+
+    async def knowledge_block(
+        self, query: str, ctx: Any, *, history: list[Message] | None = None
+    ) -> tuple[str, list[dict[str, Any]]]:
         if not (self.spec.use_knowledge and self.services.knowledge):
             return "", []
+        # 查询改写：改写器已装配（生产按 RewriteSettings 装配）且开关生效才走多通道；
+        # 其余情况（含全部测试桩）走原 search 路径，行为与引入前逐字节一致
+        rewriter = getattr(self.services.knowledge, "rewriter", None)
+        options = self._rewrite_options()
+        rewrite_requested = any(options.values())
+        plan: Any | None = None
         try:
-            # 知识库绑定随 spec 透传（多租户隔离）：自动召回与工具同口径，模型无法扩权
-            hits = await self.services.knowledge.search(
-                query, principal=ctx.principal, top_k=self.spec.knowledge_top_k, kbs=list(self.spec.kbs)
-            )
+            if rewriter is not None and rewrite_requested:
+                outcome = await self.services.knowledge.search_with_rewrite(
+                    query,
+                    history=history,
+                    options=options,
+                    principal=ctx.principal,
+                    top_k=self.spec.knowledge_top_k,
+                    kbs=list(self.spec.kbs),
+                )
+                hits, plan = outcome.hits, outcome.plan
+            else:
+                # 知识库绑定随 spec 透传（多租户隔离）：自动召回与工具同口径，模型无法扩权
+                hits = await self.services.knowledge.search(
+                    query, principal=ctx.principal, top_k=self.spec.knowledge_top_k, kbs=list(self.spec.kbs)
+                )
         except Exception:  # noqa: BLE001 - 检索故障不阻断对话，但必须留痕（严格引用代理静默无知识作答曾无迹可循）
             logger.warning("knowledge search failed (query=%.80s) — continuing without knowledge block", query, exc_info=True)
             hits = []
@@ -342,9 +374,17 @@ class BaseLoop:
         sources = pool.register(hits, kind="kb")
         lines = ["以下是与当前问题相关的知识库资料（回答时引用来源编号 [n]）：", pool.render(sources)]
         citations = pool.citations()
-        await self.events.emit(
-            EventType.RETRIEVAL, {"query": query, "hits": len(hits), "citations": [pool.citation(s) for s in sources]}
-        )
+        event_data: dict[str, Any] = {
+            "query": query,
+            "hits": len(hits),
+            "citations": [pool.citation(s) for s in sources],
+        }
+        if plan is not None:
+            event_data["rewrite"] = plan.trace()
+        elif rewrite_requested:
+            # 请求了改写但服务未装配改写器（离线演示/未配模型）：如实标注而不是静默忽略
+            event_data["rewrite"] = {"requested": [key for key, on in options.items() if on], "available": False}
+        await self.events.emit(EventType.RETRIEVAL, event_data)
         return "\n\n".join(lines), citations
 
 
@@ -362,11 +402,16 @@ class ReActLoop(BaseLoop):
         tool_schemas = self.services.registry.to_openai(ctx.principal, self.spec.tools)
         pool = getattr(ctx, "evidence", None) or EvidencePool()
         routed: str | None = None
-        last_user = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
+        last_user_index = max((i for i, m in enumerate(state.messages) if m.role is Role.USER), default=-1)
+        last_user = state.messages[last_user_index].content if last_user_index >= 0 else ""
+        # 召回历史 = 最后一条用户消息之前的全部消息（查询改写的指代消解依据；
+        # 无用户消息时为空）。注意不是 messages[:-1]——sub_state 里指令注入等
+        # 平台消息可能排在用户消息之后。
+        history = state.messages[:last_user_index] if last_user_index >= 0 else []
         # 记忆/知识召回每 run 一次（全库核对一 高-1：原在 while 内每步重复——每步多一次
         # 嵌入检索与知识检索（可能含 LLM 重排），citations 也被逐步重复追加成 N 份）
         memory = await self.memory_block(subject, last_user)
-        knowledge, _ = await self.knowledge_block(last_user, ctx)
+        knowledge, _ = await self.knowledge_block(last_user, ctx, history=history)
         summary_cache: tuple[tuple[str, ...], str] | None = None  # (被压缩消息 id, 摘要)——见中-14
         while True:
             budget.check()
