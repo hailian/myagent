@@ -1404,7 +1404,7 @@ async def test_cli_eval_persists_and_prints_eval_id(tmp_path: Path, monkeypatch:
 
 
 def test_user_agent_tracks_package_version():
-    """低：HTTP 工具的 User-Agent 原硬编码 myagent/0.1（包已 0.3.0）——必须从包版本派生。"""
+    """低：HTTP 工具的 User-Agent 原硬编码 myagent/0.1（包已 0.4.0）——必须从包版本派生。"""
     from myagent import __version__
     from myagent.tools import builtin
 
@@ -1413,7 +1413,7 @@ def test_user_agent_tracks_package_version():
 
     source = Path(builtin.__file__).read_text(encoding="utf-8")
     assert 'f"myagent/{__version__}"' in source and 'User-Agent": "myagent/0.1"' not in source
-    assert __version__ == "0.3.0"
+    assert __version__ == "0.4.0"
 
 
 async def test_health_reports_package_version(tmp_path: Path):
@@ -1423,7 +1423,7 @@ async def test_health_reports_package_version(tmp_path: Path):
 
     async with _live_server(api_settings(tmp_path)) as (http, _state):
         body = (await http.get("/health")).json()
-    assert body["version"] == "0.3.0"
+    assert body["version"] == "0.4.0"
 
 
 # ───────────────────────── 低：PG 列长度在输入层校验 ─────────────────────────

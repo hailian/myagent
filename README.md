@@ -78,7 +78,7 @@ make test                     # 全量测试（离线，无需网络）
 - **API**：SSRF 防护的 HTTP 工具（私网/元数据地址拦截、逐跳重定向校验）
 - **数据库**：只读 SQL 工具——单语句 SELECT 白名单 + SQLite authorizer 双保险
 - **搜索**：Tavily / 静态语料后端可插拔
-- **RAG 知识库**：文档解析（MD/PDF/DOCX/HTML，含扫描件 OCR 回退）→ 结构感知分块 → 混合检索（BM25+向量，RRF / 逐路归一化加权和两档融合可调）→ 规则查询路由（编号型查询只走词法腿）→ 重排（LLM 清单式 / 本地 cross-encoder 二选一）→ 相关度质量门（`min_score` 过滤，各腿分数随命中返回）→ 引用溯源（run 级证据台账统一编号 + 正文 `[n]` 解析与句级归属 + 答案级接地检查与弃答路径，`core/provenance.py`、`core/grounding.py`）
+- **RAG 知识库**：文档解析（MD/PDF/DOCX/HTML，含扫描件 OCR 回退）→ 结构感知分块 → 混合检索（BM25+向量，RRF / 逐路归一化加权和两档融合可调）→ 规则查询路由（编号型查询只走词法腿）→ 查询改写（可选 LLM 规划一次调用：对话历史指代消解 / 子问题拆解 / 步退问题 / HyDE，多通道并发检索 RRF 融合去重、原问题恒为第一路，改写任何失败回落只查原问题，规划结果 LRU 缓存）→ 重排（LLM 清单式 / 本地 cross-encoder 二选一，多通道时以改写后的独立问题为锚只重排一次）→ 相关度质量门（`min_score` 过滤，各腿分数随命中返回）→ 引用溯源（run 级证据台账统一编号 + 正文 `[n]` 解析与句级归属 + 答案级接地检查与弃答路径，`core/provenance.py`、`core/grounding.py`）
 - **MCP**：客户端桥接 stdio/Streamable HTTP 远端服务器（含重连与注解→风险级映射），服务端把平台工具反向暴露为 MCP server（`core/tools/mcp_client.py`、`mcp_server.py`）
 - **扫描版 PDF OCR**：无文本层的扫描件自动回退到 OCR——官方 PP-OCRv6 small ONNX 权重（纯 CPU、无 paddle 运行时，`rag/ocr_ppocrv6.py`），pymupdf 栅格化 + DB 检测 + CTC 识别，`MYAGENT_OCR__ENABLED=auto` 默认在文本层少于 30 字符时触发（装 `myagent[ocr]` extra 启用）；rec 整页批量推理、det 短边按文字密度自适应（736→1280，密集小字页提检出率）、扫描件倾斜自动校正（`MYAGENT_OCR__DESKEW=false` 可关）
 - **企业内部系统**：订单/工单等业务工具（`tools/business.py`）演示内部系统集成模式
@@ -157,7 +157,7 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 make coverage    # 测试 + 覆盖率报告（门槛 78%；本机禁网口径约 91.4%（`make coverage`），CI 口径随可选依赖跳过略有漂移）
 ```
 
-25 个测试文件、638 用例（本机 637 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例，本机与上一基线 HEAD 上均偶发、与本批改动无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、重排鲁棒性、质量门、cross-encoder 降级）；多租户检索隔离（作用域解析、身份来源、存储迁移、跨租户不泄露、BM25 分键、代理绑定收窄、HTTP 双租户端到端）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率与论点级质量指标（忠实度/召回、LLM 复核降级）。控制台前端另有 104 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度、评测质量展示）+ eslint。
+26 个测试文件、678 用例（本机 677 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例，本机与上一基线 HEAD 上均偶发、与本批改动无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、查询改写规划与失败回落、多通道 RRF 融合、重排鲁棒性、质量门、cross-encoder 降级）；多租户检索隔离（作用域解析、身份来源、存储迁移、跨租户不泄露、BM25 分键、代理绑定收窄、HTTP 双租户端到端）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率与论点级质量指标（忠实度/召回、LLM 复核降级）。控制台前端另有 107 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度、评测质量展示、查询改写事件展示）+ eslint。
 
 ```bash
 cd web && npm test && npm run lint   # 或 make web-test / make web-lint
@@ -196,7 +196,7 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 | `MYAGENT_TOOLS__TAVILY_API_KEY` | 启用联网搜索 |
 | `MYAGENT_DATABASE_URL` | SQLite（默认）/ PostgreSQL |
 | `MYAGENT_MEMORY__*` / `CONTEXT__*` / `CACHE__*` / `AGENT__*` | 记忆/上下文预算/缓存/预算与审批策略 |
-| `MYAGENT_RETRIEVAL__*` | 混合检索：`FUSION`（rrf/weighted）、`RRF_K`、`VECTOR_WEIGHT`/`LEXICAL_WEIGHT`、`CANDIDATE_K`（每路召回数）、`BM25_K1`/`BM25_B`、`ROUTER`（rules=编号型查询只走词法腿，默认；off）、`MIN_SCORE`（相关度下限，0=关闭） |
+| `MYAGENT_RETRIEVAL__*` | 混合检索：`FUSION`（rrf/weighted）、`RRF_K`、`VECTOR_WEIGHT`/`LEXICAL_WEIGHT`、`CANDIDATE_K`（每路召回数）、`BM25_K1`/`BM25_B`、`ROUTER`（rules=编号型查询只走词法腿，默认；off）、`MIN_SCORE`（相关度下限，0=关闭）；`REWRITE__*` 查询改写（LLM 规划一次调用产出多通道检索：`CONDENSE` 结合对话历史消解追问指代 / `DECOMPOSE` 拆子问题 / `STEP_BACK` 退一步抽象 / `HYDE` 假想文档仅向量腿，默认全关；`MAX_SUB_QUERIES`、`MAX_HISTORY_TURNS`、`TIMEOUT`（超时回落只查原问题）、`TIER`（规划模型档位，默认 small）、`CACHE_SIZE`（规划 LRU））——可按代理经 agents.yaml 的 `query_rewrite` 字段覆盖（dict 只认四个开关键，缺席跟随全局） |
 | `MYAGENT_RERANK__*` | 重排：`ENABLED`（默认 false）、`PROVIDER`（llm=清单式 / cross_encoder=本地交叉编码器，后者需 `pip install -e ".[rerank]"`）、`MODEL`、`MAX_CANDIDATES`（进入重排的融合候选上限，默认 20）、`TOP_N`（重排后保留上限，缺省跟随请求 top_k）、`BATCH_SIZE`、`CACHE_DIR` |
 | `MYAGENT_GROUNDING__*` | 答案级接地检查（防幻觉，默认 flag 只记录不改写）：`ACTION`（flag/annotate/block/off）、`MIN_SCORE`（接地度下限 0.6）、`MIN_SUPPORT`（单条结论词法支撑下限 0.45）、`PROVIDER`（lexical/nli/llm）、`NLI_MODEL`、`NLI_THRESHOLD`（0.5）、`REGENERATE`（未接地时带未支撑结论重问一次，默认 false）、`MAX_CLAIMS`（40）。代理分档经 agents.yaml 的 `grounding` 字段覆盖（strict/advisory/off，缺省 use_knowledge→strict） |
 | `MYAGENT_RATE_LIMIT__*` / `MYAGENT_CACHE__REDIS_URL` | 限流（每分钟 general/chat 配额、每会话并发 run 上限）与应答缓存的 Redis 共享层（多副本；不可达自动回退进程内） |

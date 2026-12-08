@@ -3,7 +3,28 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 格式；条目中的 hash 对应 git 提交。
 同一类型内的多个批次按时间正序排列，批次用四级子标题标注。
 
-## [0.4.0] - 2026-12-08
+## [Unreleased]
+
+### Added
+
+#### 2026-12-08 查询改写改进批（对照 ../INexusRAG 的 plan_question）
+
+> 对照 `../INexusRAG` 的 `retrieval.py` 逐行读码后的取舍：其 LLM 规划三件套（子问题拆解 / 步退问题 / HyDE）在参照仓库内**无任何实测数据**（README 自述不可复现、plan 缓存自认未做），规则关键词改写（`rewrite_query`）实测 ΔMRR 为负已移出其默认集。搬框架不搬默认值：逐项开关、默认全关、用评测消融决定；补上参照实现没有的**对话历史改写**（多轮追问的指代消解，对本项目价值最大）与规划结果 LRU 缓存。核心契约：规划调用只一次；原问题恒为第一路（不丢基线召回）；改写输出只是查询文本，kb/租户绝不出自模型输出（黄金法则 7）；改写任何失败（超时/乱输出/模型异常）→ 只查原问题，检索永不因改写失败；离线演示不装配改写器（零成本可复现）。
+
+- **rag 层**：`config.py` 新增 `RewriteSettings` 挂 `RetrievalSettings.rewrite`（env `MYAGENT_RETRIEVAL__REWRITE__*`：condense/decompose/step_back/hyde 全 False、max_sub_queries=3、max_history_turns=3、timeout=8.0、tier=small、cache_size=256）。新增 `rag/query_rewrite.py`：`QueryRewriter.rewrite` 一次 LLM 调用产出 `RewritePlan`（standalone/sub_queries/step_back/hyde + cached/latency/usage/fallback）——JSON 提示 + `extract_json` 解析、首次不可用带原文纠正重试一次（与 `LLMReranker` 同款）、`temperature=0` 走模型路由小档、`asyncio.timeout` 兜底（超时取消不计熔断）、每次调用经 `charge_run_budget` 计入 run 预算（`LLMBudgetExceededError` 硬停止上抛，run 取消照常传播不伪装成降级）；有效性门（单行化、去重、与原问题相同丢弃、step_back ≥ 8 字、hyde ≥ 40 字、子问题截到 max_sub_queries、单条长度上限）；历史裁剪只取 user/assistant 文本、最近 N 轮、**跳过 tool 消息**（工具结果含知识库正文，塞进提示只放大注入面）；进程内 LRU 缓存键 = blake2b(问题， 裁剪历史， 开关， 提示版本)——提示词版本参与键，改提示旧缓存自然失效。
+- **多通道检索**：`HybridRetriever.search` 增 `vector_only`（HyDE 通道只走向量腿——生成文本的 BM25 词面匹配无意义，且 route() 按文本判定对它不适用，须显式绕开；两腿加权对单腿在场时权重置 0，避免归一化除以不存在的一路）；`RetrievedChunk` 增 `matched_queries`（命中本块的通道清单，进 `to_dict()`）。`KnowledgeService.search()` 按原顺序抽成 `_prepare`（作用域/权限解析 + 候选加载，**作用域只解析一次**）/`_search_one`（单通道；规则路由预判 + 查询嵌入）/`_finalize`（标题解析 → 重排至多一次 → 质量门 → 截断 → 指标）三步，`search()` 行为不变；新增 `search_with_rewrite(...)` → `SearchOutcome(hits, plan)`：通道 = 原问题 + standalone + 子问题 + step_back（混合腿）+ HyDE（仅向量）；非词法路由通道**一次批量嵌入**；跨查询经现有 `rrf_fuse` 融合去重、每块记录命中通道；重排只做**一次**且以 anchor（standalone or 原问题）为准——逐通道各自重排会让 LLM 重排调用数等于通道数；无派生通道时与 `search()` 走同一收尾路径。
+- **代理侧与可观测**：`AgentSpec.query_rewrite: dict[str, bool] | None`（agents.yaml 可热加载，dict 只认四个开关键、缺席跟随全局）加入 `apply_asset_fields` 白名单；`BaseLoop._rewrite_options` 全局配置为基线按代理覆盖（getattr 鸭子读取，core 层不 import rag）；`knowledge_block` 增 `history` 参数——改写器装配且开关生效走 `search_with_rewrite`，否则原样 `search()`（默认路径逐字节不变）；`ReActLoop.run` 传入最后一条用户消息**之前**的全部消息（不是 `messages[:-1]`——sub_state 平台消息可能排在用户消息之后）；仍先 `pool.register` 再渲染，编号只有一套（黄金法则 6）。`retrieval` 事件载荷增 `rewrite` 字段（生效查询/缓存命中/时延/降级原因；"请求开启但未装配"如实标注 `requested`+`available:false`）——不新增事件类型，SSE / run_events 持久化 / 评测回放三处零改动（黄金法则 4）。`server/state.py` 仅当非 offline 且任一开关开启时按 tier 装配 `QueryRewriter` 经 `build_knowledge` 注入；离线演示不调规划模型。指标 `query_rewrite_total{outcome}`、`query_rewrite_latency_seconds`。
+- **控制台**：`RunsView` 的 `retrieval` 事件加专门分支——原问题、改写出的查询（截 40 字）、缓存命中、时延与降级原因（原先落到通用截断 JSON 不可读）。
+- **评测**：`EvalCase` 增可选 `history`（本轮 query 之前的 user/assistant 轮次）；`EvalRunner` 建会话后经 `_seed_history` 预置进会话（run 启动后自动召回的 history 通道才能拿到）——多轮追问的改写消融从此可进评测集，不再靠人工验证；新增 `datasets/kb_multiturn.json`（6 条追问型用例，追问依赖指代消解才能命中正确来源，带 `expected_answer`/`expected_sources`）。
+- 回归 40 条（全部离线）：`tests/test_query_rewrite.py` 24 条（完整/部分/带围栏/夹在正文里的 JSON 解析、乱输出纠正重试与两轮失败回落、模型异常/超时回落且不触熔断、取消照常传播、有效性门、LRU 缓存命中与键区分、condense 单开无历史跳过调用、预算记账与超限上抛、options 归一）；`test_rag.py` 8 条（多通道 RRF 融合去重与 matched_queries、重排只调一次且以 anchor 为查询、HyDE 仅向量腿、词法路由通道不消耗嵌入、批量嵌入一次、无派生通道与 `search()` 一致、`vector_only` 权重修正）；`test_agent_kernel.py` 3 条（改写关参数不变、开时传历史与覆盖后的开关、请求开启但未装配的事件标注）；`test_api.py` 1 条（SSE 端到端改写接线与预算计入）；`test_llm.py` 2 条（真实 `OpenAICompatLLM` 走 mock 服务验证规划请求形状与解析、乱输出回落）；`test_kb_isolation.py` 1 条（派生查询字面命中另一租户文档也不可见）；`test_eval_quality.py` 1 条（history 预置生效）；前端 3 条（`web/src/test/rewriteEvent.test.tsx`）。基线：**678 Python 用例**（677 通过 + 1 条 cross-encoder 真实推理缺权重自动跳过）+ 前端 vitest **107 用例** 全绿。
+
+**未采纳的参考做法**：规则关键词改写（参照实现自测 ΔMRR −0.006~−0.093 负收益，本项目 BM25 词法腿已覆盖）；强制 function calling 取结构化输出（沿用本项目 JSON 提示 + `extract_json` + 纠正重试）；参照实现的"默认集直接启用"（其规划三件套无实测数据，改为逐项开关默认关、消融决定）。已知边界：`knowledge_search` 工具路径与 `/kb/search` 不做改写（模型自己带着历史写查询）；检索级 Hit@K/MRR 指标未接入；规划与原检索不并行（规划完成才开始检索，时延加 timeout 上限）；各开关默认关，开启与否以 `datasets/kb_multiturn.json` 消融为准——**消融待真实 key 在线执行**（2026-12-08 实测 GLM key 已达每周/每月使用上限，2026-12-09 23:25 重置后补跑：入库 `datasets/kb_multiturn_doc.md --kb travel`，分别在 off / +condense / +condense+decompose 下跑评测并用 `eval-compare` 比较 context_recall / source_recall / 时延与成本），结果将回填本节。
+
+### Fixed
+
+- v0.4.0 发版提交漏改 `tests/test_round7_fixes.py` 两处钉版本断言（`__version__ == "0.3.0"` 与 `/health version == "0.3.0"`，包已 0.4.0）——HEAD 上全量测试本就带红，同步为 0.4.0。
+
+
 
 ### Added
 
