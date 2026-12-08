@@ -13,10 +13,11 @@ import uuid
 from typing import Any
 
 from ..core.runtime.runner import AgentRunner
+from ..core.types import assistant_message, user_message
 from ..errors import InvalidInputError
 from ..security.permissions import Principal
 from ..utils import new_id
-from .dataset import EvalDataset
+from .dataset import EvalDataset, HistoryTurn
 from .metrics import JUDGE_PASS_THRESHOLD, CaseResult, LLMJudge, aggregate, score_case
 from .quality import ClaimVerifier, assess_quality, quality_pass_failed
 
@@ -49,6 +50,10 @@ class EvalRunner:
                     details={"known": self.runner.agents.names()},
                 )
             session = await self.runner.create_session(f"eval:{eval_id}", agent_name, title=f"eval {case.id}")
+            if case.history:
+                # 多轮用例预置历史（查询改写 condense 的消融入口）：run 启动前把
+                # 本轮 query 之前的轮次写进会话——自动召回的 history 通道才能拿到
+                self._seed_history(session, case.history)
             run_id = new_id("run")
             try:
                 # extract_memory=False（全库核对六 低项）：评测以一次性 eval:<id> 为主体，
@@ -116,6 +121,16 @@ class EvalRunner:
                 detail={"eval_id": eval_id, "dataset": dataset.name, "pass_rate": report["pass_rate"]},
             )
         return report
+
+    @staticmethod
+    def _seed_history(session: Any, history: list[HistoryTurn]) -> None:
+        """把用例的 history 轮次追加进会话消息（run 启动后自动召回从其前文取历史）。"""
+        for turn in history:
+            content = turn.content.strip()
+            if not content:
+                continue
+            message = user_message(content) if turn.role == "user" else assistant_message(content)
+            session.messages.append(message)
 
 
 __all__ = ["EvalRunner"]

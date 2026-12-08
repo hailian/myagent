@@ -10,16 +10,27 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
 from ..errors import InvalidInputError
 
 
+class HistoryTurn(BaseModel):
+    """多轮用例的历史轮次：本轮 ``query`` 之前的对话（run 启动前预置进会话）。"""
+
+    role: Literal["user", "assistant"]
+    content: str
+
+
 class EvalCase(BaseModel):
     id: str
     query: str
     agent: str = "general"
+    # 多轮改写评测（查询改写 condense 的消融入口）：预置历史后，追问的自动召回
+    # 走 knowledge_block 的 history 通道——不预置则评测口径退化为单轮
+    history: list[HistoryTurn] = Field(default_factory=list)
     # Content checks (any-of semantics: at least one fragment must appear).
     expected_contains: list[str] = Field(default_factory=list)
     forbidden_contains: list[str] = Field(default_factory=list)
@@ -89,4 +100,4 @@ class EvalDataset(BaseModel):
         return cases
 
 
-__all__ = ["EvalCase", "EvalDataset"]
+__all__ = ["EvalCase", "EvalDataset", "HistoryTurn"]

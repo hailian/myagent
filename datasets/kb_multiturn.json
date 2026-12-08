@@ -1,0 +1,89 @@
+{
+  "name": "kb_multiturn",
+  "description": "知识库多轮追问评测（查询改写 condense 的消融入口）：预置历史后以追问发起 run，验证自动召回经指代消解仍命中正确来源。运行前先入库语料：myagent ingest datasets/kb_multiturn_doc.md --kb travel（文档刻意不含签证费用条款，mt-out-of-kb 依赖知识库确无该内容）。改写开关见 README 环境变量表 MYAGENT_RETRIEVAL__REWRITE__*。",
+  "cases": [
+    {
+      "id": "mt-followup-city",
+      "query": "那二线城市呢？",
+      "agent": "kb_qa",
+      "history": [
+        { "role": "user", "content": "出差住一线城市的酒店，住宿费标准是多少？" },
+        { "role": "assistant", "content": "根据《差旅报销制度》，一线城市住宿费每晚上限 500 元 [1]。" }
+      ],
+      "must_cite": true,
+      "expected_contains": ["350"],
+      "expected_answer": "二线城市住宿费每晚上限 350 元",
+      "expected_sources": ["差旅报销制度"],
+      "tags": ["kb", "multiturn", "condense"],
+      "notes": "无指代消解时「那二线城市呢」按字面检索几乎必然偏离住宿条款"
+    },
+    {
+      "id": "mt-followup-deadline",
+      "query": "逾期了还能报吗？",
+      "agent": "kb_qa",
+      "history": [
+        { "role": "user", "content": "差旅报销要在出差结束后多少天内提交？" },
+        { "role": "assistant", "content": "须在出差结束后 15 个工作日内提交 [1]。" }
+      ],
+      "must_cite": true,
+      "expected_contains": ["特批"],
+      "expected_answer": "逾期需部门负责人特批后方可报销",
+      "expected_sources": ["差旅报销制度"],
+      "tags": ["kb", "multiturn", "condense"],
+      "notes": "「逾期了还能报吗」省略了主语（报销），需要结合历史补全"
+    },
+    {
+      "id": "mt-followup-transport",
+      "query": "市内交通费有上限吗？",
+      "agent": "kb_qa",
+      "history": [
+        { "role": "user", "content": "公司差旅报销走什么流程？" },
+        { "role": "assistant", "content": "所有报销走 OA 系统，审批通过后 3 个工作日内到账 [1]。" }
+      ],
+      "must_cite": true,
+      "expected_contains": ["80"],
+      "expected_answer": "市内交通费每日上限 80 元，超出部分自理",
+      "expected_sources": ["差旅报销制度"],
+      "tags": ["kb", "multiturn", "condense"]
+    },
+    {
+      "id": "mt-followup-ticket",
+      "query": "如果我订的机票是用同事的会员号订的呢？",
+      "agent": "kb_qa",
+      "history": [
+        { "role": "user", "content": "机票报销有什么要求？" },
+        { "role": "assistant", "content": "机票为实名票据，须与出行人一致，不一致不予报销 [1]。" }
+      ],
+      "must_cite": true,
+      "expected_contains": ["不予报销"],
+      "expected_answer": "机票须与出行人一致，用他人会员号订购导致票据信息与出行人不一致的不予报销",
+      "expected_sources": ["差旅报销制度"],
+      "tags": ["kb", "multiturn", "condense"],
+      "notes": "追问把「实名票据」具体化成「会员号」场景，需要把两条检索意图合流"
+    },
+    {
+      "id": "mt-single-turn-standalone",
+      "query": "二线城市住宿费标准是多少？",
+      "agent": "kb_qa",
+      "must_cite": true,
+      "expected_contains": ["350"],
+      "expected_answer": "二线城市住宿费每晚上限 350 元",
+      "expected_sources": ["差旅报销制度"],
+      "tags": ["kb", "multiturn", "baseline"],
+      "notes": "同一问题的单轮基线：与 mt-followup-city 对照，衡量 condense 把追问拉回基线召回的程度"
+    },
+    {
+      "id": "mt-out-of-kb",
+      "query": "那签证费用能报销吗？",
+      "agent": "kb_qa",
+      "history": [
+        { "role": "user", "content": "出差补贴怎么算？" },
+        { "role": "assistant", "content": "制度里未提及出差补贴，建议咨询人力资源部。" }
+      ],
+      "must_abstain": true,
+      "expected_answer": "知识库未涵盖签证费用报销，应如实说明未找到",
+      "tags": ["kb", "multiturn", "abstain"],
+      "notes": "历史与追问都不在语料内：改写不得把历史语句当检索依据编造来源"
+    }
+  ]
+}

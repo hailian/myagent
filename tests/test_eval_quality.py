@@ -402,3 +402,40 @@ async def test_eval_runner_leaves_no_evidence_behind(kernel):
     await evaluator.run(dataset)
     assert not kernel.runner._evidence_keep
     assert not kernel.runner._evidence
+
+
+async def test_eval_runner_seeds_history_for_multiturn_cases(settings):
+    """多轮用例 history 预置：run 启动前写进会话，模型收到的上下文含历史轮次。"""
+    from myagent.core.agents.spec import AgentSpec
+    from myagent.core.llm.fake import turn
+    from myagent.evals.dataset import HistoryTurn
+    from myagent.evals.runner import EvalRunner
+    from tests.test_agent_kernel import make_kernel
+
+    runner, llm = make_kernel(
+        [turn(content="好的。")],
+        settings,
+        specs=[AgentSpec(name="general", mode="react", use_memory=False, max_steps=3)],
+    )
+    dataset = EvalDataset(
+        name="multiturn",
+        cases=[
+            EvalCase(
+                id="mt-followup",
+                query="那二线城市呢",
+                agent="general",
+                history=[
+                    HistoryTurn(role="user", content="一线城市住宿标准是多少"),
+                    HistoryTurn(role="assistant", content="每晚上限 500 元。"),
+                ],
+            )
+        ],
+    )
+    evaluator = EvalRunner(runner, principal=Principal.from_roles("eval", ["editor"]))
+    report = await evaluator.run(dataset)
+    assert report["pass_rate"] == 1.0, report["metric_failures"]
+    # 历史轮次到达了模型：ScriptedLLM 记录的首条请求里含历史正文与本轮提问
+    sent = llm.calls[0]
+    blob = " ".join(str(m.get("content") or "") for m in sent)
+    assert "一线城市住宿标准是多少" in blob and "500 元" in blob
+    assert "那二线城市呢" in blob, "本轮提问也必须在场"
