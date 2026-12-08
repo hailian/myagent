@@ -471,11 +471,11 @@ class KnowledgeService:
         if not query.strip() or not chunks:
             return []
         started = time.perf_counter()
+        will_rerank = self.reranker is not None and rerank is not False
         # 候选池与 top_k 解耦：重排器要看足够多的融合候选才有排序价值——原先检索
         # 池恒 max(top_k, 8)，top_k=5 时重排器只见 8 个候选、融合末位的优质块永远
         # 进不了重排视野。池大小 = max(top_k, reranker.max_candidates)。
-        will_rerank = self.reranker is not None and rerank is not False
-        pool = max(top_k, getattr(self.reranker, "max_candidates", 0)) if will_rerank else top_k
+        pool = self._candidate_pool(top_k, rerank=rerank)
         hits = await self._search_one(query, chunks, bm25_index, pool=pool)
         return await self._finalize(
             query, hits, scope=scope, kb=kb, top_k=top_k, will_rerank=will_rerank, started=started
@@ -508,25 +508,36 @@ class KnowledgeService:
                 plan.fallback = "改写器未装配（离线部署或未配置规划模型）"
             hits = await self.search(query, principal=principal, top_k=top_k, kb=kb, rerank=rerank, kbs=kbs)
             return SearchOutcome(hits=hits, plan=plan)
-        plan = await self.rewriter.rewrite(query, history, opts)
-        self._observe_rewrite(plan)
+        # 权限/作用域先解析、后规划：越权 kb 请求在烧规划 token 之前就被拒绝
+        # （黄金法则 7 的执行顺序——规划输出只是查询文本，无权获取任何作用域信息）
         scope, chunks, bm25_index = await self._prepare(principal=principal, kb=kb, kbs=kbs)
+        plan = await self.rewriter.rewrite(query, history, opts)
         if not query.strip() or not chunks or not plan.enabled:
             # 无候选或无派生通道：单查询收尾（与 search() 同一后续路径）
             hits: list[RetrievedChunk] = []
             if query.strip() and chunks:
                 started = time.perf_counter()
                 will_rerank = self.reranker is not None and rerank is not False
-                pool = max(top_k, getattr(self.reranker, "max_candidates", 0)) if will_rerank else top_k
+                pool = self._candidate_pool(top_k, rerank=rerank)
                 hits = await self._search_one(query, chunks, bm25_index, pool=pool)
                 hits = await self._finalize(
                     query, hits, scope=scope, kb=kb, top_k=top_k, will_rerank=will_rerank, started=started
                 )
+            self._observe_rewrite(plan)
             return SearchOutcome(hits=hits, plan=plan)
         started = time.perf_counter()
         will_rerank = self.reranker is not None and rerank is not False
         pool = max(top_k, getattr(self.reranker, "max_candidates", 0)) if will_rerank else top_k
+        plan.channel_errors = 0  # 故障计数经 _multi_channel_search 累加，指标/trace 按最终值取
         merged = await self._multi_channel_search(plan, chunks, bm25_index, pool=pool)
+        if plan.channel_errors:
+            # 派生通道故障如实进 trace（检索仍按原问题/存活通道完成，不阻断）
+            plan.fallback = (
+                f"{plan.fallback}；派生通道 {plan.channel_errors} 个故障，已按存活通道检索"
+                if plan.fallback
+                else f"派生通道 {plan.channel_errors} 个故障，已按存活通道检索"
+            )
+        self._observe_rewrite(plan)  # 通道故障计数已累加：指标按最终值上报（ok/error）
         anchor = plan.standalone or query
         results = await self._finalize(anchor, merged, scope=scope, kb=kb, top_k=top_k, will_rerank=will_rerank, started=started)
         return SearchOutcome(hits=results, plan=plan)
@@ -534,10 +545,20 @@ class KnowledgeService:
     def _observe_rewrite(self, plan: RewritePlan) -> None:
         if self.metrics is None:
             return
-        outcome = "cached" if plan.cached else ("ok" if plan.enabled else "skip")
-        self.metrics.incr("query_rewrite_total", {"outcome": outcome})
+        if plan.channel_errors:
+            # 派生通道故障由检索阶段上报（规划调用本身成功）：指标如实标 error，
+            # 不与 cached/ok 混算
+            self.metrics.incr("query_rewrite_total", {"outcome": "error"})
+        else:
+            outcome = "cached" if plan.cached else ("ok" if plan.enabled else "skip")
+            self.metrics.incr("query_rewrite_total", {"outcome": outcome})
         if plan.latency_ms:
             self.metrics.observe("query_rewrite_latency_seconds", {}, plan.latency_ms / 1000)
+
+    def _candidate_pool(self, top_k: int, *, rerank: bool | None) -> int:
+        """检索候选池 = max(top_k, reranker.max_candidates)（重排视野与 top_k 解耦）。"""
+        will_rerank = self.reranker is not None and rerank is not False
+        return max(top_k, getattr(self.reranker, "max_candidates", 0)) if will_rerank else top_k
 
     async def _multi_channel_search(
         self, plan: RewritePlan, chunks: list[StoredChunk], bm25_index: BM25Index, *, pool: int
@@ -587,6 +608,7 @@ class KnowledgeService:
                 logger.warning(
                     "rewrite channel %d (%.40s…) failed — dropped: %s", i, channels[i][0], outcome.__class__.__name__
                 )
+                plan.channel_errors += 1
                 channel_hits.append([])
             else:
                 channel_hits.append(outcome)

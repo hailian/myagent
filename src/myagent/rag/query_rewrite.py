@@ -109,6 +109,7 @@ class RewritePlan:
     hyde: str | None = None
     applied: list[str] = field(default_factory=list)  # 请求了且真正生效的开关
     fallback: str | None = None  # 降级/未执行原因（模型失败、超时、无历史可消解…）
+    channel_errors: int = 0  # 检索阶段派生通道故障数（规划调用成功、通道执行失败）
     cached: bool = False
     latency_ms: float = 0.0
     usage: Usage | None = None

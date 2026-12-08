@@ -11,6 +11,7 @@ import pytest
 
 from myagent.core.llm.fake import ScriptedLLM, turn
 from myagent.errors import PermissionDeniedError, RetrievalError
+from myagent.observability.metrics import Metrics
 from myagent.rag.chunking import Chunk, chunk_text, chunk_with_metadata
 from myagent.rag.parsers import guess_title, parse_file
 from myagent.rag.query_rewrite import RewritePlan
@@ -1361,9 +1362,11 @@ class _RecordingReranker:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.candidates: list[int] = []
 
-    async def rerank(self, query, chunks):  # noqa: ANN001, ANN202
+    async def rerank(self, query, chunks):  # noqa: ANN001
         self.calls.append(query)
+        self.candidates.append(len(chunks))
         return chunks
 
 
@@ -1486,3 +1489,63 @@ async def test_build_knowledge_rewriter_passthrough(settings, tmp_path: Path, em
     service = build_knowledge(settings, embedder, rewriter=stub)
     assert service.rewriter is stub
     assert build_knowledge(settings, embedder).rewriter is None, "默认不装配改写器（行为不变）"
+
+
+# ───────────────────────── 修复回归：权限先于规划 / 池收敛 / 通道故障留痕 ─────────────────────────
+
+
+async def test_rewrite_planning_after_scope_check(tmp_path: Path, embedder: FakeEmbedder):
+    """越权 kb 先拒后规划：_prepare 失败时改写器零调用（烧 token 前拒绝）。"""
+    rewriter = _StubRewriter(RewritePlan(original="", standalone="二线城市住宿费标准是多少"))
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder, rewriter=rewriter)
+    await kb.ingest_text(_TRAVEL_B, title="住宿条款", kb="travel")
+    principal = Principal(subject="alice", permissions=frozenset({"kb:read"}), tenant="acme")
+    with pytest.raises(PermissionDeniedError):
+        await kb.search_with_rewrite(
+            "那二线城市呢", options={"condense": True}, principal=principal, kb="travel", kbs=["other_kb"]
+        )
+    assert rewriter.calls == [], "权限拒绝发生在规划调用之前：改写器不得被调用"
+
+
+async def test_derived_channel_error_recorded_in_metric_and_trace(tmp_path: Path, embedder: FakeEmbedder, monkeypatch):
+    """派生通道故障：检索回落原问题通道，指标标 error、trace 带 fallback。"""
+    metrics = Metrics()
+    # 原问题是追问形式（不含目标词），standalone 派生查询含目标词——只让派生通道故障
+    kb = KnowledgeService(
+        VectorStore(tmp_path / "kb.db"),
+        embedder,
+        metrics=metrics,
+        rewriter=_StubRewriter(
+            RewritePlan(original="", standalone="二线城市住宿费标准是多少")
+        ),
+    )
+    await kb.ingest_text(_TRAVEL_B, title="住宿条款", kb="travel")
+
+    real_search = kb.retriever.search
+
+    def _failing_derived_channel(query, chunks, vec, **kwargs):  # noqa: ANN001, ANN202
+        if "二线城市" in query:
+            raise RuntimeError("channel boom")
+        return real_search(query, chunks, vec, **kwargs)
+
+    monkeypatch.setattr(kb.retriever, "search", _failing_derived_channel)
+    outcome = await kb.search_with_rewrite("那住宿标准呢", options={"condense": True}, top_k=3)
+    assert outcome.hits, "派生通道故障不影响原问题通道命中"
+    assert outcome.plan.channel_errors == 1
+    assert "派生通道" in (outcome.plan.fallback or ""), "故障如实进 trace"
+    rendered = metrics.render()
+    assert 'query_rewrite_total{outcome="error"} 1' in rendered, "指标 outcome=error 不与 ok 混算"
+    assert 'query_rewrite_total{outcome="ok"} 0' not in rendered
+
+
+async def test_candidate_pool_decouples_from_top_k(tmp_path: Path, embedder: FakeEmbedder):
+    """修复 6 回归：重排时池 = max(top_k, reranker.max_candidates)，重排器视野不被 top_k 封顶。"""
+    reranker = _RecordingReranker()
+    reranker.max_candidates = 20
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder, reranker=reranker)
+    # 确定性语料：30 个独立段落，保证语料量（30）> 池（20），池不被语料封顶
+    text = "\n".join(f"第 {i} 条：退货审核需核对发票与签收凭证，审核通过后退款。" for i in range(30))
+    await kb.ingest_text(text, title="退货制度", chunk_size=40)
+    await kb.search("退货", top_k=3, rerank=True)
+    assert reranker.candidates == [20], "top_k=3 但重排器拿到 20 个融合候选（池与 top_k 解耦）"
+    assert reranker.calls == ["退货"]
