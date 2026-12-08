@@ -53,7 +53,7 @@ class EvalRunner:
             if case.history:
                 # 多轮用例预置历史（查询改写 condense 的消融入口）：run 启动前把
                 # 本轮 query 之前的轮次写进会话——自动召回的 history 通道才能拿到
-                self._seed_history(session, case.history)
+                await self._seed_history(session, case.history)
             run_id = new_id("run")
             try:
                 # extract_memory=False（全库核对六 低项）：评测以一次性 eval:<id> 为主体，
@@ -122,15 +122,22 @@ class EvalRunner:
             )
         return report
 
-    @staticmethod
-    def _seed_history(session: Any, history: list[HistoryTurn]) -> None:
-        """把用例的 history 轮次追加进会话消息（run 启动后自动召回从其前文取历史）。"""
+    async def _seed_history(self, session: Any, history: list[HistoryTurn]) -> None:
+        """把用例的 history 轮次追加进会话消息（run 启动后自动召回从其前文取历史）。
+
+        必须显式落库：AgentRunner.prepare_run 从 store 重新读取会话（DB 后端返回
+        全新 SessionRecord），只在本地对象 append 会让历史在 CLI/生产评测中全部丢失。
+        """
+        changed = False
         for turn in history:
             content = turn.content.strip()
             if not content:
                 continue
             message = user_message(content) if turn.role == "user" else assistant_message(content)
             session.messages.append(message)
+            changed = True
+        if changed:
+            await self.runner.store.save_session(session)
 
 
 __all__ = ["EvalRunner"]

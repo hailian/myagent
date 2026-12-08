@@ -295,17 +295,20 @@ class QueryRewriter:
                     break
         step_back = self._clean_query(data.get("step_back"), original=plan.original, min_chars=STEP_BACK_MIN_CHARS)
         hyde = self._clean_query(data.get("hyde"), original=plan.original, min_chars=HYDE_MIN_CHARS, max_chars=HYDE_MAX_CHARS)
-        plan.standalone = standalone
-        plan.sub_queries = sub_queries
-        plan.step_back = step_back
-        plan.hyde = hyde
-        if opts.condense and standalone:
+        # 开关必须真正门控派生通道，不能只记在 applied 里：模型常常顺手把所有字段
+        # 都写出来（实测只开 condense 时也返回 hyde），若照单全收会暗中多跑 HyDE
+        # 向量通道——开关默认关的承诺被打破，时延/召回语义都跟着变。
+        plan.standalone = standalone if opts.condense else None
+        plan.sub_queries = sub_queries if opts.decompose else []
+        plan.step_back = step_back if opts.step_back else None
+        plan.hyde = hyde if opts.hyde else None
+        if plan.standalone:
             plan.applied.append("condense")
-        if opts.decompose and sub_queries:
+        if plan.sub_queries:
             plan.applied.append("decompose")
-        if opts.step_back and step_back:
+        if plan.step_back:
             plan.applied.append("step_back")
-        if opts.hyde and hyde:
+        if plan.hyde:
             plan.applied.append("hyde")
 
     @staticmethod

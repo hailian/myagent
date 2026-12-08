@@ -439,3 +439,50 @@ async def test_eval_runner_seeds_history_for_multiturn_cases(settings):
     blob = " ".join(str(m.get("content") or "") for m in sent)
     assert "一线城市住宿标准是多少" in blob and "500 元" in blob
     assert "那二线城市呢" in blob, "本轮提问也必须在场"
+
+
+async def test_eval_runner_seeds_history_persisted_on_db_store(settings):
+    """DB 后端：history 必须落库——prepare_run 从 store 重读会话，只 append 会丢。"""
+    from myagent.core.agents.spec import AgentSpec
+    from myagent.core.llm.fake import turn
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+    from myagent.evals.dataset import HistoryTurn
+    from myagent.evals.runner import EvalRunner
+    from tests.test_agent_kernel import make_kernel
+
+    settings.ensure_dirs()
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    store = DatabaseStore(make_session_factory(engine))
+    runner, _ = make_kernel(
+        [turn(content="好的。")],
+        settings,
+        specs=[AgentSpec(name="general", mode="react", use_memory=False, max_steps=3)],
+    )
+    runner.store = store
+    persisted_messages: list[list[str]] = []
+    original_delete = runner.delete_session
+
+    async def snapshot_before_delete(session_id: str) -> Any:
+        # 评测收尾会删会话（keep eval data out of session lists）——删除前从 DB 取证
+        session = await store.get_session(session_id)
+        if session is not None:
+            persisted_messages.append([m.content for m in session.messages])
+        return await original_delete(session_id)
+
+    runner.delete_session = snapshot_before_delete
+    dataset = EvalDataset(
+        name="multiturn-db",
+        cases=[
+            EvalCase(
+                id="mt-db",
+                query="那二线城市呢",
+                agent="general",
+                history=[HistoryTurn(role="user", content="一线城市住宿标准是多少")],
+            )
+        ],
+    )
+    evaluator = EvalRunner(runner, principal=Principal.from_roles("eval", ["editor"]))
+    await evaluator.run(dataset)
+    assert any("一线城市住宿标准是多少" in messages for messages in persisted_messages)
+    await engine.dispose()

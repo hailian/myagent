@@ -128,6 +128,29 @@ async def test_full_json_parsed_into_all_fields():
     assert plan.usage is not None  # ScriptedLLM 估的 usage 随计划带出
 
 
+async def test_disabled_switches_drop_model_fields_even_when_all_returned():
+    """只开 condense 时模型顺手返回的 subs/step_back/hyde 必须丢弃——门控不能只记 applied。"""
+    payload = json.dumps(
+        {
+            "standalone": "差旅报销中二线城市的住宿费标准是多少",
+            "subs": ["二线城市住宿费上限"],
+            "step_back": "差旅报销的住宿费政策是什么",
+            "hyde": "本文件规定出差住宿费用报销标准，二线城市每晚限额三百五十元，超支部分由个人承担。",
+        },
+        ensure_ascii=False,
+    )
+    rewriter = QueryRewriter(ScriptedLLM([turn(payload)]))
+    plan = await rewriter.rewrite(
+        "那二线城市呢",
+        [_msg(Role.USER, "一线城市的住宿标准是多少"), _msg(Role.ASSISTANT, "一线城市每晚上限 500 元")],
+        RewriteOptions(condense=True),
+    )
+    assert plan.standalone is not None
+    assert plan.sub_queries == [] and plan.step_back is None and plan.hyde is None
+    assert plan.applied == ["condense"]
+    assert plan.mixed_queries() == ["那二线城市呢", "差旅报销中二线城市的住宿费标准是多少"]
+
+
 async def test_fenced_json_and_prose_wrapped_json_parsed():
     fenced = f"```json\n{json.dumps({'standalone': '独立的问题表述', 'subs': [], 'step_back': None, 'hyde': None}, ensure_ascii=False)}\n```"
     plan = await _rewrite(ScriptedLLM([turn(fenced)]))
@@ -242,7 +265,7 @@ async def test_cache_key_distinguishes_history_and_options():
         [
             turn(json.dumps({"standalone": "改写甲"}, ensure_ascii=False)),
             turn(json.dumps({"standalone": "改写乙"}, ensure_ascii=False)),
-            turn(json.dumps({"standalone": "改写丙"}, ensure_ascii=False)),
+            turn(json.dumps({"subs": ["改写丙"]}, ensure_ascii=False)),
         ]
     )
     rewriter = QueryRewriter(llm)
@@ -250,7 +273,8 @@ async def test_cache_key_distinguishes_history_and_options():
     a = await rewriter.rewrite("同一追问", [_msg(Role.USER, "历史一")], opts)
     b = await rewriter.rewrite("同一追问", [_msg(Role.USER, "历史二")], opts)  # 历史不同 → miss
     c = await rewriter.rewrite("同一追问", [_msg(Role.USER, "历史二")], RewriteOptions(decompose=True))  # 开关不同 → miss
-    assert (a.standalone, b.standalone, c.standalone) == ("改写甲", "改写乙", "改写丙")
+    assert (a.standalone, b.standalone) == ("改写甲", "改写乙")
+    assert c.sub_queries == ["改写丙"] and c.standalone is None  # decompose 开、condense 关：只收子问题
     assert len(llm.calls) == 3
 
 
