@@ -167,6 +167,21 @@ function EventRow({ event }: { event: RunEvent }) {
   else if (event.type === "handoff") payload = `转交 ${event.data.to}: ${String(event.data.instruction || "").slice(0, 120)}`;
   else if (event.type === "plan.created") payload = (event.data.steps as { title: string }[] | undefined)?.map((s) => s.title).join(" → ") || "";
   else if (event.type === "approval.required") payload = `${event.data.tool} 需要审批`;
+  else if (event.type === "retrieval") {
+    const queries = (event.data.rewrite as { queries?: unknown } | undefined)?.queries;
+    const derived = Array.isArray(queries) ? (queries as string[]) : [];
+    const rewriteParts = [
+      derived.length ? `改写 ${derived.map((q) => String(q).slice(0, 40)).join(" / ")}` : "",
+      (event.data.rewrite as { cached?: boolean } | undefined)?.cached ? "缓存命中" : "",
+      typeof (event.data.rewrite as { latency_ms?: unknown } | undefined)?.latency_ms === "number"
+        ? `${((event.data.rewrite as { latency_ms: number }).latency_ms).toFixed(0)}ms`
+        : "",
+      (event.data.rewrite as { fallback?: string } | undefined)?.fallback || "",
+    ].filter(Boolean);
+    payload = `${String(event.data.query).slice(0, 120)} · ${String(event.data.hits)} 条${
+      rewriteParts.length ? ` · ${rewriteParts.join(" · ")}` : ""
+    }`;
+  }
   else if (event.type === "grounding.checked") {
     const grounded = event.data.grounded;
     const score = typeof event.data.score === "number" ? event.data.score.toFixed(2) : "-";
