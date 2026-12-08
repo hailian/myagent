@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 
 from ..errors import RetrievalError
+from ..security.permissions import KbScope
 from .store import Document, StoredChunk
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,21 @@ _COLLECTION_CHUNKS = "myagent_chunks"
 
 def _norm_dim(vector: np.ndarray | None) -> int:
     return int(vector.shape[0]) if vector is not None else 0
+
+
+def _scope_filter(scope: KbScope | None, kb: str | None = None):
+    """作用域过滤：租户条件 + 可选 kb 条件（all_tenants 无租户谓词）。
+
+    与 SQLite 侧 ``_tenant_clause`` 同口径——存储层是多租户过滤的唯一强制点。"""
+    from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+    must = []
+    if scope is None or not scope.all_tenants:
+        tenant = scope.tenant if scope is not None else ""
+        must.append(FieldCondition(key="tenant", match=MatchValue(value=tenant)))
+    if kb:
+        must.append(FieldCondition(key="kb", match=MatchValue(value=kb)))
+    return Filter(must=must) if must else None
 
 
 class QdrantVectorStore:
@@ -60,6 +76,7 @@ class QdrantVectorStore:
                     self._chunks_ready = True
         except Exception:  # noqa: BLE001 - 远端暂时不可达时保持延迟创建语义
             pass
+        self._backfill_tenant_payloads()
 
     def _chunks_collection_ready(self) -> bool:
         """chunks 集合是否已就绪（实例标记或库里真实存在）。全新部署（集合尚未创建）
@@ -77,6 +94,29 @@ class QdrantVectorStore:
 
         if not self._client.collection_exists(name):
             self._client.create_collection(name, vectors_config=VectorParams(size=max(dim, 1), distance=Distance.COSINE))
+
+    def _backfill_tenant_payloads(self) -> None:
+        """旧点缺 tenant payload 一次性回填为默认租户（升级后可见性不变）。
+
+        新库/已回填零写入；失败不阻断启动（只影响升级窗口内的旧点可见性）。"""
+        try:
+            for collection in (_COLLECTION_DOCS, _COLLECTION_CHUNKS):
+                if not self._client.collection_exists(collection):
+                    continue
+                pending: list[str] = []
+                points, offset = self._client.scroll(collection, limit=self._page_size, with_payload=True)
+                while True:
+                    for point in points:
+                        if "tenant" not in (point.payload or {}):
+                            pending.append(str(point.id))
+                    if offset is None:
+                        break
+                    points, offset = self._client.scroll(collection, limit=self._page_size, offset=offset, with_payload=True)
+                if pending:
+                    self._client.set_payload(collection, payload={"tenant": ""}, points=pending)
+                    logger.info("backfilled tenant='' on %d legacy point(s) in %s", len(pending), collection)
+        except Exception as exc:  # noqa: BLE001 - 升级兼容，失败不阻断启动
+            logger.warning("tenant payload backfill skipped (%s: %.80s)", exc.__class__.__name__, str(exc))
 
     def close(self) -> None:
         self._client.close()
@@ -106,16 +146,19 @@ class QdrantVectorStore:
             chunk_count=payload.get("chunk_count", 0),
             created_at=payload.get("created_at", 0.0),
             metadata=payload.get("metadata", {}),
+            tenant=payload.get("tenant", ""),
         )
 
-    def get_document(self, document_id: str) -> Document | None:
+    def get_document(self, document_id: str, *, scope: KbScope | None = None) -> Document | None:
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
-        points = self._client.scroll(
-            _COLLECTION_DOCS,
-            scroll_filter=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=document_id))]),
-            limit=1,
-        )[0]
+        flt = _scope_filter(scope)
+        doc_cond = FieldCondition(key="doc_id", match=MatchValue(value=document_id))
+        if flt is not None:
+            flt.must.append(doc_cond)
+        else:
+            flt = Filter(must=[doc_cond])
+        points = self._client.scroll(_COLLECTION_DOCS, scroll_filter=flt, limit=1)[0]
         return self._doc_from_payload(points[0].payload) if points else None
 
     def _scroll_all(self, collection: str, flt: Any, *, with_vectors: bool = False) -> list[Any]:
@@ -132,26 +175,34 @@ class QdrantVectorStore:
             out.extend(points)
         return out
 
-    def list_documents(self, kb: str | None = None) -> list[Document]:
-        from qdrant_client.models import FieldCondition, Filter, MatchValue
-
-        flt = Filter(must=[FieldCondition(key="kb", match=MatchValue(value=kb))]) if kb else None
-        points = self._scroll_all(_COLLECTION_DOCS, flt)
+    def list_documents(self, kb: str | None = None, *, scope: KbScope | None = None) -> list[Document]:
+        points = self._scroll_all(_COLLECTION_DOCS, _scope_filter(scope, kb))
         docs = sorted((self._doc_from_payload(p.payload) for p in points), key=lambda d: d.created_at, reverse=True)
         return docs
 
-    def delete_document(self, document_id: str) -> bool:
+    def list_kbs(self, scope: KbScope | None = None) -> list[str]:
+        """该作用域内实际存在的知识库名（kb=None 检索的候选集合）。"""
+        return sorted({doc.kb for doc in self.list_documents(scope=scope)})
+
+    def delete_document(self, document_id: str, *, scope: KbScope | None = None) -> bool:
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
-        existed = self.get_document(document_id) is not None
+        existed = self.get_document(document_id, scope=scope) is not None
         if self._chunks_collection_ready():
-            self._client.delete(
-                _COLLECTION_CHUNKS,
-                points_selector=Filter(must=[FieldCondition(key="document_id", match=MatchValue(value=document_id))]),
-            )
-        self._client.delete(
-            _COLLECTION_DOCS, points_selector=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=document_id))])
-        )
+            chunk_flt = _scope_filter(scope)
+            doc_cond = FieldCondition(key="document_id", match=MatchValue(value=document_id))
+            if chunk_flt is not None:
+                chunk_flt.must.append(doc_cond)
+            else:
+                chunk_flt = Filter(must=[doc_cond])
+            self._client.delete(_COLLECTION_CHUNKS, points_selector=chunk_flt)
+        doc_flt = _scope_filter(scope)
+        doc_only = FieldCondition(key="doc_id", match=MatchValue(value=document_id))
+        if doc_flt is not None:
+            doc_flt.must.append(doc_only)
+        else:
+            doc_flt = Filter(must=[doc_only])
+        self._client.delete(_COLLECTION_DOCS, points_selector=doc_flt)
         return existed
 
     # ───────────────────────── chunks ─────────────────────────
@@ -186,6 +237,7 @@ class QdrantVectorStore:
                         "text": chunk.text,
                         "page": chunk.page,
                         "heading": chunk.heading,
+                        "tenant": chunk.tenant,
                     },
                 )
             )
@@ -200,13 +252,10 @@ class QdrantVectorStore:
                 ) from exc
         return len(chunks)
 
-    def all_chunks(self, kb: str | None = None) -> list[StoredChunk]:
-        from qdrant_client.models import FieldCondition, Filter, MatchValue
-
+    def all_chunks(self, kb: str | None = None, *, scope: KbScope | None = None) -> list[StoredChunk]:
         if not self._chunks_collection_ready():
             return []  # 全新部署：集合尚未创建，按空库处理（中-15）
-        flt = Filter(must=[FieldCondition(key="kb", match=MatchValue(value=kb))]) if kb else None
-        chunks = self._scroll_all(_COLLECTION_CHUNKS, flt, with_vectors=True)
+        chunks = self._scroll_all(_COLLECTION_CHUNKS, _scope_filter(scope, kb), with_vectors=True)
         out = []
         for point in chunks:
             payload = point.payload
@@ -225,18 +274,25 @@ class QdrantVectorStore:
                     embedding=vector,
                     page=payload.get("page"),
                     heading=payload.get("heading", ""),
+                    tenant=payload.get("tenant", ""),
                 )
             )
         return out
 
-    def get_chunk(self, chunk_id: str) -> StoredChunk | None:
+    def get_chunk(self, chunk_id: str, *, scope: KbScope | None = None) -> StoredChunk | None:
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         if not self._chunks_collection_ready():
             return None  # 全新部署：集合尚未创建（中-15）
+        flt = _scope_filter(scope)
+        chunk_cond = FieldCondition(key="chunk_id", match=MatchValue(value=chunk_id))
+        if flt is not None:
+            flt.must.append(chunk_cond)
+        else:
+            flt = Filter(must=[chunk_cond])
         points = self._client.scroll(
             _COLLECTION_CHUNKS,
-            scroll_filter=Filter(must=[FieldCondition(key="chunk_id", match=MatchValue(value=chunk_id))]),
+            scroll_filter=flt,
             limit=1,
             with_vectors=True,
         )[0]
@@ -253,6 +309,7 @@ class QdrantVectorStore:
             embedding=np.asarray(vector, dtype=np.float32) if vector else None,
             page=payload.get("page"),
             heading=payload.get("heading", ""),
+            tenant=payload.get("tenant", ""),
         )
 
     def recreate_collection_for_dim(self, dim: int) -> None:
@@ -269,12 +326,12 @@ class QdrantVectorStore:
         self._chunks_ready = True
         logger.warning("Qdrant chunk 集合维度迁移 %d→%d：旧向量已清空，等待整批回填", old, dim)
 
-    def update_embedding(self, chunk_id: str, embedding: np.ndarray) -> None:
+    def update_embedding(self, chunk_id: str, embedding: np.ndarray, *, scope: KbScope | None = None) -> None:
         embedding = np.asarray(embedding, dtype=np.float32)
         new_dim = _norm_dim(embedding)
         needs_recreate = bool(new_dim and self._chunks_ready and new_dim != self._chunk_dim)
         # 先取块（保留 text/kb 等 payload），再按需重建集合——重建后旧点已清空
-        chunk = self.get_chunk(chunk_id)
+        chunk = self.get_chunk(chunk_id, scope=scope)
         if chunk is None:
             return
         if needs_recreate:
@@ -282,15 +339,15 @@ class QdrantVectorStore:
         chunk.embedding = embedding
         self.add_chunks([chunk])
 
-    def dim_histogram(self, kb: str | None = None) -> dict[int, int]:
+    def dim_histogram(self, kb: str | None = None, *, scope: KbScope | None = None) -> dict[int, int]:
         histogram: dict[int, int] = defaultdict(int)
-        for chunk in self.all_chunks(kb):
+        for chunk in self.all_chunks(kb, scope=scope):
             histogram[_norm_dim(chunk.embedding)] += 1
         return dict(histogram)
 
-    def stats(self, kb: str | None = None) -> dict[str, int]:
-        docs = len(self.list_documents(kb))
-        chunks = len(self.all_chunks(kb))
+    def stats(self, kb: str | None = None, *, scope: KbScope | None = None) -> dict[str, int]:
+        docs = len(self.list_documents(kb, scope=scope))
+        chunks = len(self.all_chunks(kb, scope=scope))
         return {"documents": docs, "chunks": chunks}
 
 

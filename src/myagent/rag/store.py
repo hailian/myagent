@@ -4,6 +4,11 @@ One database file holds documents and embedded chunks; similarity search is
 brute-force cosine with numpy. This is deliberately boring: zero infrastructure,
 transactional, easy to inspect. The store interface (``add``/``search``/
 ``delete``) is all a Qdrant/pgvector backend needs to implement as a drop-in.
+
+多租户：documents/chunks 带租户列，读路径一律按 :class:`KbScope` 过滤（作用域在
+服务入口从 principal 解析后下推，存储层是唯一强制点）。``scope=None`` 与
+``tenant=""`` 等价（默认租户）——零配置部署行为不变；admin 的 ``all_tenants``
+作用域不带租户谓词。
 """
 
 from __future__ import annotations
@@ -19,9 +24,19 @@ from typing import Any
 
 import numpy as np
 
+from ..security.permissions import KbScope
+
 
 def _to_thread(fn: Any, *args: Any) -> Any:
     return asyncio.to_thread(fn, *args)
+
+
+def _tenant_clause(scope: KbScope | None, column: str = "tenant") -> tuple[str, tuple]:
+    """租户 WHERE 片段：默认租户 / 指定租户返回谓词；all_tenants 返回空（无谓词）。"""
+    if scope is not None and scope.all_tenants:
+        return "", ()
+    tenant = scope.tenant if scope is not None else ""
+    return f"{column} = ?", (tenant,)
 
 
 @dataclass
@@ -33,6 +48,7 @@ class Document:
     chunk_count: int = 0
     created_at: float = field(default_factory=time.time)
     metadata: dict[str, Any] = field(default_factory=dict)
+    tenant: str = ""  # 检索层租户（"" = 默认租户；旧行迁移后回填空串）
 
     def public(self) -> dict[str, Any]:
         return {
@@ -43,6 +59,7 @@ class Document:
             "chunk_count": self.chunk_count,
             "created_at": self.created_at,
             "metadata": self.metadata,
+            "tenant": self.tenant,
         }
 
 
@@ -56,6 +73,7 @@ class StoredChunk:
     page: int | None = None
     heading: str = ""
     index: int = 0
+    tenant: str = ""  # 与文档同租户（检索层行过滤的键）
 
 
 class VectorStore:
@@ -76,7 +94,8 @@ class VectorStore:
                 source TEXT NOT NULL DEFAULT '',
                 chunk_count INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
-                metadata TEXT NOT NULL DEFAULT '{}'
+                metadata TEXT NOT NULL DEFAULT '{}',
+                tenant TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS chunks (
                 id TEXT PRIMARY KEY,
@@ -86,12 +105,20 @@ class VectorStore:
                 text TEXT NOT NULL,
                 embedding BLOB,
                 page INTEGER,
-                heading TEXT NOT NULL DEFAULT ''
+                heading TEXT NOT NULL DEFAULT '',
+                tenant TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_chunks_kb ON chunks(kb);
             CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(document_id);
             """
         )
+        # 旧库升级（knowledge.db 是裸 sqlite3，没有主库的轻量列迁移）：缺租户列
+        # 以 ADD COLUMN 补齐——旧行 tenant='' 即默认租户，零配置升级后可见性不变
+        for table in ("documents", "chunks"):
+            columns = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+            if columns and "tenant" not in columns:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN tenant TEXT NOT NULL DEFAULT ''")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_tenant_kb ON chunks(tenant, kb)")
         self._conn.execute("PRAGMA foreign_keys = ON")
         # WAL + busy_timeout 对齐主库配置（全库核对二 低-25）：knowledge.db 原为
         # journal_mode=delete，服务运行中并行跑离线脚本即 database is locked。
@@ -107,7 +134,7 @@ class VectorStore:
         with self._write_lock:
             self._conn.execute(
                 "INSERT OR REPLACE INTO documents "
-                "(id, kb, title, source, chunk_count, created_at, metadata) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "(id, kb, title, source, chunk_count, created_at, metadata, tenant) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     document.id,
                     document.kb,
@@ -116,26 +143,54 @@ class VectorStore:
                     document.chunk_count,
                     document.created_at,
                     json.dumps(document.metadata, ensure_ascii=False),
+                    document.tenant,
                 ),
             )
             self._conn.commit()
         return document
 
-    def get_document(self, document_id: str) -> Document | None:
-        row = self._conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+    def get_document(self, document_id: str, *, scope: KbScope | None = None) -> Document | None:
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        row = self._conn.execute(
+            f"SELECT * FROM documents WHERE id = ?{(' AND ' + tenant_sql) if tenant_sql else ''}",
+            (document_id, *tenant_params),
+        ).fetchone()
         return self._doc_from_row(row) if row else None
 
-    def list_documents(self, kb: str | None = None) -> list[Document]:
+    def list_documents(self, kb: str | None = None, *, scope: KbScope | None = None) -> list[Document]:
+        where, params = [], []
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        if tenant_sql:
+            where.append(tenant_sql)
+            params.extend(tenant_params)
         if kb:
-            rows = self._conn.execute("SELECT * FROM documents WHERE kb = ? ORDER BY created_at DESC", (kb,)).fetchall()
-        else:
-            rows = self._conn.execute("SELECT * FROM documents ORDER BY created_at DESC").fetchall()
+            where.append("kb = ?")
+            params.append(kb)
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        rows = self._conn.execute(
+            "SELECT id, kb, title, source, chunk_count, created_at, metadata, tenant "
+            f"FROM documents{clause} ORDER BY created_at DESC",
+            tuple(params),
+        ).fetchall()
         return [self._doc_from_row(row) for row in rows]
 
-    def delete_document(self, document_id: str) -> bool:
+    def list_kbs(self, scope: KbScope | None = None) -> list[str]:
+        """该作用域内实际存在的知识库名（kb=None 检索的候选集合）。"""
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        clause = f" WHERE {tenant_sql}" if tenant_sql else ""
+        rows = self._conn.execute(f"SELECT DISTINCT kb FROM documents{clause}", tenant_params).fetchall()
+        return sorted(row[0] for row in rows)
+
+    def delete_document(self, document_id: str, *, scope: KbScope | None = None) -> bool:
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        suffix = f" AND {tenant_sql}" if tenant_sql else ""
         with self._write_lock:
-            cursor = self._conn.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
-            cursor2 = self._conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+            cursor = self._conn.execute(
+                f"DELETE FROM chunks WHERE document_id = ?{suffix}", (document_id, *tenant_params)
+            )
+            cursor2 = self._conn.execute(
+                f"DELETE FROM documents WHERE id = ?{suffix}", (document_id, *tenant_params)
+            )
             self._conn.commit()
         return cursor2.rowcount > 0 or cursor.rowcount > 0
 
@@ -149,6 +204,7 @@ class VectorStore:
             chunk_count=row[4],
             created_at=row[5],
             metadata=json.loads(row[6] or "{}"),
+            tenant=row[7] if len(row) > 7 else "",
         )
 
     # ───────────────────────── chunks ─────────────────────────
@@ -156,7 +212,7 @@ class VectorStore:
         with self._write_lock:
             self._conn.executemany(
                 "INSERT OR REPLACE INTO chunks "
-                "(id, document_id, kb, idx, text, embedding, page, heading) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "(id, document_id, kb, idx, text, embedding, page, heading, tenant) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         chunk.id,
@@ -167,6 +223,7 @@ class VectorStore:
                         chunk.embedding.astype(np.float32).tobytes() if chunk.embedding is not None else None,
                         chunk.page,
                         chunk.heading,
+                        chunk.tenant,
                     )
                     for chunk in chunks
                 ],
@@ -174,38 +231,54 @@ class VectorStore:
             self._conn.commit()
         return len(chunks)
 
-    def update_embedding(self, chunk_id: str, embedding: np.ndarray) -> None:
+    def update_embedding(self, chunk_id: str, embedding: np.ndarray, *, scope: KbScope | None = None) -> None:
         """In-place vector refresh (re-embed migration, keeps text/index intact)."""
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        suffix = f" AND {tenant_sql}" if tenant_sql else ""
         with self._write_lock:
             self._conn.execute(
-                "UPDATE chunks SET embedding = ? WHERE id = ?",
-                (embedding.astype(np.float32).tobytes(), chunk_id),
+                f"UPDATE chunks SET embedding = ? WHERE id = ?{suffix}",
+                (embedding.astype(np.float32).tobytes(), chunk_id, *tenant_params),
             )
             self._conn.commit()
 
-    def dim_histogram(self, kb: str | None = None) -> dict[int, int]:
+    def dim_histogram(self, kb: str | None = None, *, scope: KbScope | None = None) -> dict[int, int]:
         """Vector byte-size histogram — dims*4 per chunk (0 = chunk without vector)."""
-        query = "SELECT length(embedding), COUNT(*) FROM chunks"
-        params: tuple = ()
+        where, params = [], []
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        if tenant_sql:
+            where.append(tenant_sql)
+            params.extend(tenant_params)
         if kb:
-            query += " WHERE kb = ?"
-            params = (kb,)
-        query += " GROUP BY length(embedding)"
-        rows = self._conn.execute(query, params).fetchall()
+            where.append("kb = ?")
+            params.append(kb)
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        query = f"SELECT length(embedding), COUNT(*) FROM chunks{clause} GROUP BY length(embedding)"
+        rows = self._conn.execute(query, tuple(params)).fetchall()
         return {int(row[0] or 0) // 4: int(row[1]) for row in rows}
 
-    def all_chunks(self, kb: str | None = None) -> list[StoredChunk]:
+    def all_chunks(self, kb: str | None = None, *, scope: KbScope | None = None) -> list[StoredChunk]:
+        where, params = [], []
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        if tenant_sql:
+            where.append(tenant_sql)
+            params.extend(tenant_params)
         if kb:
-            rows = self._conn.execute(
-                "SELECT id, document_id, kb, idx, text, embedding, page, heading FROM chunks WHERE kb = ?", (kb,)
-            ).fetchall()
-        else:
-            rows = self._conn.execute("SELECT id, document_id, kb, idx, text, embedding, page, heading FROM chunks").fetchall()
+            where.append("kb = ?")
+            params.append(kb)
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        rows = self._conn.execute(
+            f"SELECT id, document_id, kb, idx, text, embedding, page, heading, tenant FROM chunks{clause}",
+            tuple(params),
+        ).fetchall()
         return [self._chunk_from_row(row) for row in rows]
 
-    def get_chunk(self, chunk_id: str) -> StoredChunk | None:
+    def get_chunk(self, chunk_id: str, *, scope: KbScope | None = None) -> StoredChunk | None:
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        suffix = f" AND {tenant_sql}" if tenant_sql else ""
         row = self._conn.execute(
-            "SELECT id, document_id, kb, idx, text, embedding, page, heading FROM chunks WHERE id = ?", (chunk_id,)
+            f"SELECT id, document_id, kb, idx, text, embedding, page, heading, tenant FROM chunks WHERE id = ?{suffix}",
+            (chunk_id, *tenant_params),
         ).fetchone()
         return self._chunk_from_row(row) if row else None
 
@@ -220,15 +293,21 @@ class VectorStore:
             embedding=np.frombuffer(row[5], dtype=np.float32) if row[5] else None,
             page=row[6],
             heading=row[7],
+            tenant=row[8] if len(row) > 8 else "",
         )
 
-    def stats(self, kb: str | None = None) -> dict[str, int]:
+    def stats(self, kb: str | None = None, *, scope: KbScope | None = None) -> dict[str, int]:
+        where, params = [], []
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        if tenant_sql:
+            where.append(tenant_sql)
+            params.extend(tenant_params)
         if kb:
-            docs = self._conn.execute("SELECT COUNT(*) FROM documents WHERE kb = ?", (kb,)).fetchone()[0]
-            chunks = self._conn.execute("SELECT COUNT(*) FROM chunks WHERE kb = ?", (kb,)).fetchone()[0]
-        else:
-            docs = self._conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
-            chunks = self._conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            where.append("kb = ?")
+            params.append(kb)
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        docs = self._conn.execute(f"SELECT COUNT(*) FROM documents{clause}", tuple(params)).fetchone()[0]
+        chunks = self._conn.execute(f"SELECT COUNT(*) FROM chunks{clause}", tuple(params)).fetchone()[0]
         return {"documents": docs, "chunks": chunks}
 
 
