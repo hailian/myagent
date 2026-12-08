@@ -14,7 +14,7 @@
 > 2026-12-03：**真实模型在线验证**（GLM glm-5.3-flash coding 端点，七场景：工具链路流式 / 退款审批停车→批准 / 停车→取消→追问 ×2 / 缓存跨会话 / KB 引用问答 / CLI eval→eval-compare）——第七轮修复全部生效；顺带抓出两个**预先存在**的停车/审批竞态缺陷（停车写入窗口取消丢闭合消息、approve 与停车事件落库并发丢恢复段执行证据），当轮修复并回归（见 CHANGELOG「第七轮在线验证补充修复」）。最终基线：**507 用例全绿**、前端 vitest **84 用例**、`make coverage` 禁网 **91.4% ≥ 78**。
 > 2026-12-02：第六轮**修复质量复查**完成（方法、变异复核结果、返工 6 笔与未闭合点见 **list.md** 第五节）：修复自身引入的回归 4 组返工（沙箱 d55b133 / 高-1 兼容 460534d / 文件工具 11a474a / 流式与停车取消 dc8a634）、前端低项批三处补全（7ea8c88）、回归测试补强——修正 5 条空转测试（39a1022）。复查后基线：**445 用例全绿**、前端 vitest **78 用例**。
 > 2026-12-08：**多租户检索隔离批**（对照 `../Enterprise-RAG-System` 的 collection_id 过滤形态：借"作用域是检索契约必带参数、降级不扩权"，避其"客户端自报作用域、不传即全量、缓存不分租户"三个 fail-open 硬伤）——身份层（`Principal.tenant` + `kb_scope` 唯一解析点）、存储层（SQLite 租户列 + 轻量迁移 / Qdrant payload 过滤）、服务层（单一出口、BM25 按 (租户, kb) 分键）、代理侧（`AgentSpec.kbs` 绑定、模型只能收窄）、HTTP/CLI（按租户过滤、`/kb/search` 权限把门、`kb ingest --tenant`）、隔离回归 24 条。基线：**638 用例全绿**、前端 vitest **104 用例**。不配租户的部署行为完全不变（全部落默认租户）。发版 tag v0.4.0（CHANGELOG [Unreleased] 随本批一并转正）。
-> 2026-12-08（晚）：**查询改写改进批**（对照 `../INexusRAG` 的 plan_question：搬框架不搬默认值——其规划三件套无实测数据，规则改写 ΔMRR 为负未采纳；补上其没有的对话历史改写与规划 LRU 缓存）：`MYAGENT_RETRIEVAL__REWRITE__*` 四开关默认全关、按代理 agents.yaml `query_rewrite` 可覆盖、离线不装配；`search_with_rewrite` 多通道并发检索 RRF 融合去重、原问题恒为第一路、重排以 anchor 只做一次、改写任何失败回落只查原问题；`EvalCase.history` 预置历史 + `datasets/kb_multiturn.json` 6 条追问型用例（消融入口）；回归 40 条 + 前端 3 条。基线：**678 用例全绿**、前端 vitest **107 用例**。顺带修复 v0.4.0 发版漏改的 test_round7 两处钉版本断言。语料 `datasets/kb_multiturn_doc.md` 已入库（kb=travel，3 块）；消融未跑成——GLM key 达每周/每月使用上限（2026-12-09 23:25 重置后补跑三组评测 + eval-compare，结果回填 CHANGELOG）。
+> 2026-12-08（晚）：**查询改写改进批**（对照 `../INexusRAG` 的 plan_question：搬框架不搬默认值——其规划三件套无实测数据，规则改写 ΔMRR 为负未采纳；补上其没有的对话历史改写与规划 LRU 缓存）：`MYAGENT_RETRIEVAL__REWRITE__*` 四开关默认全关、按代理 agents.yaml `query_rewrite` 可覆盖、离线不装配；`search_with_rewrite` 多通道并发检索 RRF 融合去重、原问题恒为第一路、重排以 anchor 只做一次、改写任何失败回落只查原问题；`EvalCase.history` 预置历史 + `datasets/kb_multiturn.json` 6 条追问型用例（消融入口）；回归 42 条 + 前端 3 条。基线：**680 用例全绿**、前端 vitest **107 用例**。顺带修复 v0.4.0 发版漏改的 test_round7 两处钉版本断言。在线验证（sensenova key）又修两处：开关未真正门控 plan 字段（只开 condense 却误带 HyDE）；EvalRunner history 预置未落库（DB 后端消融全假阴性）。消融已完成：off/+condense/+condense+decompose 均 6/6，召回全 1.0（天花板效应无增益信号），延迟 4562→12148/11015ms，eval ID 与结论见 CHANGELOG；四开关维持默认关。
 
 ## 已完成概览
 
@@ -23,7 +23,7 @@
 - 工具层：RBAC + 风险分级审批门（含逐工具审批覆盖，办公写操作先确认为真）、SSRF 防护 HTTP（对端 IP 复检）、沙箱内文件工具、四重命名空间 Python 沙箱（网络隔离 + 文件系统监狱 + pidns）、只读 SQL、业务工具、MCP 双向桥（无注解远端工具默认 DANGEROUS）
 - RAG：多格式解析（含扫描版 PDF 自动 OCR，权重下载原子落盘 + TOFU 哈希固定）、结构感知分块、混合检索（BM25 真实接线 + 向量 RRF，异维块经词法腿降级；融合参数可调 + 逐路归一化加加权和技术 + 编号型查询规则路由）、重排（LLM 清单式 / 本地 cross-encoder 二选一，候选池与 top_k 解耦 + 部分排列合并 + 纠正重试）、相关度质量门（各腿分数保留 + min_score 过滤）、引用溯源（含页码；run 级证据台账统一编号 + 正文 [n] 解析与句级归属 + 答案级接地检查/弃答路径/flag-annotate-block，2026-12-07 批，de7c569..f9bd2c4）
 - 平台：FastAPI（SSE 对话/审批同流，终态事件与状态原子落库）、审批原子认领（并发双审批不再双执行危险工具）、SQLAlchemy 异步仓储（轻量列迁移）、审计脱敏、评测框架、Prometheus 指标、Trace、TS/React 控制台（API key 默认 sessionStorage）、CLI
-- 测试：678 用例（本机 677 通过 + 1 条 cross-encoder 真实推理缺权重自动跳过 + 1 条时序敏感的审批竞态用例，本机与 HEAD 基线上均偶发、与本批无关）lint 全绿（覆盖率门槛 78；本机禁网口径 91.4%）；控制台另有 107 个 vitest 用例 + eslint；2026-11-29 真实 GLM 回归通过（见 P2 评测扩展子项）；2026-11-30 全库核对四批共 107 项缺陷全部修复（四批分别见末尾「全库核对」四节，每条附修复 hash）
+- 测试：680 用例（本机 679 通过 + 1 条 cross-encoder 真实推理缺权重自动跳过 + 1 条时序敏感的审批竞态用例，本机与 HEAD 基线上均偶发、与本批无关）lint 全绿（覆盖率门槛 78；本机禁网口径 91.4%）；控制台另有 107 个 vitest 用例 + eslint；2026-11-29 真实 GLM 回归通过（见 P2 评测扩展子项）；2026-11-30 全库核对四批共 107 项缺陷全部修复（四批分别见末尾「全库核对」四节，每条附修复 hash）
 
 ## P1 生产可用性
 

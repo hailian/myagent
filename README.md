@@ -157,7 +157,7 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 make coverage    # 测试 + 覆盖率报告（门槛 78%；本机禁网口径约 91.4%（`make coverage`），CI 口径随可选依赖跳过略有漂移）
 ```
 
-26 个测试文件、678 用例（本机 677 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例，本机与上一基线 HEAD 上均偶发、与本批改动无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、查询改写规划与失败回落、多通道 RRF 融合、重排鲁棒性、质量门、cross-encoder 降级）；多租户检索隔离（作用域解析、身份来源、存储迁移、跨租户不泄露、BM25 分键、代理绑定收窄、HTTP 双租户端到端）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率与论点级质量指标（忠实度/召回、LLM 复核降级）。控制台前端另有 107 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度、评测质量展示、查询改写事件展示）+ eslint。
+26 个测试文件、680 用例（本机 679 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例，本机与上一基线 HEAD 上均偶发、与本批改动无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、查询改写规划与失败回落、多通道 RRF 融合、重排鲁棒性、质量门、cross-encoder 降级）；多租户检索隔离（作用域解析、身份来源、存储迁移、跨租户不泄露、BM25 分键、代理绑定收窄、HTTP 双租户端到端）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率与论点级质量指标（忠实度/召回、LLM 复核降级）。控制台前端另有 107 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度、评测质量展示、查询改写事件展示）+ eslint。
 
 ```bash
 cd web && npm test && npm run lint   # 或 make web-test / make web-lint
@@ -212,6 +212,7 @@ docker compose up -d --build    # http://127.0.0.1:8000（零配置离线演示�
 - 评测的 `must_abstain` 断言前提是知识库确为空——有历史数据的环境会命中旧文档作答，按部署环境显式启用
 - 评测质量指标（`evals/quality.py`）沿用运行期词法口径：忠实度不含用户提问词（提问算依据会垫高词面召回），无数字的结论词面召回 ≥ `MIN_SUPPORT` 即判有支撑——强改写仍需开 `use_judge` 拿逐结论双向复核；缓存命中 run 无证据台账（命中不重接地的既有边界）、审批停车未收尾的 run 不产出忠实度；`expected_answer`/`expected_sources` 与 `min_*` 阈值全可选，阈值未经真实语料校准
 - RAG 检索为进程内暴力扫描：每次查询把 KB 全部块（文本+向量）读入内存做 NumPy 余弦 + BM25 融合，无 ANN 索引、无 top-k 下推——千块级 KB 适用。Qdrant 后端（`vector_store.backend=qdrant`）只把向量**存储**外置，检索路径仍是全量拉取后本地打分（无服务端检索下推），不改变该规模上限；更大规模需自行加召回下推或接带 ANN 的检索服务
+- 查询改写四开关默认关：自带 `kb_multiturn` 语料上 off/+condense/+decompose 召回指标均为 1.0（天花板效应，无增益信号），condense 平均多约 7.6s/用例（真实 sensenova 端点、超时调到 30s；8s 默认超时会偶发降级）——开启前用自己的追问语料消融，并计入规划调用时延
 - 多租户隔离是租户级（租户内知识库仍共享）：知识库级 ACL（属主 + 授权名单、私有知识库）尚未实现；租户轴只落在检索层——会话、记忆、缓存、限流仍按 subject，**subject 需跨租户全局唯一**（建议 `租户/用户` 命名）；Qdrant 仍是共享集合 + payload 过滤，不是每租户一集合；更换某把 key 的租户归属后建议清一次应答缓存（缓存按 subject 做键，隔离无泄露，但失效是全局的）
 - 扫描版 PDF 的 OCR 依赖官方 PP-OCRv6 small ONNX 权重（首次使用自动从 hf-mirror 下载到 `data/models/ppocrv6/`，约 30MB）；纯图片型手写字/艺术字识别精度有限
 - 本地 cross-encoder 重排（`MYAGENT_RERANK__PROVIDER=cross_encoder`）依赖 sentence-transformers（`pip install -e ".[rerank]"`，拉起 torch——CPU 部署建议先装 CPU 版 torch 再装本 extra）；`bge-reranker-base` 权重约 1.1GB，首次重排自动从 hf-mirror 下载到 `data/models/reranker/`，加载/推理失败自动回落融合序（60s 冷却后重试），不阻断检索
