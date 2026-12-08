@@ -5,6 +5,12 @@ same transaction. Search: embed query → hybrid (BM25 + vectors) fused with RRF
 → optional LLM rerank → :class:`RetrievedChunk` results carrying citation
 fields (document, page, heading). Access control follows the caller's
 principal: ``kb:read`` to search, ``kb:write`` to ingest/delete.
+
+多租户检索隔离：每个公开方法入口经 ``kb_scope`` 从 principal 解析作用域并下推
+存储层（SQLite WHERE / Qdrant payload 过滤）——融合、重排、质量门都在已过滤的
+候选集上工作。租户只来自已认证身份；``kb`` 参数只能收窄（代理绑定的知识库之外
+一律拒绝）；``kb=None`` 表示"调用方可见范围内"的全部知识库，绝不是全库。
+进程内 BM25 索引按 (租户, kb) 分键——同名知识库分属不同租户不共用词法索引。
 """
 
 from __future__ import annotations
@@ -17,13 +23,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ..errors import InvalidDocumentError, PermissionDeniedError, RetrievalError
-from ..security.permissions import Principal, has_permission
+from ..errors import InvalidDocumentError, InvalidInputError, PermissionDeniedError, RetrievalError
+from ..security.permissions import TENANT_RE, KbScope, Principal, has_permission, kb_scope
 from ..utils import new_id
 from .chunking import chunk_with_metadata
 from .parsers import guess_title, parse_bytes, parse_file
 from .retriever import BM25Index, HybridRetriever, LLMReranker, RetrievedChunk
 from .store import Document, StoredChunk, VectorStore, _to_thread
+
+# BM25 索引键的分隔与通配段（kb 名/租户名不允许 \x00，键无歧义）
+_ALL_TENANTS_KEY = "\0all-tenants"  # admin 跨租户作用域的租户段
+_ALL_KBS_KEY = "\0all-kbs"  # kb=None 合并视图的知识库段
 
 
 class KnowledgeService:
@@ -66,105 +76,97 @@ class KnowledgeService:
         self.min_score = min_score
         self.reranker = reranker
         self.metrics = metrics
-        self._index_by_kb: dict[str, BM25Index] = {}
-        self._indexed: set[str] = set()
-        # 全库合并视图（kb=None 的检索用；与每 KB 索引同步维护）
-        self._all_index: BM25Index | None = None
-        self._all_indexed = False
-        # per-KB 索引互斥（全库核对五 中-2）：并发首建各自全量 add 同一批块会把
+        # BM25 索引按 (租户, kb) 复合键管理：每 KB 一份 + kb=None 的作用域合并视图
+        # 统一存放——同名知识库分属不同租户绝不共用词法索引（多租户隔离）。
+        self._bm25_by_key: dict[str, BM25Index] = {}
+        self._bm25_ready: set[str] = set()
+        # per-键 索引互斥（全库核对五 中-2）：并发首建各自全量 add 同一批块会把
         # df 翻倍（IDF 系统性低估、词法腿归零，重启前不自愈）；构建与增量维护
         # 串行化后重复 add 也不再可能。asyncio.Lock 不可重入——持锁期间不得再调
-        # _ensure_index/_ensure_all_index。
+        # _ensure_scope_index。
         self._index_locks: dict[str, asyncio.Lock] = {}
 
-    _ALL_INDEX_KEY = "\0all"
+    @staticmethod
+    def _index_key(scope: KbScope, kb: str | None) -> str:
+        """BM25 索引复合键：租户段 \\x00 知识库段（kb=None 为作用域合并视图）。"""
+        tenant = _ALL_TENANTS_KEY if scope.all_tenants else scope.tenant
+        return f"{tenant}\x00{kb or _ALL_KBS_KEY}"
 
-    def _index_lock(self, kb: str) -> asyncio.Lock:
-        return self._index_locks.setdefault(kb, asyncio.Lock())
+    @staticmethod
+    def _index_covers(key: str, tenant: str, kb: str) -> bool:
+        """索引键是否包含 (tenant, kb) 的块（入库/删除的增量维护判定）。"""
+        index_tenant, _, index_kb = key.partition("\x00")
+        tenant_ok = index_tenant in (tenant, _ALL_TENANTS_KEY)
+        kb_ok = index_kb in (kb, _ALL_KBS_KEY)
+        return tenant_ok and kb_ok
 
-    # ───────────────────────── index management ─────────────────────────
-    def _kb_index(self, kb: str) -> BM25Index:
-        index = self._index_by_kb.get(kb)
+    def _index_lock(self, key: str) -> asyncio.Lock:
+        return self._index_locks.setdefault(key, asyncio.Lock())
+
+    def _index_for_key(self, key: str) -> BM25Index:
+        index = self._bm25_by_key.get(key)
         if index is None:
             index = BM25Index(**self._bm25_params)
-            self._index_by_kb[kb] = index
+            self._bm25_by_key[key] = index
         return index
 
-    async def _ensure_index(self, kb: str) -> BM25Index:
-        """Build the BM25 index for a KB on first use (later adds are incremental)."""
-        async with self._index_lock(kb):
-            index = self._kb_index(kb)
-            if kb not in self._indexed:
-                chunks = await _to_thread(self.store.all_chunks, kb)
+    # ───────────────────────── index management ─────────────────────────
+    async def _candidate_kbs(self, scope: KbScope) -> list[str]:
+        """kb=None 的候选知识库：代理绑定优先，否则该作用域内实际存在的知识库。"""
+        if scope.kbs:
+            return sorted(scope.kbs)
+        return await _to_thread(self.store.list_kbs, scope)
+
+    async def _ensure_scope_index(self, scope: KbScope, kb: str | None) -> BM25Index:
+        """按 (作用域, kb) 首建或取回词法索引；kb=None 为该作用域内的合并视图。"""
+        key = self._index_key(scope, kb)
+        async with self._index_lock(key):
+            index = self._index_for_key(key)
+            if key not in self._bm25_ready:
+                if kb:
+                    chunks = await _to_thread(self.store.all_chunks, kb, scope=scope)
+                else:
+                    chunks = []
+                    for name in await self._candidate_kbs(scope):
+                        chunks.extend(await _to_thread(self.store.all_chunks, name, scope=scope))
 
                 def _build(idx: BM25Index = index, rows: list[StoredChunk] = chunks) -> None:
                     for chunk in rows:
                         idx.add(chunk.id, chunk.text)  # jieba 分词是 CPU 密集（全库核对二 低-32）
 
                 await _to_thread(_build)
-                self._indexed.add(kb)
+                self._bm25_ready.add(key)
             return index
 
-    async def _ensure_all_index(self) -> BM25Index:
-        """全库合并 BM25 视图（kb=None 的跨库检索用），首次使用时全量构建。"""
-        async with self._index_lock(self._ALL_INDEX_KEY):
-            if self._all_index is None:
-                self._all_index = BM25Index(**self._bm25_params)
-            if not self._all_indexed:
-                rows: list[StoredChunk] = []
-                for name in await self._all_kbs():
-                    rows.extend(await _to_thread(self.store.all_chunks, name))
+    async def _index_add_chunks(self, tenant: str, kb: str, stored: list[StoredChunk]) -> None:
+        """入库后增量维护：向所有已建且覆盖 (tenant, kb) 的索引 add。
 
-                def _build_all(idx: BM25Index = self._all_index, items: list[StoredChunk] = rows) -> None:
-                    for chunk in items:
-                        idx.add(chunk.id, chunk.text)
-
-                await _to_thread(_build_all)
-                self._all_indexed = True
-            return self._all_index
-
-    async def _index_new_chunks(self, kb: str, stored: list[StoredChunk]) -> None:
-        """入库后维护 BM25 索引（每 KB 一份 + 全库合并视图）。
-
-        只有索引先前已建立时才增量 add——首次建索引走 _ensure_* 的全量加载
-        （此时新块已入库、随构建一起进来），无条件 add 会把新块的 df 翻倍
-        （全库核对一 高-8 伴生缺陷）。增量 add 走 _to_thread（全库核对四 低-22）：
-        jieba 分词是 CPU 密集，构建路径（_ensure_*）已离载而增量路径原先直跑在
-        事件循环上——大文档多块时阻塞并发请求，且该循环线程变异与 worker 线程
-        检索并发正是 BM25Index 竞态窗口（中-12）的变异源。
+        只有索引先前已建立时才增量 add——未建索引的首建走 _ensure_scope_index
+        全量加载（此时新块已入库、随构建一起进来），无条件 add 会把新块的 df
+        翻倍（全库核对一 高-8 伴生缺陷）。增量 add 走 _to_thread（全库核对四
+        低-22）：jieba 分词是 CPU 密集，构建路径已离载而增量路径原先直跑在事件
+        循环上。锁内 ready 判断与首建互斥（全库核对六 中-16 同款）：首建持锁期间
+        写库的新块，要么已在首建的 store 快照里、要么等首建置 ready 后由本方法补
+        add——两个路径恰好一次，且都发生在同一把键锁内。
         """
 
         def _add_all(idx: BM25Index, items: list[StoredChunk]) -> None:
             for chunk in items:
                 idx.add(chunk.id, chunk.text)
 
-        # 首建与增量在同一条 per-KB 锁内完成（全库核对五 中-2）：原实现"查
-        # already_kb → ensure → 增量 add"三步无锁，与并发检索的首建交错时新块被
-        # add 两次（df 翻倍）。asyncio.Lock 不可重入——锁内内联 ensure 逻辑。
-        async with self._index_lock(kb):
-            already_kb = kb in self._indexed
-            index = self._kb_index(kb)
-            if not already_kb:
-                chunks = await _to_thread(self.store.all_chunks, kb)
-
-                def _build(idx: BM25Index = index, rows: list[StoredChunk] = chunks) -> None:
-                    for chunk in rows:
-                        idx.add(chunk.id, chunk.text)
-
-                await _to_thread(_build)
-                self._indexed.add(kb)
-            else:
-                await _to_thread(_add_all, index, stored)
-        # 全库合并视图的增量维护必须在全库锁**内**判断（全库核对六 中-16）：判断在
-        # 锁外时，若 _ensure_all_index 正在首建（已读完 store 快照、仍在 _build_all），
-        # 本判断为 False → 新块不入全库索引；首建完成后 _all_indexed=True，新块永久
-        # 缺席（实测 store 31 块 / 全库索引 30，跨库检索命中不到新文档且不自愈）。
-        # 锁内等待首建完成后判断即为 True，新块正常增量加入。
-        async with self._index_lock(self._ALL_INDEX_KEY):
-            if self._all_indexed and self._all_index is not None:
-                await _to_thread(_add_all, self._all_index, stored)
+        for key in [item for item in self._bm25_by_key if self._index_covers(item, tenant, kb)]:
+            async with self._index_lock(key):
+                if key not in self._bm25_ready:
+                    continue
+                await _to_thread(_add_all, self._bm25_by_key[key], stored)
 
     # ───────────────────────── ingestion ─────────────────────────
+    @staticmethod
+    def _validate_kb(kb: str) -> None:
+        """kb 名与租户同规（短 slug）：它是存储过滤键与索引键的组成部分，坏值早失败。"""
+        if not TENANT_RE.fullmatch(kb):
+            raise InvalidInputError(f"invalid knowledge base name: {kb!r} (allowed: [A-Za-z0-9_.-]{{1,64}})")
+
     async def ingest_text(
         self,
         text: str,
@@ -180,6 +182,8 @@ class KnowledgeService:
         page_map: list[tuple[int, int, int]] | None = None,
     ) -> Document:
         self._require_write(principal)
+        scope = kb_scope(principal)  # 写入恒落发起者自己的租户（admin 也不例外）
+        self._validate_kb(kb)
         if not text or not text.strip():
             raise RetrievalError("cannot ingest empty text")
         title = title.strip() if title else ""
@@ -216,6 +220,7 @@ class KnowledgeService:
                 embedding=vectors[i],
                 page=c.get("page"),
                 heading=c.get("heading", ""),
+                tenant=scope.tenant,
             )
             for i, c in enumerate(chunks)
         ]
@@ -226,10 +231,11 @@ class KnowledgeService:
             source=source,
             chunk_count=len(stored),
             metadata=metadata or {},
+            tenant=scope.tenant,
         )
         await _to_thread(self.store.add_document, document)
         await _to_thread(self.store.add_chunks, stored)
-        await self._index_new_chunks(kb, stored)
+        await self._index_add_chunks(scope.tenant, kb, stored)
         if self.metrics is not None:
             self.metrics.incr("kb_documents_total", {"kb": kb, "event": "ingested"})
         return document
@@ -246,6 +252,8 @@ class KnowledgeService:
         replace_existing: bool = True,
     ) -> Document:
         self._require_write(principal)
+        scope = kb_scope(principal)
+        self._validate_kb(kb)
         path = Path(path)
         text, page_map = await _to_thread(parse_file, path, self.ocr)
         if not text.strip():
@@ -271,6 +279,7 @@ class KnowledgeService:
                 embedding=vectors[i],
                 page=c.get("page"),
                 heading=c.get("heading", ""),
+                tenant=scope.tenant,
             )
             for i, c in enumerate(chunks)
         ]
@@ -281,10 +290,11 @@ class KnowledgeService:
             source=str(path),
             chunk_count=len(stored),
             metadata={"filename": path.name},
+            tenant=scope.tenant,
         )
         await _to_thread(self.store.add_document, document)
         await _to_thread(self.store.add_chunks, stored)
-        await self._index_new_chunks(kb, stored)
+        await self._index_add_chunks(scope.tenant, kb, stored)
         return document
 
     async def ingest_bytes(
@@ -315,15 +325,20 @@ class KnowledgeService:
 
     async def delete_document(self, document_id: str, *, principal: Principal | None = None) -> bool:
         self._require_write(principal)
-        document = await _to_thread(self.store.get_document, document_id)
+        scope = kb_scope(principal)
+        # 跨租户的文档 id 一律视为不存在（fail-closed，与会话属主 404 同口径）
+        document = await _to_thread(self.store.get_document, document_id, scope=scope)
         if document is None:
             return False
-        await _to_thread(self.store.delete_document, document_id)
-        # 从每 KB 索引与全库合并视图中同步移除（列表原样，避免跨索引陈旧命中）
-        for target in (self._index_by_kb.get(document.kb), self._all_index if self._all_indexed else None):
-            if target is not None:
-                for chunk_id in [cid for cid in target.ids() if cid.startswith(f"{document_id}:")]:
-                    target.remove(chunk_id)
+        await _to_thread(self.store.delete_document, document_id, scope=scope)
+        # 从所有覆盖 (tenant, kb) 的已建索引中同步移除（列表原样，避免跨索引陈旧命中）
+        for key in [item for item in self._bm25_by_key if self._index_covers(item, document.tenant, document.kb)]:
+            async with self._index_lock(key):
+                index = self._bm25_by_key.get(key)
+                if index is None:
+                    continue
+                for chunk_id in [cid for cid in index.ids() if cid.startswith(f"{document_id}:")]:
+                    index.remove(chunk_id)
         if self.metrics is not None:
             self.metrics.incr("kb_documents_total", {"kb": document.kb, "event": "deleted"})
         return True
@@ -332,10 +347,11 @@ class KnowledgeService:
         """同知识库同标题的旧文档视为同一份内容的更新版本：入库前删除。
 
         避免重复入库污染知识库（同 title = 同一份文档的更新版本）；
-        replace_existing=False 可恢复旧行为（追加为新文档）。
+        replace_existing=False 可恢复旧行为（追加为新文档）。列表按发起者
+        作用域过滤——同标题去重只发生在同一租户的同一知识库内。
         """
         removed = 0
-        for document in await self.list_documents(kb):
+        for document in await self.list_documents(kb, principal=principal):
             if document.title == title and await self.delete_document(document.id, principal=principal):
                 removed += 1
         if removed and self.metrics is not None:
@@ -351,18 +367,28 @@ class KnowledgeService:
         top_k: int = 5,
         kb: str | None = None,
         rerank: bool | None = None,
+        kbs: list[str] | None = None,
     ) -> list[RetrievedChunk]:
+        """混合检索。``kbs`` 为平台注入的代理绑定（模型只能在其中收窄）；
+        ``kb`` 为调用方指定的进一步收窄，不在绑定内即拒绝。"""
         self._require_read(principal)
+        scope = kb_scope(principal, kbs=kbs)
+        if kb is not None:
+            self._validate_kb(kb)
+            if scope.kbs and kb not in scope.kbs:
+                # 绑定之外的知识库按无权限处理——不是"检索为空"（那会泄露其存在性）
+                raise PermissionDeniedError(f"knowledge base '{kb}' is not bound to this principal's scope")
         if not query.strip():
             return []
         started = time.perf_counter()
         # 词法腿用与检索范围一致的 BM25 索引（全库核对一 高-8：原实现从不传入，
-        # retriever 落到空索引，BM25+向量融合的词法腿恒为空）
-        bm25_index = await self._ensure_index(kb) if kb else await self._ensure_all_index()
-        kbs = [kb] if kb else await self._all_kbs()
+        # retriever 落到空索引，BM25+向量融合的词法腿恒为空）；索引按 (作用域, kb)
+        # 分键——租户 A 的编号型查询命中不了租户 B 同名知识库的词法索引
+        bm25_index = await self._ensure_scope_index(scope, kb)
+        names = [kb] if kb else await self._candidate_kbs(scope)
         chunks: list[StoredChunk] = []
-        for name in kbs:
-            chunks.extend(await _to_thread(self.store.all_chunks, name))
+        for name in names:
+            chunks.extend(await _to_thread(self.store.all_chunks, name, scope=scope))
         if not chunks:
             return []
         # 规则路由先判：编号型查询只走词法腿（BM25 精确命中不被两腿都在场的
@@ -393,7 +419,10 @@ class KnowledgeService:
         limit = min(top_k, self._rerank_top_n) if (will_rerank and self._rerank_top_n) else top_k
         results = ranked[:limit]
         if self.metrics is not None:
-            self.metrics.observe("retrieval_latency_seconds", {"kb": kb or "all"}, time.perf_counter() - started)
+            tenant_label = "all" if scope.all_tenants else scope.tenant or "default"
+            self.metrics.observe(
+                "retrieval_latency_seconds", {"kb": kb or "all", "tenant": tenant_label}, time.perf_counter() - started
+            )
         return results
 
     def _apply_min_score(self, chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
@@ -415,12 +444,6 @@ class KnowledgeService:
             return hits
         return await self.reranker.rerank(query, hits)
 
-    async def _all_kbs(self) -> list[str]:
-        def _kbs() -> list[str]:
-            return sorted({doc.kb for doc in self.store.list_documents()})
-
-        return await _to_thread(_kbs)
-
     # ───────────────────────── admin ─────────────────────────
     async def reembed_mismatched(
         self,
@@ -433,10 +456,20 @@ class KnowledgeService:
 
         切换 embedding 模型后旧向量维度不匹配（检索时会按维度过滤、静默降级
         BM25），本方法用块内已存的文本原地重算向量——分块结构与 BM25 索引
-        保持不变，源文档无需重新解析。
+        保持不变，源文档无需重新解析。SQLite 路径按发起者作用域过滤；Qdrant
+        共享集合的重建物理上影响全部租户，仅 admin（``*``）可执行——维护路径
+        不扩权。
         """
         self._require_write(principal)
-        dims = await _to_thread(self.store.dim_histogram, kb)
+        scope = kb_scope(principal)
+        # Qdrant 类存储的维度重建删除并重建共享集合，物理上影响全部租户——操作本身
+        # 仅 admin（无论当前是否存在失配块）；SQLite 路径按发起者作用域过滤
+        if hasattr(self.store, "recreate_collection_for_dim") and not scope.all_tenants:
+            raise PermissionDeniedError(
+                "Qdrant 类存储的维度重建删除并重建共享集合，物理上影响全部租户——"
+                "请以 admin（* 通配权限）执行 kb-reembed"
+            )
+        dims = await _to_thread(self.store.dim_histogram, kb, scope=scope)
         probe = (await self.embedder.embed(["dimension probe"]))[0]
         current_dim = int(probe.shape[0])
         mismatched_bytes = sum(count for dim, count in dims.items() if dim != 0 and dim != current_dim)
@@ -445,13 +478,13 @@ class KnowledgeService:
             "dim_histogram": dims,
             "mismatched": mismatched_bytes,
             "re_embedded": 0,
-            "kbs": sorted(await self._all_kbs()) if kb is None else [kb],
+            "kbs": sorted(await self._candidate_kbs(scope)) if kb is None else [kb],
         }
         if mismatched_bytes == 0:
             return report
         chunks: list[StoredChunk] = []
         for name in report["kbs"]:
-            for chunk in await _to_thread(self.store.all_chunks, name):
+            for chunk in await _to_thread(self.store.all_chunks, name, scope=scope):
                 emb = chunk.embedding
                 if emb is not None and int(emb.shape[0]) != current_dim:
                     chunks.append(chunk)
@@ -459,12 +492,12 @@ class KnowledgeService:
             # Qdrant 类存储：集合维度固定且**全库共享一个集合**——recreate 删的是
             # 整个集合，物理上影响所有 KB（全库核对二 高-7：原实现只回填选中 KB 的
             # 失配块，未选中 KB 的向量连同选中 KB 的已匹配块一起被静默清空，检索
-            # 只剩 BM25 腿）。因此重建分支不受 kb 过滤限制：取全库全部块（必须在
+            # 只剩 BM25 腿）。因此重建分支不受 kb 过滤限制：取全部块（必须在
             # recreate 之前——重建后旧点已不可读），凡维度不匹配当前模型的块一律
             # 重嵌，否则旧维度向量写入新集合直接失败。
             all_chunks: list[StoredChunk] = []
-            for name in await self._all_kbs():
-                all_chunks.extend(await _to_thread(self.store.all_chunks, name))
+            for name in await self._candidate_kbs(scope):
+                all_chunks.extend(await _to_thread(self.store.all_chunks, name, scope=scope))
             to_embed = [c for c in all_chunks if c.embedding is None or int(c.embedding.shape[0]) != current_dim]
             # recreate 删/建集合在远程模式是阻塞 HTTP（QdrantClient timeout=10s）——
             # 原实现直跑在事件循环上，重嵌入期间阻塞整个服务（全库核对四 低-25）
@@ -484,7 +517,7 @@ class KnowledgeService:
             batch = chunks[start : start + batch_size]
             vectors = await self.embedder.embed([chunk.text for chunk in batch])
             for chunk, vector in zip(batch, vectors, strict=False):
-                await _to_thread(self.store.update_embedding, chunk.id, vector)
+                await _to_thread(self.store.update_embedding, chunk.id, vector, scope=scope)
             report["re_embedded"] += len(batch)
         if self.metrics is not None:
             self.metrics.incr("kb_reembed_total", {"dim": current_dim}, report["re_embedded"])
@@ -497,11 +530,18 @@ class KnowledgeService:
         if callable(close):
             await _to_thread(close)
 
-    async def list_documents(self, kb: str | None = None) -> list[Document]:
-        return await _to_thread(self.store.list_documents, kb)
+    async def list_documents(self, kb: str | None = None, *, principal: Principal | None = None) -> list[Document]:
+        """文档元数据按发起者作用域过滤（非 admin 只见本租户）。"""
+        scope = kb_scope(principal)
+        if kb is not None:
+            self._validate_kb(kb)
+            if scope.kbs and kb not in scope.kbs:
+                raise PermissionDeniedError(f"knowledge base '{kb}' is not bound to this principal's scope")
+        return await _to_thread(self.store.list_documents, kb, scope=scope)
 
-    async def stats(self, kb: str | None = None) -> dict[str, Any]:
-        return await _to_thread(self.store.stats, kb)
+    async def stats(self, kb: str | None = None, *, principal: Principal | None = None) -> dict[str, Any]:
+        scope = kb_scope(principal)
+        return await _to_thread(self.store.stats, kb, scope=scope)
 
     @staticmethod
     def _require_read(principal: Principal | None) -> None:

@@ -255,11 +255,14 @@ async def test_concurrent_first_index_build_keeps_df_exact(settings, tmp_path):
     await asyncio.gather(*(racing.search("退货 运费", kb="default") for _ in range(3)))
     reference = KnowledgeService(VectorStore(path), FakeEmbedder())
     await reference.search("退货 运费", kb="default")
-    race_df = racing._index_by_kb["default"]._df
-    good_df = reference._index_by_kb["default"]._df
+    from myagent.security.permissions import kb_scope
+
+    default_key = racing._index_key(kb_scope(None), "default")  # (租户, kb) 复合键（多租户隔离）
+    race_df = racing._bm25_by_key[default_key]._df
+    good_df = reference._bm25_by_key[default_key]._df
     assert race_df == good_df, {k: (race_df.get(k), good_df.get(k)) for k in set(race_df) | set(good_df) if race_df.get(k) != good_df.get(k)}
-    assert len(racing._index_by_kb["default"]) == 6
-    assert len(racing._index_by_kb["default"].search("XX3000 退货 运费", top_k=6)) == 6
+    assert len(racing._bm25_by_key[default_key]) == 6
+    assert len(racing._bm25_by_key[default_key].search("XX3000 退货 运费", top_k=6)) == 6
 
 
 def test_bm25_add_is_idempotent_per_chunk_id():

@@ -27,8 +27,8 @@ import numpy as np
 from ..security.permissions import KbScope
 
 
-def _to_thread(fn: Any, *args: Any) -> Any:
-    return asyncio.to_thread(fn, *args)
+def _to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    return asyncio.to_thread(fn, *args, **kwargs)
 
 
 def _tenant_clause(scope: KbScope | None, column: str = "tenant") -> tuple[str, tuple]:

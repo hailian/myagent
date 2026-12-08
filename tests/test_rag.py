@@ -521,7 +521,10 @@ async def test_build_knowledge_applies_retrieval_settings(tmp_path: Path, monkey
     assert kb.retriever.vector_weight == 0.7 and kb.retriever.lexical_weight == 0.3
     assert kb.retriever.candidate_k == 12
     assert kb._bm25_params == {"k1": 1.2, "b": 0.6}
-    assert kb._kb_index("fresh").k1 == 1.2 and kb._kb_index("fresh").b == 0.6
+    from myagent.security.permissions import kb_scope
+
+    fresh_key = kb._index_key(kb_scope(None), "fresh")
+    assert kb._index_for_key(fresh_key).k1 == 1.2 and kb._index_for_key(fresh_key).b == 0.6
 
 
 async def test_build_knowledge_defaults_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1174,7 +1177,11 @@ async def test_qdrant_reembed_refills_all_kbs(tmp_path):
     kb2_texts = {c.id: c.text for c in await _chunks(old_kb, "kb2")}
     # 换嵌入模型（128→64）：所有块维度失配，只对 kb1 发起 reembed
     new_kb = KnowledgeService(store, FakeEmbedder(64))
-    report = await new_kb.reembed_mismatched(kb="kb1")
+    # Qdrant 共享集合的维度重建物理上影响全部租户——仅 admin 可执行（多租户隔离）
+    report = await new_kb.reembed_mismatched(kb="kb1", principal=Principal.admin("qa"))
+    editor = Principal.from_roles("qa", ["editor"])
+    with pytest.raises(PermissionDeniedError):
+        await new_kb.reembed_mismatched(kb="kb1", principal=editor)
     assert report["re_embedded"] >= len(kb1_ids), "kb1 的失配块必须重嵌"
     # 关键断言：未选中的 kb2 块与向量必须完整存活（新维度）
     kb2_after = await _chunks(new_kb, "kb2")

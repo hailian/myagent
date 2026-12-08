@@ -412,8 +412,8 @@ async def test_all_index_incremental_add_during_first_build(tmp_path):
         read_done: object = None
         loop: object = None
 
-        def all_chunks(self, kb=None):
-            rows = super().all_chunks(kb)
+        def all_chunks(self, kb=None, *, scope=None):  # noqa: ANN001 - 与 VectorStore 同签名（作用域过滤）
+            rows = super().all_chunks(kb, scope=scope)
             if self.read_done is not None and not self.read_done.is_set():
                 self.loop.call_soon_threadsafe(self.read_done.set)
             return rows
@@ -424,7 +424,10 @@ async def test_all_index_incremental_add_during_first_build(tmp_path):
     await svc.ingest_text(base, title="base", kb="a")
     n_before = len(store.all_chunks("a"))
 
-    svc._all_index = SlowIndex()
+    from myagent.security.permissions import kb_scope
+
+    all_key = svc._index_key(kb_scope(None), None)
+    svc._bm25_by_key[all_key] = SlowIndex()
     ev = asyncio.Event()
     store.read_done = ev
     store.loop = asyncio.get_running_loop()
@@ -434,7 +437,7 @@ async def test_all_index_incremental_add_during_first_build(tmp_path):
     await asyncio.wait_for(task_b, 30)
 
     assert len(store.all_chunks("a")) == n_before + 1
-    assert svc._all_index.search("Zebra777"), "并发入库的文档必须进入全库索引（修复前全库索引缺新块且不自愈）"
+    assert svc._bm25_by_key[all_key].search("Zebra777"), "并发入库的文档必须进入全库索引（修复前全库索引缺新块且不自愈）"
     hits = await svc.search("Zebra777", kb=None)
     assert hits and any(h.title == "new" for h in hits)
 
