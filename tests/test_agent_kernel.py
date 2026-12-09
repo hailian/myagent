@@ -1195,3 +1195,35 @@ async def test_empty_recall_emits_retrieval_event(settings):
     retrieval = [e for e in run.events if e.type == EventType.RETRIEVAL.value]
     assert len(retrieval) == 1
     assert retrieval[0].data == {"query": "那二线城市呢", "hits": 0, "rewrite": {"requested": ["condense"], "available": False}}
+
+
+class _FailingRewriteKB:
+    """改写器已装配但执行失败：事件必须标 failed，不能谎报"未装配"。"""
+
+    rewriter = object()
+
+    async def search_with_rewrite(  # noqa: ANN202
+        self, query: str, *, history=None, options=None, principal=None, top_k: int = 5, kb=None, kbs=None
+    ):
+        raise RuntimeError("rewrite boom")
+
+
+async def test_assembled_rewrite_failure_is_not_annotated_as_unavailable(settings):
+    """已装配改写器但规划/检索抛错：rewrite 载荷带 failed/reason，available=False 只留给未装配。"""
+    from myagent.core.agents.spec import AgentSpec
+
+    settings.retrieval.rewrite.condense = True
+    runner, _ = make_kernel(
+        [turn(content="没关系，不查知识库也能回答。")],
+        settings,
+        specs=[AgentSpec(name="kb", mode="react", use_knowledge=True, max_steps=3)],
+        knowledge=_FailingRewriteKB(),
+    )
+    session = await runner.create_session("alice", "kb")
+    run = await runner.start_run(session.id, "那二线城市呢", wait=True)
+    retrieval = [e for e in run.events if e.type == EventType.RETRIEVAL.value]
+    assert len(retrieval) == 1
+    data = retrieval[0].data
+    assert data["error"] == {"failed": True, "reason": "RuntimeError"}
+    assert data["rewrite"] == {"requested": ["condense"], "failed": True, "reason": "RuntimeError"}
+    assert "available" not in data["rewrite"], "装配了却失败 ≠ 未装配"

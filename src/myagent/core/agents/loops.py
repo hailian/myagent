@@ -328,6 +328,24 @@ class BaseLoop:
                 options[key] = bool(override[key])
         return options
 
+    @staticmethod
+    def _rewrite_trace_without_plan(
+        options: dict[str, bool], *, rewriter: Any, error: BaseException | None
+    ) -> dict[str, Any]:
+        """无 plan 时的 rewrite 载荷：区分"未装配"与"装配了但执行失败"。
+
+        原先只要 plan 缺失就标 available=False——改写器明明装配了、只是规划/检索
+        抛错（预算打穿、embedder 故障）也谎报"不可用"，消融会把故障误读成离线
+        部署。故障原因已由事件的 error.failed/reason 承载，这里同源标注。
+        """
+        data: dict[str, Any] = {"requested": [key for key, on in options.items() if on]}
+        if rewriter is None:
+            data["available"] = False
+        else:
+            data["failed"] = True
+            data["reason"] = error.__class__.__name__ if error is not None else "unknown"
+        return data
+
     async def knowledge_block(
         self, query: str, ctx: Any, *, history: list[Message] | None = None
     ) -> tuple[str, list[dict[str, Any]]]:
@@ -381,8 +399,7 @@ class BaseLoop:
             if plan is not None:
                 events_data["rewrite"] = plan.trace()
             elif rewrite_requested:
-                # 请求了改写但服务未装配改写器（离线演示/未配模型）：如实标注而不是静默忽略
-                events_data["rewrite"] = {"requested": [key for key, on in options.items() if on], "available": False}
+                events_data["rewrite"] = self._rewrite_trace_without_plan(options, rewriter=rewriter, error=search_error)
             await self.events.emit(EventType.RETRIEVAL, events_data)
             return block, []
         # 登记进 run 级证据台账再渲染：与 knowledge_search / web_search 共用一套编号
@@ -399,8 +416,7 @@ class BaseLoop:
         if plan is not None:
             event_data["rewrite"] = plan.trace()
         elif rewrite_requested:
-            # 请求了改写但服务未装配改写器（离线演示/未配模型）：如实标注而不是静默忽略
-            event_data["rewrite"] = {"requested": [key for key, on in options.items() if on], "available": False}
+            event_data["rewrite"] = self._rewrite_trace_without_plan(options, rewriter=rewriter, error=search_error)
         await self.events.emit(EventType.RETRIEVAL, event_data)
         return "\n\n".join(lines), citations
 
