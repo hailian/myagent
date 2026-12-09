@@ -46,6 +46,10 @@ _QUESTION_RE = re.compile(r"[？?]\s*$")
 _QUESTION_HINT_RE = re.compile(r"(?:吗|呢|么)$")
 _QUESTION_STARTERS = ("您想", "你想", "要不要", "能不能", "可不可以", "如何", "怎么", "什么", "哪里", "哪个", "为什么")
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
+# 元小节标题（提示自带的收尾小节，不是知识结论）：「相关追问建议：」没有检索依据，
+# 却因不以问号收尾而漏过问句过滤——词法忠实度会被系统性扣一分（kb_multiturn 评测
+# 实测：mt-followup-deadline 拆出 5 条结论，标题占了 1 条无支撑 → faithfulness 0.8）
+_META_HEADER_RE = re.compile(r"^(?:相关)?追问建议(?:[：:]|\s*$)")
 _SOURCES_LINE_RE = re.compile(r"^\s{0,6}(来源|参考|依据|Sources?|References?)\s*[：:]")
 _BULLET_RE = re.compile(r"^\s{0,6}([-*+]|\d{1,2}[.、)])\s+")
 
@@ -196,6 +200,8 @@ def split_claims(text: str, *, max_claims: int = 40) -> list[Claim]:
                 continue
             cleaned = _NOISE_RE.sub("", stripped).strip()
             cleaned = re.sub(r"\s+", " ", cleaned)
+            if _META_HEADER_RE.match(re.sub(r"[*_`~]", "", cleaned)):
+                continue  # 元小节标题（追问建议等）不是结论
             is_question = bool(_QUESTION_RE.search(cleaned) or _QUESTION_HINT_RE.search(cleaned)) or cleaned.startswith(
                 _QUESTION_STARTERS
             )

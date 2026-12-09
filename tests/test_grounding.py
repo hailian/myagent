@@ -79,6 +79,22 @@ def test_split_claims_filters_noise():
     assert not any("code" in t for t in texts), "代码块不产出结论"
 
 
+def test_split_claims_drops_meta_header():
+    """元小节标题「相关追问建议：」不是知识结论——词法忠实度不被它扣分。"""
+    answer = (
+        "原则上不予受理；但确有正当理由逾期的，须经部门负责人特批后方可报销 [1]。\n"
+        "\n相关追问建议：\n"
+        "1. 特批需要提交哪些材料或走什么流程？\n"
+        "2. “正当理由”一般包括哪些情形？\n"
+        "\n**相关追问建议：**\n"
+        "- 一线城市和其他城市的限额分别是多少？\n"
+    )
+    claims = split_claims(answer)
+    texts = [claim.text for claim in claims]
+    assert not any("相关追问建议" in t for t in texts), "元小节标题（含 markdown 粗体变体）不算结论"
+    assert any("特批后方可报销" in t for t in texts)
+
+
 def test_check_grounding_exact_copy_grounded():
     pool = _pool_with_policy()
     result = check_grounding("根据资料，签收之日起 7 天内可无理由退货 [1]。", pool, level="strict", query="退货政策")
