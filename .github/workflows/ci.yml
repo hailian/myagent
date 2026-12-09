@@ -31,7 +31,10 @@ jobs:
       # 覆盖率门禁在 CI 真正执行（全库核对五 低-8）：原作业只跑 make test-offline
       # ——作业名叫 "Offline tests + coverage" 却没有 --cov，pyproject 的
       # fail_under=78 从未在 CI 生效。coverage 目标自带 MYAGENT_TEST_NET_BLOCK=1。
-      - run: make coverage
+      # Makefile 的 PYTHON 默认指向 .venv/bin/python（本地 make install 的产物），
+      # 但本作业用 pip install -e 装到 setup-python 的系统解释器、从未建 .venv——
+      # 显式覆盖 PYTHON=python，否则报 ".venv/bin/python: not found"。
+      - run: make coverage PYTHON=python
 
   web:
     name: Web console build
