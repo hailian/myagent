@@ -971,6 +971,18 @@ def test_prompt_assets_hot_reload(tmp_path: Path):
     assert "你是企业智能客服" in registry.get("customer_service").system_prompt
 
 
+def test_kb_qa_persona_forbids_citations_on_abstain():
+    """「知识库不含所需信息时不标 [n]」必须同时在内置 persona 与随包 agents.yaml 里：
+    资产整体覆盖内置默认，缺任何一处，弃答加引用标记的行为就随部署形态改变
+    （kb_multiturn 评测实测：mt-out-of-kb 弃答却标 [1]，must_abstain 失败）。"""
+    from myagent.core.agents.spec import PERSONAS
+    from myagent.utils import resolve_asset
+
+    shipped = build_registry(assets_path=resolve_asset("prompts/agents.yaml")).get("kb_qa").system_prompt
+    for prompt in (PERSONAS["kb_qa"], shipped):
+        assert "不要添加 [n] 标记" in prompt
+
+
 def test_customer_service_persona_refuses_on_item_mismatch():
     """「商品不一致 → 拒绝并让用户选择正确商品」必须同时在内置 persona 与随包 agents.yaml 里：
     资产会整体覆盖内置默认，缺任何一处，行为就随部署形态（有无资产文件）改变（live-approval-259 复盘）。"""
