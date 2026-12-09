@@ -137,6 +137,13 @@ def _cv2_available() -> bool:
     return importlib.util.find_spec("cv2") is not None
 
 
+def _qdrant_available() -> bool:
+    """qdrant-client 属 qdrant extra：缺依赖时 Qdrant 单测必须跳过而不是 ImportError。"""
+    import importlib.util
+
+    return importlib.util.find_spec("qdrant_client") is not None
+
+
 def _make_scanned_pdf(tmp_path: Path, pages: list[str]) -> Path:
     """构造"扫描版"PDF：每页是一张文字位图，没有文本层（OCR 测试素材）。"""
     import matplotlib
@@ -1091,6 +1098,7 @@ async def test_ingest_text_threads_page_map(kb: KnowledgeService):
     assert 1 in pages and 2 in pages, f"两页都应被映射（修复前恒 None）：{pages}"
 
 
+@pytest.mark.skipif(not _cv2_available(), reason="未安装 OpenCV（ocr extra）")
 def test_ocr_download_atomic_and_hash_pinned(tmp_path, monkeypatch):
     """OCR 权重下载原子落盘 + TOFU 哈希固定（全库核对一 中-17）。
 
@@ -1122,6 +1130,7 @@ def test_ocr_download_atomic_and_hash_pinned(tmp_path, monkeypatch):
         instance._ensure_file("det_inference.onnx")
 
 
+@pytest.mark.skipif(not _qdrant_available(), reason="未安装 qdrant-client（qdrant extra）")
 async def test_qdrant_store_auto_dim_pagination_and_migration(tmp_path):
     """Qdrant 后端三处修正（全库核对一 中-19）：维度随首块自动确定（不再硬编码 512）、
     scroll 分页不再静默截断、换维度迁移后 kb-reembed 可整批回填。"""
@@ -1157,6 +1166,7 @@ async def test_qdrant_store_auto_dim_pagination_and_migration(tmp_path):
     gc.collect()
 
 
+@pytest.mark.skipif(not _qdrant_available(), reason="未安装 qdrant-client（qdrant extra）")
 async def test_qdrant_reembed_refills_all_kbs(tmp_path):
     """全库核对二 高-7：Qdrant 集合全库共享且维度强制——reembed 重建集合后必须用
     全库全部块回填、所有维度不匹配块一律重嵌（不受 kb 过滤限制）。原实现只回填
@@ -1294,6 +1304,7 @@ def test_knowledge_db_uses_wal(tmp_path):
     store.close()
 
 
+@pytest.mark.skipif(not _qdrant_available(), reason="未安装 qdrant-client（qdrant extra）")
 def test_qdrant_dim_mismatch_actionable_error(tmp_path):
     """全库核对二 低-32：Qdrant 集合维度固定——换嵌入模型后新入库抛**可操作领域
     错误**（指路 kb-reembed），不再透出裸 ValueError。"""

@@ -800,6 +800,14 @@ def test_corrupt_docx_raises_retrieval_error(tmp_path):
         parse_bytes(b"this is not a zip archive", "report.docx")
 
 
+def _cv2_available() -> bool:
+    """OpenCV 属 ocr extra：缺依赖时跳过而不是 ImportError（审计 P1-8）。"""
+    import importlib.util
+
+    return importlib.util.find_spec("cv2") is not None
+
+
+@pytest.mark.skipif(not _cv2_available(), reason="未安装 OpenCV（ocr extra）")
 def test_ctc_decode_skips_out_of_range_indices():
     """低-26：rec.onnx 与字典不配套时 argmax 可命中 len(table)——裸 IndexError
     会让整页/整个 PDF 入库崩溃。现跳过越界时间步。"""

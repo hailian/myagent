@@ -190,7 +190,10 @@ def _otel_sdk_available() -> bool:
     """otel 为可选依赖：未安装时跳过导出链路测试而不是 ImportError（审计 P1-8）。"""
     import importlib.util
 
-    return importlib.util.find_spec("opentelemetry.sdk") is not None
+    try:
+        return importlib.util.find_spec("opentelemetry.sdk") is not None
+    except ImportError:  # opentelemetry 父包完全缺失时 find_spec 会抛
+        return False
 
 
 @pytest.mark.skipif(not _otel_sdk_available(), reason="未安装 opentelemetry-sdk（otel extra）")

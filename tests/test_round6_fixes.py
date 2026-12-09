@@ -268,6 +268,14 @@ async def test_delete_session_during_approval_execution(settings):
 # ───────────────────────── 中-2：OCR 权重缺失的按需下载不再自我死锁 ─────────────────────────
 
 
+def _cv2_available() -> bool:
+    """OpenCV 属 ocr extra：缺依赖时跳过而不是 ImportError（审计 P1-8）。"""
+    import importlib.util
+
+    return importlib.util.find_spec("cv2") is not None
+
+
+@pytest.mark.skipif(not _cv2_available(), reason="未安装 OpenCV（ocr extra）")
 def test_ocr_ensure_loaded_download_path_does_not_deadlock(tmp_path, monkeypatch):
     """中-2：_ensure_loaded 持锁调用 _ensure_file 下载分支（再次取锁）——不可重入锁
     在权重缺失的主路径上自我等待。修复后工作线程必须在超时内收场（报模型文件
@@ -337,6 +345,7 @@ def _qdrant_available() -> bool:
     return True
 
 
+@pytest.mark.skipif(not _qdrant_available(), reason="未安装 qdrant-client（qdrant extra）")
 async def test_qdrant_fresh_deployment_reads_empty_not_500(tmp_path):
     """中-15：chunks 集合尚未创建的全新部署，读路径按空库处理而不是裸 ValueError。"""
     from myagent.rag.qdrant_store import QdrantVectorStore
@@ -1007,6 +1016,7 @@ def test_sandbox_jail_dir_cleaned_up(tmp_path):
 # ───────────────────────── 低：OCR 加载失败不残留半初始化坏态 ─────────────────────────
 
 
+@pytest.mark.skipif(not _cv2_available(), reason="未安装 OpenCV（ocr extra）")
 def test_ocr_failed_load_resets_partial_state(tmp_path, monkeypatch):
     """低项：rec.onnx 损坏后 _det 已置、_rec/_table 为 None——下次调用跳过加载直接
     AttributeError 直到重启。修复后整体回滚、第二次调用重新尝试并大声失败。"""
@@ -1443,6 +1453,18 @@ async def test_usage_last_frame_wins_in_accumulator():
     assert acc.usage.output_tokens == 3, "累计型兼容层的最后一份 usage 才是全量"
 
 
+def _otel_sdk_available() -> bool:
+    """otel 为可选依赖：未装 SDK 时 not available 走外层 except、无 otlp 告警，
+    该用例的"缺 exporter"场景无法模拟——跳过而不是误报（审计 P1-8）。"""
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec("opentelemetry.sdk") is not None
+    except ImportError:  # opentelemetry 父包完全缺失时 find_spec 会抛
+        return False
+
+
+@pytest.mark.skipif(not _otel_sdk_available(), reason="未安装 opentelemetry-sdk（otel extra）")
 def test_otel_bridge_without_exporter_stays_unavailable(caplog):
     """低项：配置 otlp_endpoint 但未装 OTLP exporter——不再 available=True 静默丢 span。"""
     import logging
