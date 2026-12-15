@@ -593,16 +593,17 @@ async def test_double_approval_executes_dangerous_tool_once(settings):
             break
         await asyncio.sleep(0.02)
     assert run is not None and run.status.value == "completed"
-    refund_results = [
-        e for e in run.events if e.type == "tool.result" and e.data.get("tool") == "process_refund"
-    ]
+    refund_results = [e for e in run.events if e.type == "tool.result" and e.data.get("tool") == "process_refund"]
     assert len(refund_results) == 1, f"危险工具应只执行一次，实际 {len(refund_results)} 次"
 
 
 async def test_parked_cancel_claims_atomically(settings):
     """停车取消原子认领（全库核对一 高-3）：重复取消第二次返回 False；取消后 run 为终态。"""
     runner, llm = make_kernel(
-        [turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]), turn(content="好。")],
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]),
+            turn(content="好。"),
+        ],
         settings,
         specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=3)],
     )
@@ -622,7 +623,10 @@ async def test_parked_cancel_pushes_terminal_event_to_subscribers(settings):
     原 _cancel_parked 的新 emitter 无任何 sink——订阅者只能等 600s 空闲超时才断。
     """
     runner, llm = make_kernel(
-        [turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]), turn(content="好。")],
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]),
+            turn(content="好。"),
+        ],
         settings,
         specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=3)],
     )
@@ -724,7 +728,13 @@ async def test_plan_loop_respects_max_steps_budget(settings):
         ensure_ascii=False,
     )
     runner, llm = make_kernel(
-        [turn(content=plan3), turn(content="步骤1结果。"), turn(content="步骤2结果。"), turn(content="步骤3结果。"), turn(content="汇总。")],
+        [
+            turn(content=plan3),
+            turn(content="步骤1结果。"),
+            turn(content="步骤2结果。"),
+            turn(content="步骤3结果。"),
+            turn(content="汇总。"),
+        ],
         settings,
         specs=[AgentSpec(name="analyst", mode="plan_execute", max_steps=2)],
     )
@@ -770,7 +780,32 @@ async def test_plan_parse_rejects_garbage(settings):
 
     assert PlanExecuteLoop._parse_plan("不是 JSON") == []
     assert PlanExecuteLoop._parse_plan(json.dumps({"steps": []})) == []
-    assert PlanExecuteLoop._parse_plan(json.dumps({"steps": ["只查数"]})) == [{"id": 1, "title": "只查数", "detail": ""}]
+    # depends_on 键默认存在（面试点 #1：空列表 = 无依赖声明，走原顺序路径）
+    assert PlanExecuteLoop._parse_plan(json.dumps({"steps": ["只查数"]})) == [
+        {"id": 1, "title": "只查数", "detail": "", "depends_on": []}
+    ]
+
+
+async def test_plan_parse_accepts_depends_on_declaration(settings):
+    """面试点 #1：计划声明 depends_on 时解析保留依赖（非法引用被过滤而非整计划失败）。"""
+    from myagent.core.agents.loops import PlanExecuteLoop
+
+    plan = PlanExecuteLoop._parse_plan(
+        json.dumps(
+            {
+                "steps": [
+                    {"id": 1, "title": "查数据", "detail": "先取数"},
+                    {"id": 2, "title": "算指标", "detail": "依赖 1", "depends_on": [1]},
+                    {"id": 3, "title": "引用了不存在的依赖", "detail": "弱模型幻觉引用", "depends_on": [99]},
+                    {"id": 4, "title": "总结", "detail": "依赖 99 与 2", "depends_on": [99, 2]},
+                ]
+            }
+        )
+    )
+    assert plan[1]["depends_on"] == [1]
+    assert plan[2]["depends_on"] == []  # 引用 99 不在计划内 → 过滤该依赖
+    assert plan[3]["depends_on"] == [2]  # 99 被过滤，2 保留
+    # 声明了依赖的计划整体进入 DAG 路径（_run_dag 由 run() 分派）
 
 
 # ───────────────────────── supervisor ─────────────────────────
@@ -991,7 +1026,14 @@ def test_customer_service_persona_refuses_on_item_mismatch():
 
     shipped = build_registry(assets_path=resolve_asset("prompts/agents.yaml")).get("customer_service").system_prompt
     for prompt in (PERSONAS["customer_service"], shipped):
-        for marker in ("商品不一致", "不是描述问题", "禁止调用 process_refund", "让用户选择正确商品", "不算确认", "confirmed_item"):
+        for marker in (
+            "商品不一致",
+            "不是描述问题",
+            "禁止调用 process_refund",
+            "让用户选择正确商品",
+            "不算确认",
+            "confirmed_item",
+        ):
             assert marker in prompt, marker
 
 
@@ -1038,7 +1080,10 @@ async def test_approval_resume_keeps_original_principal(settings):
     from myagent.security.permissions import Principal
 
     runner, llm = make_kernel(
-        [turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]), turn(content="好。")],
+        [
+            turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 1.0, "confirmed_item": "耳机"})]),
+            turn(content="好。"),
+        ],
         settings,
         specs=[AgentSpec(name="cs", mode="react", use_memory=False, use_knowledge=False, max_steps=3)],
     )
@@ -1063,7 +1108,9 @@ class _SearchRecordingKB:
     async def search(self, query: str, principal=None, top_k: int = 5, kb=None, kbs=None):  # noqa: ANN001, ANN202
         self.calls.append(query)
         return [
-            SimpleNamespace(document_id="d1", title="条款", source="", page=None, chunk_id="c1", score=0.9, text="一线城市每晚上限 500 元。")
+            SimpleNamespace(
+                document_id="d1", title="条款", source="", page=None, chunk_id="c1", score=0.9, text="一线城市每晚上限 500 元。"
+            )
         ]
 
 
@@ -1091,7 +1138,13 @@ class _RewriteKB:
         return SimpleNamespace(
             hits=[
                 SimpleNamespace(
-                    document_id="d9", title="住宿条款", source="", page=None, chunk_id="c9", score=0.9, text="二线城市每晚上限 350 元。"
+                    document_id="d9",
+                    title="住宿条款",
+                    source="",
+                    page=None,
+                    chunk_id="c9",
+                    score=0.9,
+                    text="二线城市每晚上限 350 元。",
                 )
             ],
             plan=RewritePlan(original=query, standalone="二线城市住宿标准是多少", latency_ms=1.0),
@@ -1239,3 +1292,35 @@ async def test_assembled_rewrite_failure_is_not_annotated_as_unavailable(setting
     assert data["error"] == {"failed": True, "reason": "RuntimeError"}
     assert data["rewrite"] == {"requested": ["condense"], "failed": True, "reason": "RuntimeError"}
     assert "available" not in data["rewrite"], "装配了却失败 ≠ 未装配"
+
+
+async def test_plan_execute_dag_skips_steps_after_dependency_failure(settings):
+    """面试点 #1 DAG 编排：依赖声明的计划走波次调度——上游步骤失败时，
+    依赖它的下游标 skipped（fail-fast 级联，不烧预算重跑），无依赖的兄弟照常完成。"""
+    dag_plan = json.dumps(
+        {
+            "steps": [
+                {"id": 1, "title": "取数（会失败）", "detail": "调用坏工具"},
+                {"id": 2, "title": "依赖取数的分析", "detail": "依赖 1", "depends_on": [1]},
+                {"id": 3, "title": "独立的对比", "detail": "无依赖"},
+            ]
+        },
+        ensure_ascii=False,
+    )
+    runner, llm = make_kernel(
+        [
+            turn(content=dag_plan),  # planner
+            turn(error="数据源不可用"),  # step 1 模型调用异常 → 步骤 failed（级联触发点）
+            turn(content="对比完成：两季度各不相同。"),  # step 3 answer (independent)
+            turn(content="最终：已完成独立对比；取数步骤失败，依赖它的分析被跳过。"),  # synthesize
+        ],
+        settings,
+        specs=[AgentSpec(name="analyst", mode="plan_execute", max_steps=8)],
+    )
+    session = await runner.create_session("alice", "analyst")
+    run = await runner.start_run(session.id, "分析", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    statuses = {p["id"]: p["status"] for p in run.plan}
+    assert statuses[1] == "failed"  # 上游步骤真失败（模型调用异常 → failed 级联触发点）
+    assert statuses[2] == "skipped"  # 依赖失败的上游 → 下游标 skipped，不执行
+    assert statuses[3] == "done"  # 无依赖兄弟照常完成

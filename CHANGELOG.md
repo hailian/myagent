@@ -7,6 +7,14 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#1 PlanExecute depends_on 依赖编排）
+
+> 对照面试十二问补齐的缺口之架构篇（Q1 DAG）。核心问题：PlanExecute 原先是纯顺序线性计划（PLAN_PROMPT 明确"依赖用顺序表达"），无法表达"同层并行、依赖满足才执行"的 DAG 子任务。核心决策：向后兼容优先——未声明 depends_on 的计划走原顺序路径（行为逐字节不变）；声明了依赖的计划走惰性拓扑波次（同层 asyncio.gather 并行，审批停车语义不变）；失败级联 fail-fast（依赖失败步骤的下游标 skipped 不执行，不烧预算重跑）；弱模型幻觉引用不存在的依赖 id 时过滤该依赖而非让整个计划非法。
+
+- **计划解析**：`_parse_plan` 保留 depends_on 声明（默认空列表），非法引用过滤；PLAN_PROMPT 增加 depends_on 使用说明（同层无依赖的步骤并行执行）。
+- **波次调度**：`PlanExecuteLoop._run_dag`——惰性分层（每轮取依赖全部成功完成的步骤成层，避免预分层无法感知运行时失败）；层内并发用步骤级协议镜像缓冲（`_execute_step` 新增 mirror 参数），结束后按声明序合并进会话历史——并发写共享 state.messages 会交错错乱；依赖失败步骤的下游标 skipped；依赖环兜底按原序跑。
+- 回归 3 条（`tests/test_agent_kernel.py`）：garbage 解析断言更新（depends_on 键默认存在）+ depends_on 解析（非法引用过滤）+ DAG 集成（上游 failed → 下游 skipped、无依赖兄弟照常 done）。基线：**708 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#9 chunk 级增量同步）
 
 > 对照面试十二问补齐的缺口之企业 RAG 篇（Q8）。核心问题：文档更新原先是"文档级删旧重插"——同标题更新先删整篇旧文档再全量重分块/重嵌入，改一个错别字也重算全部段落的向量（嵌入是 RAG 最贵的操作），且 chunk id 全变、外部引用失效。核心决策：chunks 表加 `content_hash` 版本列（旧库 ADD COLUMN 迁移，零配置升级），按段落内容哈希 diff——未变段落复用旧向量（只嵌变化段落）、被删段落 prune、文档行原地更新（chunk id 稳定）；旧库无指纹或首入库退回全量嵌入（保守安全）；嵌入失败时旧文档原样保留的保证不变（先算 diff、后动库）。

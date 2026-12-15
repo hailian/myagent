@@ -561,6 +561,11 @@ class PlanExecuteLoop(BaseLoop):
             await self.events.emit(EventType.PLAN_CREATED, {"goal": truncate_text(goal, 200), "steps": plan})
             replanned = False
             index = 0
+        # DAG 分支（面试点 #1）：计划声明 depends_on 时走波次调度（同层并行、
+        # 依赖满足才执行、依赖失败级联跳过）；未声明依赖的计划保持原顺序路径，
+        # 行为与旧实现逐字节一致。
+        if any(step.get("depends_on") for step in plan):
+            return await self._run_dag(state, ctx, budget, plan, goal, progress, pool, subject, handoffs)
         while index < len(plan):
             budget.check()
             # 计划循环的每个步骤消耗步数预算（全库核对一 中-21：原实现从不调用
@@ -644,6 +649,132 @@ class PlanExecuteLoop(BaseLoop):
             final=final, usage=budget.usage, budget=budget, citations=pool.citations(), plan=progress, handoffs=handoffs
         )
 
+    async def _run_dag(
+        self,
+        state: ConversationState,
+        ctx: Any,
+        budget: LoopBudget,
+        plan: list[dict[str, Any]],
+        goal: str,
+        progress: list[dict[str, Any]],
+        pool: Any,
+        subject: str,
+        handoffs: list[dict[str, Any]],
+    ) -> LoopResult:
+        """DAG 波次调度（面试缺口 #1）：依赖声明的计划按拓扑层执行。
+
+        与顺序路径的差别：同层无依赖的步骤并发执行（asyncio.gather，审批停车
+        语义不变——任一步停车即取消兄弟并上抛 ApprovalRequired）；层内全部
+        完成或失败后才推进下一层；某步失败则其下游依赖步骤标 skipped 不再
+        执行（fail-fast 级联，不烧预算重跑）。步骤结果仍按执行序追加进
+        state.messages 与 progress（协议镜像沿用顺序路径口径）。
+        """
+        # 惰性分层：每轮取"依赖全部就绪"的步骤成层执行；依赖已失败的直接标
+        # skipped（fail-fast，下游不烧预算），依赖未就绪的留在 pending 等下一轮。
+        # 预分层无法感知运行时失败——惰性分层在每轮结算后才推进。
+        pending = list(plan)
+        while pending:
+            budget.check()
+            failed = {p["id"] for p in progress if p["status"] == "failed"}
+            done_ok = {p["id"] for p in progress if p["status"] != "failed"}
+            # 就绪 = 依赖全部成功完成（失败/skipped 的依赖不算就绪——那是 blocked）
+            ready = [s for s in pending if all(d in done_ok for d in s.get("depends_on", []))]
+            # 依赖已失败的步骤本轮标 skipped（不再执行）；依赖未就绪的留在 pending
+            blocked = [s for s in pending if s not in ready and any(d in failed for d in s.get("depends_on", []))]
+            for step in blocked:
+                progress.append(
+                    {"id": step["id"], "title": step["title"], "result": "依赖的步骤失败，本步骤跳过", "status": "skipped"}
+                )
+            pending = [s for s in pending if s not in blocked]
+            if not ready:
+                # 依赖环或全部阻塞（引用失效兜底在 _parse_plan 已过滤，理论到这
+                # 不该发生）：剩余按原序当一层跑，行为优于失败
+                ready = pending
+                pending = []
+
+            # 层内并发：每步独立消息缓冲，结束后按声明序合并进会话历史
+            async def _one(step: dict[str, Any]) -> tuple[dict[str, Any], str, list[Message]]:
+                budget.next_step()
+                await self.events.emit(
+                    EventType.STEP_STARTED, {"step": step["id"], "title": step["title"], "mode": "plan_execute"}
+                )
+                mirror: list[Message] = []
+                base = list(state.messages)
+                step_start = len(base)
+                self._save_plan_state(
+                    state,
+                    goal=goal,
+                    plan=plan,
+                    cursor=plan.index(step),
+                    progress=progress,
+                    replanned=False,
+                    step_start=step_start,
+                )
+                prior = "\n".join(p["result"] for p in progress) or "（无）"
+                step_messages = [
+                    *base[-4:],
+                    user_message(
+                        f"当前步骤 [{step['id']}] {step['title']}\n{step.get('detail', '')}\n\n已完成步骤的结果：\n{prior}"
+                    ),
+                ]
+                try:
+                    result = await self._execute_step(step_messages, ctx, budget, state, mirror=mirror)
+                    status = "done"
+                except ApprovalRequired:
+                    # 兄弟任务取消由 gather 的异常传播自然触发——gather 默认在首个
+                    # 异常时取消其余任务，协议镜像随各自缓冲丢弃（与顺序路径一致：
+                    # 停车步骤的结果随审批恢复重放）
+                    raise
+                except (LLMBudgetExceededError, RunCancelled):
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    result = f"步骤失败：{exc.__class__.__name__}: {exc}"
+                    status = "failed"
+                return {"id": step["id"], "title": step["title"], "result": result, "status": status}, result, mirror
+
+            outcomes = await asyncio.gather(*[_one(s) for s in ready], return_exceptions=True)
+            for step, outcome in zip(ready, outcomes, strict=False):
+                if isinstance(outcome, BaseException):
+                    if isinstance(outcome, ApprovalRequired):
+                        raise outcome
+                    result = f"步骤失败：{outcome.__class__.__name__}: {outcome}"
+                    status = "failed"
+                    mirror: list[Message] = []
+                else:
+                    entry, result, mirror = outcome
+                    progress.append(entry)
+                    status = entry["status"]
+                state.messages.extend(mirror)
+                self._save_plan_state(
+                    state,
+                    goal=goal,
+                    plan=plan,
+                    cursor=plan.index(step) + 1,
+                    progress=progress,
+                    replanned=False,
+                    step_start=len(state.messages),
+                )
+                await self.events.emit(
+                    EventType.PLAN_UPDATED,
+                    {
+                        "completed": len(progress),
+                        "total": len(plan),
+                        "last": {
+                            "id": step["id"],
+                            "status": status,
+                            "result": truncate_text(result if isinstance(result, str) else "", 400),
+                        },
+                    },
+                )
+            # 本层步骤已结算，从 pending 移除——否则外层 while 会永远重复取到它们
+            pending = [s for s in pending if s not in ready]
+        if isinstance(state.scratchpad, dict):
+            state.scratchpad.pop("plan_execute", None)
+        final = await self._synthesize(state, ctx, budget, progress, pool.citations(), subject)
+        return LoopResult(
+            final=final, usage=budget.usage, budget=budget, citations=pool.citations(), plan=progress, handoffs=handoffs
+        )
+
     @staticmethod
     def _save_plan_state(
         state: ConversationState,
@@ -714,8 +845,17 @@ class PlanExecuteLoop(BaseLoop):
                     "id": step_id or index,
                     "title": str(step["title"]).strip()[:200],
                     "detail": str(step.get("detail", "")).strip()[:1000],
+                    "depends_on": step.get("depends_on") or [],
                 }
             )
+        # 依赖声明（面试点 #1 DAG 编排）：只保留指向计划内步骤的依赖（弱模型引用
+        # 了不存在的 id 时丢弃该依赖而不是让整个计划非法）
+        valid_ids = {s["id"] for s in parsed}
+        for step in parsed:
+            deps = step.get("depends_on") or []
+            if isinstance(deps, str):  # 弱模型可能给单个 id 而非数组
+                deps = [deps]
+            step["depends_on"] = [d for d in deps if isinstance(d, (int, str)) and int(d) in valid_ids] if deps else []
         return parsed
 
     async def _execute_step(
@@ -726,6 +866,7 @@ class PlanExecuteLoop(BaseLoop):
         state: ConversationState,
         *,
         resumed_protocol: list[Message] | None = None,
+        mirror: list[Message] | None = None,
     ) -> str:
         """A bounded ReAct mini-loop for one plan step.
 
@@ -746,7 +887,9 @@ class PlanExecuteLoop(BaseLoop):
             if not message.tool_calls:
                 return message.content or "(步骤无输出)"
             messages.append(message)
-            state.messages.append(message)  # 协议镜像：停车时随会话持久化（高-5）
+            # 协议镜像（全库核对二 高-5）：默认写会话历史；DAG 并行波次传 mirror
+            # 缓冲，层结束后再合并——并发写共享 state.messages 会交错错乱
+            (mirror if mirror is not None else state.messages).append(message)
             for call in message.tool_calls:
                 await self.events.emit(
                     EventType.TOOL_CALL, {"tool": call.name, "arguments": call.arguments, "tool_call_id": call.id}
@@ -760,7 +903,7 @@ class PlanExecuteLoop(BaseLoop):
                 if pool is not None and result.success:
                     pool.add_support(call.name, result.output)
                 messages.append(tool_msg)
-                state.messages.append(tool_msg)
+                (mirror if mirror is not None else state.messages).append(tool_msg)
                 await self.events.emit(
                     EventType.TOOL_RESULT,
                     {
