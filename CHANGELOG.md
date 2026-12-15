@@ -7,6 +7,13 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#16 离线打包脚本）
+
+> 对照面试十二问补齐的缺口之私有化/SaaS 篇（Q11：私有化打包成离线包，含所有依赖；客户环境差异是最大坑）。核心问题：README 只有"有网机器预下载到 data/models/"的文字指引，无配套打包脚本——镜像导出、权重收集、compose 配置全靠手工。核心决策：脚本化交付——docker build（EXTRAS 可配）→ docker save → 权重收集（有则打包、无则放下载指引占位，体积与许可由部署方决定）→ compose/.env.offline/排查指引随包；排查指引覆盖三大坑（网络不通/GPU 驱动老旧/存储选型），对应用户实际遇到的环境差异。
+
+- **scripts/offline-bundle.sh**（可执行）：镜像构建（INSTALL_EXTRAS 与 compose profile 对齐）→ 镜像导出 → 模型权重收集（fastembed/ppocrv6/reranker，data/models 约定与 embeddings.py/ocr_ppocrv6.py 一致）→ compose + .env.offline（零 Key 离线演示）+ README-offline.md（三大坑排查）→ tar.gz 打包。
+- 回归 5 条（`tests/test_offline_bundle.py` 全部离线）：脚本存在与执行权限、bash 语法、关键步骤齐全（docker build/save/tar/compose/env/指引/权重目录）、EXTRAS 可配、三大坑覆盖。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#15 Helm chart）
 
 > 对照面试十二问补齐的缺口之私有化/SaaS 篇（Q11：Helm Chart values.yaml 控制功能开关，一套代码适配两种环境）。核心问题：Docker + docker-compose 已有（app + 可选 postgres/redis profile），但全仓无 Helm chart——K8s 私有化部署需手写 manifests。配置已全 env 化（MYAGENT_*，嵌套用 __），Helm values 直接映射 Deployment env，改动主要是打包。核心决策：chart 只管应用本体（数据卷 PVC、探针、资源），外部依赖（PG/Redis）由 values 注入连接串而非内置——与 compose 的 profile 语义一致，不重复造数据库组件。
