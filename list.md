@@ -5,6 +5,61 @@
 > 如实声明：本轮未使用并行审查代理，所有条目均由主审亲自读码 + 复现。Docker 相关结论基于本机 Docker 28.1.1 的默认 seccomp 配置（未改 `--security-opt`/`--cap-add`），不同运行时的默认配置可能不同；PostgreSQL 相关条目因 venv 未装 asyncpg **只做读码**。
 > **修复状态（2026-12-02/03）**：以上全部条目（高 1 / 中 10 / 低 11 含死代码）已修复并逐项提交（22 笔：清单 1 笔 + 修复 21 笔，每条标题后附修复 hash）；全部新回归测试先放到修复前源码上复跑确认失败，其中 3 处初版测试在复查中返工（中-1 会话锁内收口即死锁、中-3 UploadFile 桩迁移 FastAPI 子类、中-6 沙箱 1.5s 窗口在旧码上也通过改为放行文件门控）。修复后基线：**505 用例全绿**（21 个测试文件，禁网口径）、ruff 全绿、前端 vitest **84 用例** + eslint + build 全绿、`make coverage` 禁网 **91.4% ≥ 78**。编号为本轮独立，与前两轮无引用关系。
 
+# 能力缺口清单：对照面试题十二问（2026-12-15）
+
+> 方法：三路并行只读探查（架构/工具体系、RAG/评测/可观测、前端/路由/部署），逐条核实代码证据（文件:行号），结论按「已实现 / 部分实现 / 未实现」三档标注。与 12 问**已完整体现**的不在本节展开（状态机式 run 生命周期与条件迁移、HITL 审批门含原子认领与停车点续跑、Supervisor fan-out 并发调度、聊天爆炸防护（轮次上限+摘要传递）、长期记忆分层、Hybrid 检索 BM25+向量 RRF/加权和、LLM+cross-encoder 双路重排、权限 Pre-filtering 下推存储层、Pydantic→JSON Schema 双轨转换、模型路由四策略+降级链+熔断、精确+语义双缓存、评测体系、多租户隔离、双后端接口抽象、离线零配置 DemoLLM）。以下为**未体现或有硬缺口**项。
+
+## 模块一：架构
+
+1. **DAG 工作流编排——未体现**：PlanExecute 是纯顺序线性计划（`core/agents/loops.py::_parse_plan` 返回无 `depends_on` 的步骤数组，PLAN_PROMPT 明确"依赖用顺序表达"）；Supervisor fan-out 只是同层无依赖并发，无跨层依赖图。唯一的图在可选集成 `integrations/langgraph_adapter.py`（固定 ReAct 双节点拓扑），不构成平台内 DAG 能力。
+2. **多智能体目标冲突仲裁——未体现**：资料冲突时只有 kb_qa persona 一句自然语言规则，无投票/优先级/冲突检测机制。
+3. **职责边界机制化 + 上限可配置——部分**：子代理可达范围仅 supervisor prompt 一行 roster（截断 60 字符）；`max_handoffs=3`、`max_parallel=4` 硬编码不可配。
+4. **Agent 间共享黑板（读写型全局状态）——部分**：子代理只共享只读 EvidencePool 与 LoopBudget，会话各自独立副本互不可见（docstring 明确）；`ToolContext.scratchpad` 是工具层 working memory。
+5. **每步工具调用的 CheckPoint / 任意点断点续跑——未体现（关键缺口）**：恢复能力精确锚定"审批停车点"（scratchpad 快照 + 会话历史 + 预算续算）；非审批态崩溃只能由 `reconcile_orphan_runs` 整 run 置 failed。工具结果已全量落 `run_events` 表（TOOL_CALL/RESULT+seq），基于事件流重建执行状态成本最低。
+
+## 模块二：工具体系
+
+6. **前端 JSON Schema 动态表单渲染——未体现**：`GET /api/v1/tools` 的 `describe()` 已返回完整 `parameters`，但前端 `web/src/api.ts` 的 `ToolInfo` 类型不带 parameters 字段，ToolsView 用裸 JSON textarea 调试。
+7. **工具调用幂等机制——未体现（关键缺口）**：仅 ReAct system prompt 一句自然语言约束（"同一工具同样参数不要重复调用"），靠模型自觉；`idempotent_hint` 注解无人消费；`core/cache.py` 是**答案**缓存且明确排除工具路径（仅 budget.tool_calls==0 纯对话才写）。可重试/不可重试错误的区分已具备（`llm/resilient.py::is_retryable`），缺的是会话级 ToolCall 重放窗口与写操作 idempotency_key 强制。
+
+## 模块三：RAG
+
+8. **检索后/重排后再精细化权限过滤 + 知识库级 ACL——未体现**：权限完全依赖存储层下推（SQLite WHERE / Qdrant payload / BM25 分桶，单一强制点），无"检索后生成前二次校验"层；知识库级 ACL（属主+授权名单）README 自认为已知边界，隔离仅到租户级。
+9. **chunk 级增量同步（hash/版本对比 + 局部 upsert）——未体现（关键缺口）**：文档修改实为文档级"删旧重插"（`replace_existing=True` 先 `_delete_same_title` 再全量重分块/重嵌入）；chunks 表无 hash/version 列，无内容 diff；upsert 通道与 BM25 索引增量维护已具备，加版本列 + 段落 diff 即可升级。
+
+## 模块四：全栈前端
+
+10. **单步 Prompt 调试视图——未体现**：RunsView 时间线展示事件 data（tool args/result、message 正文、检索命中），但**发送给模型的完整 messages/system prompt 不展示**（前端无消费该数据的组件）。
+11. **引用"原文高亮"联动——部分**：`[n]` 角标、悬停 tooltip、点击滚动到来源条目完整；后端句级 spans（`provenance.resolve_citations` 回填）前端未消费——无基于原文偏移量的高亮联动。
+12. **DAG 可视化拖拽编排界面——未体现**：无独立编排配置 UI（Agent 注册表只读展示）；配置走 agents.yaml 热加载 + admin 刷新端点。与缺口 1 联动。
+
+## 模块五：模型接入
+
+13. **KV 缓存 / 前缀缓存主动实现——未体现**：仅被动计费（`Usage.cached_tokens` + `pricing.py` cached_input 折扣价）；`openai_compat.py` 无 prompt_cache/cache_control 主动标记。
+14. **chat 批量推理聚合——未体现（低优先级）**：仅嵌入层有 batch_size 分批。
+
+## 模块六：私有化/SaaS
+
+15. **Helm chart / K8s manifests——未体现**：Docker + compose（可选 postgres/redis profile）已有；全仓无 helm/chart/values.yaml/k8s 目录。配置已全 env 化（`MYAGENT_*`，嵌套 `__`），Helm values 可直接映射。
+16. **离线打包脚本——未体现**：OCR/重排权重仅文字指引预下载；无镜像导出/离线 bundle 脚本。
+
+## 模块七：评测与可观测
+
+17. **完整 Prompt 输入快照——未体现（关键缺口）**：用户输入、检索原文（RETRIEVAL 事件含 citations 全文）、模型输出均有事件级落库，可近似重组，但无原始拼装快照。补法：事件协议加 `llm.request` 事件（最终 messages），走 EventEmitter 三消费者（SSE/持久化/评测回放）自然贯通。
+18. **OTel 全链路 LLM span——部分**：OTel 桥可工作，但只导出 run 总 span + tool.\* 子 span，无 LLM 子 span（docstring 声称有、代码无分支）；`runs.trace_json` 列存在但从不写入（README 已知边界）。
+19. **seed 固定 + 指标完善——部分**：temperature 可配（judge/接地复核固定 0.0）；seed 仅能经 model spec extra_body 透传，ChatParams 无字段。Prometheus 为自研计数器（非 prometheus_client 库）；"工具调用失败率、RAG 引用命中率"事件级数据已有，可提成一等指标接告警。
+
+## 补缺优先级建议
+
+| 优先级 | 缺口 | 理由 |
+|---|---|---|
+| P0 | #7 工具幂等、#5 任意点 Checkpoint、#9 chunk 级增量、#17 Prompt 输入快照 | 面试高频痛点，改动面可控（事件流/注册表/版本列均已就绪） |
+| P1 | #1 DAG 编排、#6 前端 JSON Schema 表单、#8 知识库级 ACL | 架构选型与可视化的显性展示点 |
+| P2 | #13 原文高亮、#2 冲突仲裁、#3 职责边界、#4 黑板、#15 Helm、#16 离线包 | 增强项，persona/打包现有基础可复用 |
+| P3 | #14 chat 批推理、#19 seed 与指标 | 锦上添花 |
+
+---
+
 ## 基线复核（全部属实）
 
 - `make lint` 全绿；`pytest` **445 用例全绿**（禁网口径 `MYAGENT_TEST_NET_BLOCK=1`）；`make coverage` 禁网 **90.56% ≥ 78**；前端 vitest **78 用例** + eslint + `tsc -b && vite build` 全绿——与 README / AGENTS.md / todo.md / list.md 的数字一致，无漂移。
