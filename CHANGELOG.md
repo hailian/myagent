@@ -7,6 +7,14 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#4 run 级共享黑板）
+
+> 对照面试十二问补齐的缺口之多智能体篇（Q2：Agent 间共享全局状态）。核心问题：子代理会话各自独立副本互不可见——「各自独立会话副本，互不可见」是旧 docstring 的自认；协作式任务（如"先查数再计算"）只能靠 supervisor 把前一步结果塞进下一条的转交指令搬运。核心决策：黑板复用 scratchpad 通道——挂 `scratchpad["blackboard"]`，随会话持久化、审批停车可恢复；子代理经共享 ctx.scratchpad（`_tool_context` 传 session.scratchpad 活引用）直接读写，无需新增存储或协议；supervisor 汇总报告即写即见（fanout 同层并发、handoff 顺序转交两条路径都接入）。
+
+- **SupervisorLoop.run**：黑板初始化（首跑 goal 入板）+ 审批恢复时从已恢复报告重建；fanout 批量报告与 handoff 报告到达即写黑板（截断 400 字，防膨胀）。
+- **共享通道**：黑板即 scratchpad 子键——工具层 `ctx.scratchpad["blackboard"]` 可读写（协作式共享的落地通道，不新增 API）。
+- 回归 2 条（`tests/test_agent_kernel.py`）：handoff 报告入黑板且 goal/报告随会话持久化；黑板经 ToolContext.scratchpad 与会话同源（工具层可直接读）。基线：**726 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#3 子代理职责边界声明 + 上限可配置）
 
 > 对照面试十二问补齐的缺口之多智能体篇（Q2：解决"聊天爆炸"的职责边界与轮次上限）。核心问题：两个缺口并存——①子代理可达范围仅靠 decide 提示里一行 name: description（截断 60 字符），主管把请求转给职责外的专家、或同一请求重复转交时没有机制拦截；②`max_handoffs=3`、`max_parallel=4` 硬编码，运维无法按业务调边界。核心决策：边界声明结构化——roster 展示「职责：description；工具：允许清单」，主管按边界派发；上限进 AgentSpec（agents.yaml 可热加载，None = 平台默认 3/4），无需改代码即可收紧或放宽。

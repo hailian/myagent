@@ -1006,6 +1006,16 @@ class SupervisorLoop(BaseLoop):
         reports: list[dict[str, Any]] = []
         handoffs: list[dict[str, Any]] = []
         start_round = 0
+        # run 级共享黑板（面试点 #4）：挂在 scratchpad["blackboard"]——随会话持久化、
+        # 工具层经 ctx.scratchpad 共享（参考：_tool_context 传的就是 session.scratchpad
+        # 活引用），supervisor 汇总写入、子代理可读（协作式任务里互见进展，不靠
+        # 转交指令搬运上下文）。
+        if not isinstance(state.scratchpad, dict):
+            state.scratchpad = {}
+        board = state.scratchpad.setdefault("blackboard", {})
+        if isinstance(board, dict) and not board:
+            # 首跑：目标入黑板作为全局事实
+            board["goal"] = truncate_text(goal, 300)
         # 审批恢复（全库核对二 高-5）：已完成报告从 scratchpad 接回，在途子代理从其
         # 转写续跑——原实现整个编排从头重跑：重新派发、已批准的
         # 危险工具以新 call id 再次请求审批。
@@ -1014,6 +1024,10 @@ class SupervisorLoop(BaseLoop):
             reports = list(saved.get("reports", []))
             handoffs = list(saved.get("handoffs", []))
             start_round = int(saved.get("next_round", 0))
+            # 黑板从已恢复报告重建（重启后黑板内容随 scratchpad 持久化，此处兜底重建）
+            for r in reports:
+                if isinstance(r, dict) and r.get("agent"):
+                    board[str(r["agent"])] = truncate_text(str(r.get("report", "")), 400)
             inflight = saved.get("inflight")
             if inflight:
                 report = await self._resume_inflight(saved, inflight, state, ctx, budget, subject=subject)
@@ -1056,6 +1070,11 @@ class SupervisorLoop(BaseLoop):
                 )
                 reports.extend(batch_reports)
                 handoffs.extend(batch_handoffs)
+                # 黑板同步（面试点 #4）：fanout 报告即写即见——同层并发的兄弟
+                # 子代理（工具层经共享 ctx.scratchpad）立即可见彼此进展
+                for report in batch_reports:
+                    if isinstance(report, dict) and report.get("agent"):
+                        board[str(report["agent"])] = truncate_text(str(report.get("report", "")), 400)
                 break  # fan-out 是终止性派发：全部报告就地进入整合
             name = str(decision.get("agent", ""))
             sub_spec = self.subagents.get(name)
@@ -1088,6 +1107,8 @@ class SupervisorLoop(BaseLoop):
                 )
                 raise
             reports.append({"agent": name, "report": sub_result.final.content, "citations": sub_result.citations})
+            # 黑板同步（面试点 #4）：顺序 handoff 的报告同样入黑板
+            board[name] = truncate_text(sub_result.final.content, 400)
             state.rolling_summary = sub_state.rolling_summary or state.rolling_summary
             self._save_supervisor_state(state, reports=reports, handoffs=handoffs, inflight=None, next_round=round_no + 1)
         # 编排完成：清掉恢复快照，防同会话下一次 supervisor run 误入恢复分支。

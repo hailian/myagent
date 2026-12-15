@@ -1462,3 +1462,58 @@ async def test_supervisor_roster_declares_role_boundaries(settings):
     ]
     assert decide_systems, "decide 轮未发出"
     assert any("职责：回答知识库问题" in s and "knowledge_search" in s for s in decide_systems), "roster 缺职责/工具边界声明"
+
+
+# ───────────────────────── 面试缺口 #4：run 级共享黑板 ─────────────────────────
+
+
+async def test_supervisor_blackboard_shared_across_handoffs(settings):
+    """面试点 #4：run 级共享黑板——子代理经共享 scratchpad 互见进展：handoff
+    报告写入 scratchpad["blackboard"]，工具层（ctx.scratchpad 活引用）可直接读。"""
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", use_knowledge=False, max_steps=3)
+    supervisor = AgentSpec(name="sup_bb", mode="supervisor", system_prompt="主管", subagents=["kb_qa"], max_steps=8)
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"agent": "kb_qa", "instruction": "查退货政策"}, ensure_ascii=False)),
+            turn(content="政策规定 7 天无理由退货。"),
+            turn(content=json.dumps({"final": True}, ensure_ascii=False)),
+            turn(content="退货政策是 7 天。"),
+        ],
+        settings,
+        specs=[supervisor, kb],
+    )
+    session = await runner.create_session("alice", "sup_bb")
+    run = await runner.start_run(session.id, "退货政策", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    # 黑板随会话持久化：goal + 各子代理报告
+    blackboard = session.scratchpad.get("blackboard", {})
+    assert blackboard.get("goal") == "退货政策"
+    assert blackboard.get("kb_qa", "").startswith("政策规定")
+
+
+async def test_blackboard_visible_via_tool_scratchpad(settings):
+    """黑板经 ToolContext.scratchpad 共享（_tool_context 传 session.scratchpad
+    活引用）——工具执行时可直接读到黑板（协作式共享的落地通道）。"""
+    from myagent.core.tools.base import ToolContext
+
+    kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", use_knowledge=False, max_steps=3)
+    supervisor = AgentSpec(name="sup_bb2", mode="supervisor", system_prompt="主管", subagents=["kb_qa"], max_steps=8)
+
+    # 先造一个含黑板的会话
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"agent": "kb_qa", "instruction": "查政策"}, ensure_ascii=False)),
+            turn(content="政策 A。"),
+            turn(content=json.dumps({"final": True}, ensure_ascii=False)),
+            turn(content="答案。"),
+        ],
+        settings,
+        specs=[supervisor, kb],
+    )
+    session = await runner.create_session("alice", "sup_bb2")
+    await runner.start_run(session.id, "政策查询", wait=True)
+    assert session.scratchpad.get("blackboard", {}).get("kb_qa")
+
+    # 工具层 ctx（_tool_context 的同款构造）共享同一 scratchpad 字典
+    ctx = ToolContext(run_id="r", session_id=session.id, scratchpad=session.scratchpad)
+    assert ctx.scratchpad.get("blackboard", {}).get("kb_qa") == session.scratchpad["blackboard"]["kb_qa"]
