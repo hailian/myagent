@@ -7,6 +7,15 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#17 Prompt 输入快照）
+
+> 对照面试十二问补齐的缺口之评测/可观测篇。核心问题：线上回答答非所问/胡说八道时，只有用户输入、检索命中与模型输出，没有**发送给模型的最终 Prompt**——无法离线复现是哪段历史、哪个召回块、哪条系统提示把模型带偏的。核心决策：快照走事件协议（黄金法则 4：SSE/持久化/评测三处共用），不另建存储；落库与 message.* 同口径 PII 脱敏（快照含用户消息全文，14 天保留期进 DB 备份）；开关默认开、可关（`MYAGENT_OBSERVABILITY__PROMPT_SNAPSHOT=false` 零开销）；快照即"输入快照"——拿它 + 相同 temperature/seed 即可离线复现。
+
+- **事件协议**：`EventType.LLM_REQUEST = "llm.request"`；`BaseLoop.call_model` 在调用前发事件，载荷 = 最终拼装消息（role/content/tool_calls/tool_call_id/name，含系统提示与历史）+ 模型名 + 工具数。子代理轮次带 agent 字段；事件随 run_events 落库、随 SSE 实时推、评测回放同口径。
+- **持久化脱敏**：`db/repository.py` 的 run_events 落库对 llm.request 递归 PII 脱敏（messages 各条 content 与 message.* 同口径 redact_text），手机号/卡号不落库。
+- **配置**：`ObservabilitySettings.prompt_snapshot`（env `MYAGENT_OBSERVABILITY__PROMPT_SNAPSHOT`，默认 True）；core 层 getattr 鸭子读取，未配置时默认开。
+- 回归 4 条（`tests/test_prompt_snapshot.py` 全部离线）：快照含系统提示与用户消息/开关关闭不发事件/默认开启/落库 PII 脱敏（手机号 138****1234 遮蔽，原文不出现在重放数据）。基线：**701 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#7 工具调用幂等）
 
 > 对照面试十二问补齐的缺口之工具体系篇（审计 2026-12-15 核对见 list.md 顶部）。核心问题：弱模型经常重复调用同一工具（幻觉重发或同 turn 双发等价 call），写操作工具（退款/发邮件/写文件）因此产生第二次副作用。核心决策：只在注册表层拦截——单一拦截点，三处调用（模型循环/事件/直调）都过它；只回放成功结果（失败是自纠错重试的正常路径，瞬时故障不能固化为回放缓存里的确定结论）；按 (工具, 会话/主体, 指纹) 判重——隔离优先于 LRU 紧凑，跨会话跨 run 不串答案；人工直调 strict 模式不走重放（人的重复点击必须真正执行）。

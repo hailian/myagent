@@ -241,7 +241,7 @@ class ContextSettings(BaseModel):
 
 class AgentSettings(BaseModel):
     # 默认步数预算：未在 agents.yaml / override 里单独指定 max_steps 的 agent 取此值
-    #（全库核对七 中-4：原先零消费方，实际生效的恒是 AgentSpec 的字段默认 12）
+    # （全库核对七 中-4：原先零消费方，实际生效的恒是 AgentSpec 的字段默认 12）
     max_steps: int = 12
     step_max_iterations: int = 5  # ReAct iterations allowed per plan step
     approval_policy: Literal["never", "dangerous", "write_and_dangerous"] = "dangerous"
@@ -320,7 +320,7 @@ class ToolsSettings(BaseModel):
     sandbox_allow_degraded: bool = False
     # 纵深（全库核对七 高-1）：production 启动时把 API 进程设为 non-dumpable（prctl
     # PR_SET_DUMPABLE=0）——即使沙箱降级直跑，同 uid 的沙箱代码也读不到 /proc/<pid>/environ
-    #（含 LLM key）。副作用：同用户调试器/py-spy 无法 attach；需要时置 false。
+    # （含 LLM key）。副作用：同用户调试器/py-spy 无法 attach；需要时置 false。
     sandbox_protect_environ: bool = True
     # 会话工作区总量配额（全库核对四 中-15）：python_execute 每次执行前统计工作区
     # 总字节数，超过配额即拒绝执行（fail-closed，提示清理）。已知残余（如实声明）：
@@ -418,6 +418,11 @@ class ObservabilitySettings(BaseModel):
     metrics_enabled: bool = True
     service_name: str = "myagent"
     otlp_endpoint: str | None = None  # enables the OpenTelemetry bridge
+    # 输入快照（list.md 面试缺口 #17）：每次模型调用把最终拼装的消息快照发
+    # llm.request 事件（SSE/落库/评测三处共用）——线上答非所问时拿快照 +
+    # 相同 temperature/seed 即可离线复现。事件含用户消息文本，落库按 message.*
+    # 同口径 PII 脱敏；关掉则零开销（流式 delta 事件不受影响）。
+    prompt_snapshot: bool = True
 
 
 class Settings(BaseSettings):

@@ -42,6 +42,7 @@ def _msgs_from_json(items: list[dict[str, Any]] | None) -> list[Message]:
     """从持久化快照重建子代理转写。"""
     return [Message.model_validate(item) for item in (items or [])]
 
+
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -173,6 +174,28 @@ class BaseLoop:
         if tool_schemas and llm.supports_tools:
             merged = merged.merge(ChatParams(tools=tool_schemas, tool_choice="auto"))
         await self.events.emit(EventType.AGENT_STARTED, {"model": model}, agent=agent_name or self.spec.name)
+        if self._prompt_snapshot_enabled():
+            # 输入快照（list.md 面试缺口 #17）：最终拼装的消息（含系统提示、历史、
+            # 检索召回）整包快照发 llm.request 事件——评测/复现/调试三处共用同一份
+            # 快照（黄金法则 4：事件协议是唯一出口）。落库按 message.* 同口径 PII 脱敏。
+            await self.events.emit(
+                EventType.LLM_REQUEST,
+                {
+                    "model": model,
+                    "messages": [
+                        {
+                            "role": m.role.value,
+                            "content": m.content,
+                            "tool_calls": [tc.model_dump() for tc in m.tool_calls] if m.tool_calls else None,
+                            "tool_call_id": m.tool_call_id,
+                            "name": m.name,
+                        }
+                        for m in messages
+                    ],
+                    "tools_count": len(tool_schemas) if tool_schemas else 0,
+                },
+                agent=agent_name or self.spec.name,
+            )
         final_usage = Usage()
         from ..llm.base import StreamAccumulator
 
@@ -296,6 +319,14 @@ class BaseLoop:
             budget.tool_errors += 1
         return result, (time.monotonic() - started) * 1000
 
+    def _prompt_snapshot_enabled(self) -> bool:
+        """输入快照开关（list.md 面试缺口 #17）：MYAGENT_OBSERVABILITY__PROMPT_SNAPSHOT。
+
+        getattr 鸭子读取（AGENTS 约定）——core 层不硬依赖 Settings 字段。
+        """
+        obs = getattr(getattr(self.services.settings, "observability", None), "prompt_snapshot", None)
+        return bool(obs) if obs is not None else True  # 未配置时默认开启
+
     # ───────────────────────── recall ─────────────────────────
     def grounding_rules(self) -> str:
         """按代理分档返回引用/诚实规则（off 返回空串；最终作答路径统一追加）。"""
@@ -329,9 +360,7 @@ class BaseLoop:
         return options
 
     @staticmethod
-    def _rewrite_trace_without_plan(
-        options: dict[str, bool], *, rewriter: Any, error: BaseException | None
-    ) -> dict[str, Any]:
+    def _rewrite_trace_without_plan(options: dict[str, bool], *, rewriter: Any, error: BaseException | None) -> dict[str, Any]:
         """无 plan 时的 rewrite 载荷：区分"未装配"与"装配了但执行失败"。
 
         原先只要 plan 缺失就标 available=False——改写器明明装配了、只是规划/检索
@@ -846,12 +875,14 @@ class SupervisorLoop(BaseLoop):
                 if report is not None:
                     reports.append(report)
                 for sibling in inflight.get("fanout_siblings") or []:
-                    reports.append({
-                        "agent": sibling,
-                        "report": f"（{sibling} 因审批停车中断，未完成）",
-                        "citations": [],
-                        "error": "interrupted",
-                    })
+                    reports.append(
+                        {
+                            "agent": sibling,
+                            "report": f"（{sibling} 因审批停车中断，未完成）",
+                            "citations": [],
+                            "error": "interrupted",
+                        }
+                    )
                 self._save_supervisor_state(state, reports=reports, handoffs=handoffs, inflight=None, next_round=start_round)
                 if inflight.get("fanout"):
                     # fan-out 是终止性派发：在途子代理续跑完成后直接进入整合。
@@ -1066,8 +1097,7 @@ class SupervisorLoop(BaseLoop):
         # 继续调模型、执行带副作用的工具，其再次撞审批门还会覆盖停车快照。改为
         # FIRST_EXCEPTION 等待：首个失败（停车）后先取消并收敛其余兄弟任务，再上抛。
         tasks = [
-            asyncio.create_task(run_one(name, spec, instruction or "协助完成用户请求"))
-            for name, spec, instruction in assignments
+            asyncio.create_task(run_one(name, spec, instruction or "协助完成用户请求")) for name, spec, instruction in assignments
         ]
         first_failure: BaseException | None = None
         pending = set(tasks)

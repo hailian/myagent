@@ -35,7 +35,6 @@ def _redact_pii_in(value: Any) -> Any:
     return value
 
 
-
 class DatabaseStore(SessionStore):
     """Async SQLAlchemy implementation of the runner's persistence protocol."""
 
@@ -209,6 +208,16 @@ class DatabaseStore(SessionStore):
                 data = event.data
                 if event.type in (EventType.TOOL_CALL.value, EventType.APPROVAL_REQUIRED.value):
                     data = _redact_pii_in(redact_mapping(data))
+                elif event.type == EventType.LLM_REQUEST.value:
+                    # 输入快照（list.md 面试缺口 #17）：llm.request 载荷含用户消息全文，
+                    # 与 message.* 同口径递归脱敏——手机号/卡号等 PII 不落 run_events。
+                    data = _redact_pii_in(dict(data))
+                    for field in ("messages",):
+                        value = data.get(field)
+                        if isinstance(value, list):
+                            for item in value:
+                                if isinstance(item, dict) and isinstance(item.get("content"), str):
+                                    item["content"] = redact_text(item["content"])
                 elif event.type == EventType.TOOL_RESULT.value:
                     # tool.call 参数值 / tool.result 输出做 PII 扫描（全库核对四
                     # 低-29）：用户消息里的手机号/卡号经模型进参数或回显在结果里时
@@ -293,10 +302,7 @@ class DatabaseStore(SessionStore):
         取消人工决策（live-approval-259 复盘）；卡死的停车可显式取消。
         """
         async with self.factory() as session:
-            rows = (
-                (await session.execute(select(RunRow.id, RunRow.agent).where(RunRow.status == RunStatus.RUNNING.value)))
-                .all()
-            )
+            rows = (await session.execute(select(RunRow.id, RunRow.agent).where(RunRow.status == RunStatus.RUNNING.value))).all()
             if not rows:
                 return 0
             now = time.time()
@@ -304,10 +310,7 @@ class DatabaseStore(SessionStore):
                 # 终态事件补写（全库核对七 低项）：只改 status 的话，被收口的 run 在
                 # GET /runs/{id}/events 里永远没有 run.failed 帧——按重放判断结束的
                 # 消费方（SSE 断线重连、评测回放）会一直等。seq 取该 run 现有最大值 + 1。
-                seq = (
-                    (await session.execute(select(func.max(RunEventRow.seq)).where(RunEventRow.run_id == run_id))).scalar()
-                    or 0
-                )
+                seq = (await session.execute(select(func.max(RunEventRow.seq)).where(RunEventRow.run_id == run_id))).scalar() or 0
                 session.add(
                     RunEventRow(
                         run_id=run_id,
