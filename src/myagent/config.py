@@ -297,6 +297,10 @@ class ToolsSettings(BaseModel):
     # 全局禁用名单（含 MCP 后续注册的工具）：注册期跳过 + 调用期拒绝；
     # MYAGENT_TOOLS__ENABLED/DISABLED 里对不上任何内置工具的名字启动时告警
     disabled: list[str] = Field(default_factory=list)
+    # 工具调用幂等重放窗口（list.md 面试缺口 #7）：窗口内同工具同参数（或调用
+    # 显式传幂等键）调用直接回放上次成功结果——弱模型重复调用不再产生第二次写
+    # 操作副作用；0 关闭。仅回放成功结果，失败可自纠错重试不受影响。
+    idempotent_replay_window_s: float = 60.0
     sandbox_dir: Path | None = None  # defaults to <data_dir>/sandbox
     # 沙箱网络隔离（审计 P1-2）：unshare -r -n 起独立网络命名空间，沙箱代码
     # 无法外联（SSRF 防护只护 http_request，python_execute 必须靠它兜底）。

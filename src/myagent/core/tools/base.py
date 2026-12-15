@@ -11,11 +11,13 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import hashlib
 import inspect
 import logging
 import threading
 import time
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from enum import StrEnum
@@ -112,6 +114,9 @@ class ToolContext(BaseModel):
     # run 级证据台账（core/provenance.py）：检索类工具先登记再按台账编号渲染，
     # 循环最终引用直接取台账；直调（无 runner）为 None，工具就地新建局部台账
     evidence: Any = None
+    # 写操作幂等键（面试缺口 #7）：业务工具声明幂等键后，同一 run 内重复键
+    # 直接回放上次结果，不真正执行；None 时注册表回退按 (工具, 参数) 指纹判重
+    idempotency_key: str | None = None
 
     @property
     def subject(self) -> str:
@@ -310,6 +315,7 @@ class ToolRegistry:
         hide_unauthorized: bool = True,
         metrics: Any | None = None,
         disabled: Iterable[str] = (),
+        idempotent_replay_window_s: float = 60.0,
     ) -> None:
         self.approval_policy = approval_policy
         self.hide_unauthorized = hide_unauthorized
@@ -320,6 +326,13 @@ class ToolRegistry:
         # 配了禁用沙箱/外联工具照常注册执行。注册期跳过（含 MCP 后续注册）+ 调用期
         # 拒绝，两处都认；禁用名单里的工具即使被别处直接塞进 _tools 也调不动。
         self.disabled: set[str] = set(disabled)
+        # 工具调用幂等（面试缺口 #7）：弱模型经常调同一工具两次（幻觉重复调用、
+        # 或同一 turn 发两个等价 call）。窗口内同工具同参数（若工具声明幂等键则以
+        # 键为准）直接回放上次结果——写操作（退款/发邮件）不再产生第二次副作用。
+        # 只回放成功结果：失败重试是模型自纠错的正常路径，回放失败会把瞬时故障
+        # 伪装成确定结论。窗口 0 关闭。键含 (会话, 主体) 防跨会话串答。
+        self.idempotent_replay_window_s = idempotent_replay_window_s
+        self._replay: OrderedDict[tuple[str, str, str], tuple[float, ToolResult]] = OrderedDict()
         self._tools: dict[str, BaseTool] = {}
 
     # ───────────────────────── registration ─────────────────────────
@@ -462,6 +475,15 @@ class ToolRegistry:
                     raise ToolError(message)
                 result = ToolResult.failed(message)
             else:
+                replayed = self._replay_lookup(item.name, args, ctx) if not strict else None
+                if replayed is not None:
+                    # 幂等回放（#7）：窗口内同工具同参数（若声明幂等键则以键为准）
+                    # 直接回放上次成功结果，不真正执行——写操作不再产生第二次副作用。
+                    result = replayed
+                    record["status"] = "ok"
+                    record["output"] = truncate_text(result.output, 2000)
+                    self._finish(record, started, "ok")
+                    return result
                 # A cancelled to_thread() worker cannot be stopped outright; tools
                 # that spawn processes/queries clean up on CancelledError themselves.
                 async with asyncio.timeout(item.timeout_s):
@@ -479,8 +501,45 @@ class ToolRegistry:
             status, record["error"] = "error", (result.error or result.output)[:500]
         record["status"] = status
         record["output"] = truncate_text(result.output, 2000)
+        if result.success:
+            # 幂等记忆（#7）：成功结果进入重放窗口，供窗口内重复调用回放。
+            # 失败不记——模型自纠错阶段的重复调用是正常路径（全库核对七 fix）。失败
+            # 记进去会把瞬时故障（超时/服务端 5xx）固化为回放缓存里的确定结论。
+            self._replay_record(item.name, args, ctx, result)
         self._finish(record, started, status)
         return result
+
+    def _replay_key(self, name: str, args: dict[str, Any], ctx: ToolContext) -> tuple[str, str, str]:
+        """幂等判重键：(工具, 会话/主体, 指纹/业务键)——不同会话不串，隔离优先。
+
+        指纹优先取业务幂等键（调用方显式传 ``idempotency_key``，写操作工具的
+        必填参数），否则按参数哈希（框架级兜底）。
+        """
+        key = ctx.idempotency_key or args.get("idempotency_key")
+        fingerprint = key if isinstance(key, str) and key else hashlib.sha256(json_dumps(args).encode()).hexdigest()
+        scope = ctx.run_id or ctx.session_id or ctx.subject
+        return (name, scope, fingerprint)
+
+    def _replay_lookup(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolResult | None:
+        if self.idempotent_replay_window_s <= 0:
+            return None
+        entry = self._replay.get(self._replay_key(name, args, ctx))
+        if entry is None:
+            return None
+        ts, result = entry
+        if time.monotonic() - ts > self.idempotent_replay_window_s:
+            self._replay.pop(self._replay_key(name, args, ctx), None)
+            return None
+        logger.debug("tool call replayed: %s(ctx=%s) — window hit", name, ctx.run_id or ctx.session_id)
+        return result
+
+    def _replay_record(self, name: str, args: dict[str, Any], ctx: ToolContext, result: ToolResult) -> None:
+        if self.idempotent_replay_window_s <= 0:
+            return
+        self._replay[self._replay_key(name, args, ctx)] = (time.monotonic(), result)
+        # 窗口长度即容量上限（键随到期回收），超限兜底丢最旧
+        while len(self._replay) > 4096:
+            self._replay.popitem(last=False)
 
     @staticmethod
     def _classify(exc: Exception, timeout_s: float | None) -> tuple[str, str]:
