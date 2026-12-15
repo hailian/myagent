@@ -7,6 +7,14 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#15 Helm chart）
+
+> 对照面试十二问补齐的缺口之私有化/SaaS 篇（Q11：Helm Chart values.yaml 控制功能开关，一套代码适配两种环境）。核心问题：Docker + docker-compose 已有（app + 可选 postgres/redis profile），但全仓无 Helm chart——K8s 私有化部署需手写 manifests。配置已全 env 化（MYAGENT_*，嵌套用 __），Helm values 直接映射 Deployment env，改动主要是打包。核心决策：chart 只管应用本体（数据卷 PVC、探针、资源），外部依赖（PG/Redis）由 values 注入连接串而非内置——与 compose 的 profile 语义一致，不重复造数据库组件。
+
+- **chart 结构**：`deploy/helm/myagent/`——Chart.yaml（v0.4.0）、values.yaml（replicaCount/image/resources/persistence/env/probes/autoscaling/ingress 全套，env 任意 MYAGENT_* 键透传）、templates（deployment/service/pvc/hpa/_helpers）。
+- **values 设计**：`env` 字典逐键映射 Deployment env（12-factor）；`persistence.enabled` 控制 PVC vs emptyDir；`autoscaling.enabled` 挂 HPA（CPU 信号，max_runs_per_session 是天然并发信号由应用侧约束）；探针对齐 /health。
+- 回归 6 条（`tests/test_helm_chart.py` 全部离线）：Chart.yaml/values 合法性、模板齐全、关键资源定义、占位渲染结构验证、helm CLI 可用时 helm lint（本机跳过）。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#14 chat 批量推理聚合）
 
 > 对照面试十二问补齐的缺口之模型调度篇（Q10：批量推理降低单位 Token 成本）。核心问题：chat 层无并发聚合——评测多用例、supervisor fanout 子代理等独立调用场景逐个串行，连接与延迟开销随用例数线性放大。核心决策：BaseLLM.chat_batch 用 asyncio.gather 并发执行多个独立请求（共享 HTTP 连接池），结果按请求序保序返回；各请求独立成败（return_exceptions=True），失败的以 LLMResponse.error（str）占位而非中断整批——批量场景的隔离语义。

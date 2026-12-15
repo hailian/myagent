@@ -1,0 +1,83 @@
+# MyAgent Helm Chart values——一套配置适配 SaaS 与私有化（面试缺口 #15）。
+# 全部环境变量走 MYAGENT_*（12-factor），Helm values 直接映射 Deployment env。
+
+# 基础配置
+replicaCount: 1
+image:
+  repository: myagent
+  tag: latest
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# 服务
+service:
+  type: ClusterIP
+  port: 8000
+  # 默认只绑回环（与 docker-compose 口径一致）；确需 Ingress/LoadBalancer
+  # 暴露时改 NodePort/LoadBalancer 并配置强凭据
+  annotations: {}
+
+# 资源（单副本默认值与容器部署对齐；批量部署时调大）
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 4Gi
+
+# 数据卷（data/ 是运行时状态：数据库/模型权重/上传文件）
+persistence:
+  enabled: true
+  storageClass: ""
+  accessMode: ReadWriteOnce
+  size: 10Gi
+
+# 环境变量——任意 MYAGENT_* 键直接透传（嵌套用 __）
+env:
+  MYAGENT_LOG_LEVEL: "INFO"
+  # 生产必须配置（否则 Settings(environment=production) 启动拒绝）：
+  # MYAGENT_AUTH__API_KEYS: '["key-1", "key-2"]'
+  # 数据库：默认 SQLite（data/myagent.db）；生产切 PostgreSQL：
+  # MYAGENT_DATABASE_URL: "postgresql+asyncpg://myagent:PASS@postgres:5432/myagent"
+  # 沙箱隔离在容器默认 seccomp 下不可用，python_execute 会在生产启动被拒绝：
+  # MYAGENT_TOOLS__SANDBOX_ALLOW_DEGRADED: "true"  # 显式接受降级
+
+# 可选组件（chart 不内置，按 values 注入连接串）
+postgresql:
+  enabled: false
+  # 已有 PG 时填连接串；没有则部署时自行提供或使用外部实例
+  externalUrl: ""
+
+# Ingress（可选）
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  tls: []
+
+# HPA（max_runs_per_session 是天然并发信号）——需 metrics-server
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 70
+
+# 健康检查
+probes:
+  liveness:
+    httpGet:
+      path: /health
+      port: http
+    initialDelaySeconds: 15
+    periodSeconds: 30
+  readiness:
+    httpGet:
+      path: /health
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
