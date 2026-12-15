@@ -7,6 +7,14 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#11 前端引用原文 spans 高亮）
+
+> 对照面试十二问补齐的缺口之前端篇（Q9：引用溯源"高亮原文出处"）。核心问题：后端 provenance.resolve_citations 早已回填句级 spans（被支撑结论的原文区间），前端 Citation.spans 类型也声明了，但组件零消费——来源条目只有标题 + tooltip 片段，用户看不到"结论对应原文哪一段"。核心决策：高亮逻辑做成纯函数（区间排序/合并/越界防御），与 citations.ts 既有两段式渲染同口径；重叠区间合并避免 <mark> 碎片；HTML 转义先行（注入安全）；有 spans 且有 snippet 时才展开"原文依据"折叠块，无 spans 的来源条目零变化。
+
+- **纯函数**：`web/src/lib/citations.ts` 新增 `highlightSegments`（区间排序、重叠/相接合并、越界与倒序防御、切分高亮段）与 `renderHighlightedSnippet`（escapeHtml + `<mark class="cite-hit">`）。
+- **控制台**：ChatView 来源条目集成——`c.spans` 非空时渲染 `<details class="cite-snippet">`（原文依据），markdown 渲染同链路的 spans 数据直接消费。
+- 回归 8 条（`web/src/test/citations.test.tsx` 追加：highlightSegments 6 条——无 spans/单区间/多区间/重叠合并/脏数据防御/相接合并；renderHighlightedSnippet 2 条——转义安全/无 spans 纯文本）。另修 #6 遗留测试类型断言。基线：前端 vitest **132 用例**全绿，eslint + build 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#4 run 级共享黑板）
 
 > 对照面试十二问补齐的缺口之多智能体篇（Q2：Agent 间共享全局状态）。核心问题：子代理会话各自独立副本互不可见——「各自独立会话副本，互不可见」是旧 docstring 的自认；协作式任务（如"先查数再计算"）只能靠 supervisor 把前一步结果塞进下一条的转交指令搬运。核心决策：黑板复用 scratchpad 通道——挂 `scratchpad["blackboard"]`，随会话持久化、审批停车可恢复；子代理经共享 ctx.scratchpad（`_tool_context` 传 session.scratchpad 活引用）直接读写，无需新增存储或协议；supervisor 汇总报告即写即见（fanout 同层并发、handoff 顺序转交两条路径都接入）。

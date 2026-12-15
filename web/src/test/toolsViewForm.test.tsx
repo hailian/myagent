@@ -98,5 +98,5 @@ describe("ToolsView 动态表单", () => {
 });
 
 function fetchMockCalls(): { url: string; body?: unknown }[][] {
-  return (globalThis.fetch as unknown as { mock: { calls: { 0: unknown; 1?: { body?: unknown } }[] } }).mock.calls as { url: string; body?: unknown }[][];
+  return (globalThis.fetch as unknown as { mock: { calls: unknown[][] } }).mock.calls as { url: string; body?: unknown }[][];
 }

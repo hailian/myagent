@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { citationTooltip, prepareCitationTokens, restoreCitationTokens } from "../lib/citations";
+import { citationTooltip, highlightSegments, prepareCitationTokens, renderHighlightedSnippet, restoreCitationTokens } from "../lib/citations";
 import type { Citation } from "../api";
 
 const CITATIONS: Citation[] = [
@@ -49,5 +49,63 @@ describe("restoreCitationTokens", () => {
   it("tooltip：有来源带页码与片段，越界带提示", () => {
     expect(citationTooltip(CITATIONS[0], 1)).toContain("第 2 页");
     expect(citationTooltip(undefined, 9)).toContain("不在来源列表中");
+  });
+});
+
+/**
+ * 原文 spans 高亮（面试缺口 #11）：highlightSegments / renderHighlightedSnippet
+ * 纯函数——后端 provenance 回填的原文区间在来源条目里高亮展示。
+ */
+describe("highlightSegments", () => {
+  it("无 spans 时整段不高亮", () => {
+    expect(highlightSegments("退货政策 7 天", undefined)).toEqual([{ text: "退货政策 7 天", highlight: false }]);
+    expect(highlightSegments("退货政策 7 天", [])).toEqual([{ text: "退货政策 7 天", highlight: false }]);
+  });
+
+  it("单区间精确切分", () => {
+    expect(highlightSegments("退货政策 7 天", [[0, 4]])).toEqual([
+      { text: "退货政策", highlight: true },
+      { text: " 7 天", highlight: false },
+    ]);
+  });
+
+  it("多区间按序切分", () => {
+    expect(highlightSegments("A中B文C", [[1, 2], [3, 4]])).toEqual([
+      { text: "A", highlight: false },
+      { text: "中", highlight: true },
+      { text: "B", highlight: false },
+      { text: "文", highlight: true },
+      { text: "C", highlight: false },
+    ]);
+  });
+
+  it("重叠区间合并（不相邻 <mark> 碎片）", () => {
+    expect(highlightSegments("ABCDE", [[1, 3], [2, 4]])).toEqual([
+      { text: "A", highlight: false },
+      { text: "BCD", highlight: true },
+      { text: "E", highlight: false },
+    ]);
+  });
+
+  it("越界/倒序区间忽略（脏数据防御）", () => {
+    expect(highlightSegments("ABC", [[0, 99], [5, 2], [-1, 1]])).toEqual([
+      { text: "ABC", highlight: false },
+    ]);
+  });
+
+  it("区间起止相接合并", () => {
+    // start <= last[1] 即合并：相接区间合成一段，无空段碎片
+    expect(highlightSegments("ABCD", [[0, 2], [2, 4]])).toEqual([{ text: "ABCD", highlight: true }]);
+  });
+});
+
+describe("renderHighlightedSnippet", () => {
+  it("HTML 转义 + mark 包裹（注入安全）", () => {
+    const html = renderHighlightedSnippet("<b>x</b>7天", [[0, 3]]);
+    expect(html).toBe("<mark class=\"cite-hit\">&lt;b&gt;</mark>x&lt;/b&gt;7天");
+  });
+
+  it("无 spans 时纯转义文本", () => {
+    expect(renderHighlightedSnippet("无区间", undefined)).toBe("无区间");
   });
 });

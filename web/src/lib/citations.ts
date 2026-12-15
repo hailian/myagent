@@ -103,3 +103,54 @@ export function restoreCitationTokens(html: string, tokens: CitationToken[], cit
   }
   return output;
 }
+
+/**
+ * 原文 spans 高亮（面试缺口 #11）：后端 provenance.resolve_citations 回填的
+ * spans（被支撑结论的原文区间 [start, end]）在来源条目里高亮——鼠标悬停答案
+ * 角标时用户能直接看到"结论对应原文哪一段"，而不是只有标题 + 片段 tooltip。
+ *
+ * 纯函数：文本 + spans → 分段数组（highlight: true 的段渲染 <mark>）。
+ * 越界/倒序区间忽略；区间重叠时按起点排序后逐段切分，span 外的文本原样保留。
+ */
+export interface HighlightSegment {
+  text: string;
+  highlight: boolean;
+}
+
+export function highlightSegments(text: string, spans: number[][] | undefined): HighlightSegment[] {
+  if (!text || !Array.isArray(spans) || spans.length === 0) return [{ text, highlight: false }];
+  // 收集合法区间（start/end 整数、0 <= start < end <= len），排序去重叠
+  const valid: Array<[number, number]> = [];
+  for (const span of spans) {
+    if (!Array.isArray(span) || span.length !== 2) continue;
+    const start = Number(span[0]);
+    const end = Number(span[1]);
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > text.length) continue;
+    valid.push([start, end]);
+  }
+  if (!valid.length) return [{ text, highlight: false }];
+  valid.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  // 合并重叠/相接区间，避免相邻 <mark> 碎片
+  const merged: Array<[number, number]> = [valid[0]];
+  for (const [start, end] of valid.slice(1)) {
+    const last = merged[merged.length - 1];
+    if (start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  const segments: HighlightSegment[] = [];
+  let cursor = 0;
+  for (const [start, end] of merged) {
+    if (start > cursor) segments.push({ text: text.slice(cursor, start), highlight: false });
+    segments.push({ text: text.slice(start, end), highlight: true });
+    cursor = end;
+  }
+  if (cursor < text.length) segments.push({ text: text.slice(cursor), highlight: false });
+  return segments;
+}
+
+/** 来源条目渲染（DOMPurify 安全：先 escape 再拼 <mark>——不注入原始 HTML）。 */
+export function renderHighlightedSnippet(text: string, spans: number[][] | undefined): string {
+  return highlightSegments(text, spans)
+    .map((seg) => (seg.highlight ? `<mark class="cite-hit">${escapeHtml(seg.text)}</mark>` : escapeHtml(seg.text)))
+    .join("");
+}
