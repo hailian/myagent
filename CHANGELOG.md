@@ -7,6 +7,13 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#18 OTel LLM 子 span）
+
+> 对照面试十二问补齐的缺口之可观测篇（Q12：全链路 trace 的模型调用段）。核心问题：OTel 桥只导出 run 总 span + tool.\* 子 span——model span 的 docstring 声称有、代码无分支（已知边界），模型调用的时长/token/成本在 trace 里不可见。核心决策：复用 #17 已建的事件协议（llm.request ↔ message.completed 天然配对，零新事件），终态导出时 FIFO 配对两者产出 llm.chat.* span（属性：model/input_tokens/output_tokens/cost）——桥不可用时零开销原契约不变。
+
+- **runner**：`_export_otel_spans` 新增 LLM_REQUEST/MESSAGE_COMPLETED 分支——llm.request 记开始时间与模型名，message.completed 的 usage 载荷配对出 span；无 completed 配对的孤儿 request 不产出 span（防御）。
+- 回归 4 条（`tests/test_otel_llm_span.py` 全部离线，假桥记录导出调用）：token 属性/与 run/tool span 共存/桥不可用零导出/孤儿 request 防御。已知偶发用例复跑通过。基线：**732 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#11 前端引用原文 spans 高亮）
 
 > 对照面试十二问补齐的缺口之前端篇（Q9：引用溯源"高亮原文出处"）。核心问题：后端 provenance.resolve_citations 早已回填句级 spans（被支撑结论的原文区间），前端 Citation.spans 类型也声明了，但组件零消费——来源条目只有标题 + tooltip 片段，用户看不到"结论对应原文哪一段"。核心决策：高亮逻辑做成纯函数（区间排序/合并/越界防御），与 citations.ts 既有两段式渲染同口径；重叠区间合并避免 <mark> 碎片；HTML 转义先行（注入安全）；有 spans 且有 snippet 时才展开"原文依据"折叠块，无 spans 的来源条目零变化。

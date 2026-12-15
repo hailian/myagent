@@ -1296,6 +1296,10 @@ class AgentRunner:
                 attributes={"run_id": run.id, "session_id": run.session_id, "steps": run.usage.get("steps", 0)},
             )
             tool_start: dict[str, float] = {}
+            # LLM 子 span（面试缺口 #18）：llm.request（#17 输入快照事件）标记调用
+            # 开始，message.completed 的 usage 载荷标记结束并带 token 属性——
+            # 全链路 trace 里此前只有 run 总 span + tool.*，模型调用时长/成本不可见
+            llm_starts: list[tuple[float, str]] = []
             for event in events:
                 if event.type == EventType.TOOL_CALL.value:
                     tool_start[str(event.data.get("tool_call_id"))] = event.timestamp
@@ -1308,6 +1312,26 @@ class AgentRunner:
                         end_ts=event.timestamp,
                         status="ok" if event.data.get("success") else "error",
                         attributes={"tool": event.data.get("tool"), "run_id": run.id},
+                    )
+                elif event.type == EventType.LLM_REQUEST.value:
+                    llm_starts.append((event.timestamp, str(event.data.get("model") or run.agent)))
+                elif event.type == EventType.MESSAGE_COMPLETED.value and llm_starts:
+                    # 配对最近的 llm.request（事件协议同源：每次模型调用恰好
+                    # 一次 request → 一次 completed，顺序执行下 FIFO 配对成立）
+                    start_ts, model = llm_starts.pop(0)
+                    usage = event.data.get("usage") or {}
+                    bridge.export_finished_span(
+                        f"llm.chat.{model}",
+                        start_ts=start_ts,
+                        end_ts=event.timestamp,
+                        status="ok",
+                        attributes={
+                            "model": model,
+                            "run_id": run.id,
+                            "input_tokens": int(usage.get("input_tokens") or 0),
+                            "output_tokens": int(usage.get("output_tokens") or 0),
+                            "cost": float(usage.get("cost") or 0.0),
+                        },
                     )
         except Exception:  # noqa: BLE001 - observability must never break persistence
             logger.debug("otel export failed", exc_info=True)
