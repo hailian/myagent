@@ -35,6 +35,8 @@ _TIER_REFERENCE_PRICE = {"small": (0.15, 0.6), "medium": (1.0, 4.0), "large": (8
 def _openai_llm_from_spec(spec: ModelSpec) -> OpenAICompatLLM:
     params = dict(spec.params)
     max_tokens_field = params.pop("max_tokens_field", None) or "max_tokens"
+    # 前缀缓存（面试缺口 #13）：从 params 摘出（否则会混进 extra_body 发给端点）
+    prompt_cache = bool(params.pop("prompt_cache", False))
     default_params = ChatParams(
         temperature=params.pop("temperature", None),
         max_tokens=params.pop("max_tokens", None),
@@ -56,6 +58,7 @@ def _openai_llm_from_spec(spec: ModelSpec) -> OpenAICompatLLM:
         capabilities=spec.capabilities,
         stream_usage=True if spec.stream_usage is None else spec.stream_usage,
         max_tokens_field=max_tokens_field,
+        prompt_cache=prompt_cache,
     )
 
 

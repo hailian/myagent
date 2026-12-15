@@ -144,6 +144,7 @@ class OpenAICompatLLM(BaseLLM):
         parse_think_tags: bool = True,
         max_tokens_field: str = "max_tokens",  # "max_completion_tokens" for OpenAI reasoning models
         http_client: Any | None = None,
+        prompt_cache: bool = False,  # 前缀缓存断点（面试缺口 #13）：系统前缀加 cache_control
     ) -> None:
         super().__init__(
             model=model,
@@ -160,6 +161,7 @@ class OpenAICompatLLM(BaseLLM):
         self._stream_usage = stream_usage
         self._parse_think_tags = parse_think_tags
         self._max_tokens_field = max_tokens_field
+        self._prompt_cache = prompt_cache
         self._owns_client = http_client is None
         self._client = AsyncOpenAI(
             api_key=api_key or "EMPTY",  # local runtimes (Ollama/vLLM) accept any value
@@ -173,11 +175,22 @@ class OpenAICompatLLM(BaseLLM):
     # ───────────────────────── request building ─────────────────────────
     def _request_kwargs(self, messages: list[Message], params: ChatParams | None, *, stream: bool) -> dict[str, Any]:
         merged = self.params(params)
+        # 消息只转换一次：缓存断点直接标记在这个列表上（两次转换会得到两个
+        # 独立列表——标记第二个不会反映到请求体里）
+        openai_messages = messages_to_openai(messages)
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "messages": messages_to_openai(messages),
+            "messages": openai_messages,
             "stream": stream,
         }
+        # 前缀缓存断点（面试缺口 #13）：给**最后一条系统消息**加 cache_control——
+        # 系统提示 + 工具定义是每 run 前缀里最稳定最长的一段（persona/规则/工具
+        # schema），多轮对话里它逐字节重复，标记后命中 KV 缓存（Anthropic 语义，
+        # 经 OpenAI 兼容网关同样生效；不支持的端点忽略该字段）。
+        if self._prompt_cache or merged.prompt_cache:
+            system_msgs = [m for m in openai_messages if m.get("role") == "system"]
+            if system_msgs:
+                system_msgs[-1]["cache_control"] = {"type": "ephemeral"}
         for key in ("temperature", "top_p", "stop", "tool_choice"):
             if (value := getattr(merged, key)) is not None:
                 kwargs[key] = value

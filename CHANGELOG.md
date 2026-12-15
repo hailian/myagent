@@ -7,6 +7,15 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#13 前缀缓存主动标记）
+
+> 对照面试十二问补齐的缺口之模型调度篇（Q10：应用层缓存相同前缀的 Prompt 降低单位 Token 成本）。核心问题：此前只有被动计费（Usage.cached_tokens 从响应解析 + 折扣价），请求侧从不主动声明可缓存前缀——多轮对话里逐字节重复的系统提示/工具定义每次全价计费。核心决策：给**最后一条系统消息**加 `cache_control={"type": "ephemeral"}` 断点（Anthropic 语义，经 OpenAI 兼容网关同样生效；不支持该字段的端点忽略它，零兼容风险）；系统提示 + 工具定义是每 run 前缀里最稳定最长的段，正是缓存价值最大的部分；开关默认关（ModelSpec.params.prompt_cache），零配置行为不变。
+
+- **ChatParams**：新增 `prompt_cache: bool | None`——逐调用可覆盖模型级默认。
+- **OpenAICompatLLM**：构造参数 `prompt_cache`；`_request_kwargs` 转换消息一次后给最后一条系统消息打 cache_control 断点（修复初版两次转换列表独立导致标记丢失的 bug）。
+- **装配链**：`_openai_llm_from_spec` 从 `spec.params.prompt_cache` 读取并 pop（防混进 extra_body 发给端点）。
+- 回归 5 条（`tests/test_prompt_cache.py` 全部离线）：断点标记位置（最后一条系统消息、前面的不带）/默认关闭无字段/逐调用覆盖/无系统消息防御/spec 级透传。已知偶发用例复跑通过。基线：**738 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#18 OTel LLM 子 span）
 
 > 对照面试十二问补齐的缺口之可观测篇（Q12：全链路 trace 的模型调用段）。核心问题：OTel 桥只导出 run 总 span + tool.\* 子 span——model span 的 docstring 声称有、代码无分支（已知边界），模型调用的时长/token/成本在 trace 里不可见。核心决策：复用 #17 已建的事件协议（llm.request ↔ message.completed 天然配对，零新事件），终态导出时 FIFO 配对两者产出 llm.chat.* span（属性：model/input_tokens/output_tokens/cost）——桥不可用时零开销原契约不变。
