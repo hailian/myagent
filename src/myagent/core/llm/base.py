@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
@@ -85,6 +86,9 @@ class LLMResponse(BaseModel):
     provider: str | None = None
     latency_ms: float = 0.0
     ttft_ms: float | None = None
+    # 批量推理（面试缺口 #14）：chat_batch 中的失败请求以此承载——
+    # 正常 chat 路径恒为 None（pydantic 不能直接存异常对象，存 str）
+    error: str | None = None
 
     @property
     def tool_calls(self) -> list[ToolCall]:
@@ -344,6 +348,32 @@ class BaseLLM(ABC):
         response = accumulator.response(provider=self.kind)
         response.usage.cost = self.cost(response.usage)
         return response
+
+    async def chat_batch(self, requests: list[tuple[list[Message], ChatParams | None]]) -> list[LLMResponse]:
+        """批量推理（面试缺口 #14）：并发执行多个独立 chat 请求。
+
+        用 asyncio.gather 并发——多个独立调用（评测多用例、supervisor fanout
+        子代理）共享同一 HTTP 连接池，降低单位请求延迟与连接开销。各请求
+        独立成败（return_exceptions=True），失败的以 LLMError 占位而非中断整批。
+        """
+        if not requests:
+            return []
+        results = await asyncio.gather(*(self.chat(msgs, params) for msgs, params in requests), return_exceptions=True)
+        outputs: list[LLMResponse] = []
+        for result in results:
+            if isinstance(result, BaseException):
+                # 失败请求以 error 字段承载（str——pydantic 不直接存异常对象），
+                # 成功请求原样；不中断整批
+                outputs.append(
+                    LLMResponse(
+                        message=Message(role=Role.ASSISTANT, content="(batch request failed)"),
+                        provider=self.kind,
+                        error=f"{result.__class__.__name__}: {result}",
+                    )
+                )
+            else:
+                outputs.append(result)
+        return outputs
 
     def close(self) -> None:  # noqa: B027 - optional hook, not a required protocol
         """Release underlying clients (override when needed)."""

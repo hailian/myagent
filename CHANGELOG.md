@@ -7,6 +7,13 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#14 chat 批量推理聚合）
+
+> 对照面试十二问补齐的缺口之模型调度篇（Q10：批量推理降低单位 Token 成本）。核心问题：chat 层无并发聚合——评测多用例、supervisor fanout 子代理等独立调用场景逐个串行，连接与延迟开销随用例数线性放大。核心决策：BaseLLM.chat_batch 用 asyncio.gather 并发执行多个独立请求（共享 HTTP 连接池），结果按请求序保序返回；各请求独立成败（return_exceptions=True），失败的以 LLMResponse.error（str）占位而非中断整批——批量场景的隔离语义。
+
+- **BaseLLM**：新增 `chat_batch(requests: list[tuple[list[Message], ChatParams | None]]) -> list[LLMResponse]`——空列表零请求；失败请求 error 字段承载 `ClassName: message`（pydantic 不直接存异常对象），正常 chat 路径该字段恒 None（向后兼容）。
+- 回归 5 条（`tests/test_chat_batch.py` 全部离线，脚本化假 LLM）：并发全成功/空列表/部分失败不中断/保序/真并发验证（max_concurrent > 1）。已知偶发用例复跑通过。基线：**751 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#19 seed 支持 + 一等指标）
 
 > 对照面试十二问补齐的缺口之可观测篇（Q12：输入快照 + 固定 temperature/seed 重放复现）。核心问题：seed 无专用配置（ChatParams 无字段，仅能经 model spec extra_body 透传）；工具调用失败率、RAG 引用命中率散在事件级数据里，无一等指标可接告警。核心决策：ChatParams.seed 一等公民（seed=0 合法，与其他参数同 merge 语义）——与 #17 输入快照组合成完整复现条件；Metrics 加 rate/tool_failure_rate/citation_hit_rate 三个比率聚合方法，消费方不再各自算口径。
