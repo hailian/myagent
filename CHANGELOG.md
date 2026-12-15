@@ -7,6 +7,14 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#19 seed 支持 + 一等指标）
+
+> 对照面试十二问补齐的缺口之可观测篇（Q12：输入快照 + 固定 temperature/seed 重放复现）。核心问题：seed 无专用配置（ChatParams 无字段，仅能经 model spec extra_body 透传）；工具调用失败率、RAG 引用命中率散在事件级数据里，无一等指标可接告警。核心决策：ChatParams.seed 一等公民（seed=0 合法，与其他参数同 merge 语义）——与 #17 输入快照组合成完整复现条件；Metrics 加 rate/tool_failure_rate/citation_hit_rate 三个比率聚合方法，消费方不再各自算口径。
+
+- **ChatParams**：新增 `seed: int | None` 字段；`_request_kwargs` seed 非 None 时进请求体（默认不发，端点随机行为不变）。
+- **Metrics**（observability/metrics.py）：`_match` 部分标签求和（labels 空 = 聚合全部标签组合）；`rate` 支持 numerator_extra（分子附加约束）；`tool_failure_rate`（error/全部）、`citation_hit_rate`（cited/(cited+uncited)）——数据源是既有 tool_calls_total 与新增的 kb_citations_total（runner._finalize_success 引用解析后按 cited 标签计数）。
+- 回归 8 条（`tests/test_seed_metrics.py` 全部离线）：seed 透传/默认不发/seed=0 合法/merge 语义；失败率单工具与全工具聚合/无数据返回 0；引用命中率；/metrics 文本导出含原始计数。已知偶发用例复跑通过。基线：**746 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#13 前缀缓存主动标记）
 
 > 对照面试十二问补齐的缺口之模型调度篇（Q10：应用层缓存相同前缀的 Prompt 降低单位 Token 成本）。核心问题：此前只有被动计费（Usage.cached_tokens 从响应解析 + 折扣价），请求侧从不主动声明可缓存前缀——多轮对话里逐字节重复的系统提示/工具定义每次全价计费。核心决策：给**最后一条系统消息**加 `cache_control={"type": "ephemeral"}` 断点（Anthropic 语义，经 OpenAI 兼容网关同样生效；不支持该字段的端点忽略它，零兼容风险）；系统提示 + 工具定义是每 run 前缀里最稳定最长的段，正是缓存价值最大的部分；开关默认关（ModelSpec.params.prompt_cache），零配置行为不变。

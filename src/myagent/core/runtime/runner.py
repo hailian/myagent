@@ -1084,6 +1084,16 @@ class AgentRunner:
         resolution = resolve_citations(final_content, evidence) if (evidence is not None and final_content) else None
         run.citations = evidence.citations() if resolution is not None else result.citations
         if run.citations:
+            # 引用命中率计数（面试缺口 #19）：cited True/False 各计一次——
+            # citation_hit_rate = cited/(cited+uncited)，命中率走低说明答案在脱离
+            # 检索上下文作答（幻觉面扩大），可直接接告警
+            metrics = getattr(self.services, "metrics", None)
+            if metrics is not None:
+                for citation in run.citations:
+                    metrics.incr(
+                        "kb_citations_total",
+                        {"agent": spec.name, "cited": "true" if citation.get("cited") else "false"},
+                    )
             # 引用随最终消息持久化：控制台刷新/重开会话后对话里的引用不再消失
             # （原先 metadata.citations 全库零写入点，ChatView 历史读到的恒为空）
             result.final.metadata["citations"] = run.citations

@@ -74,6 +74,68 @@ class Metrics:
             self._histograms[key] = histogram
         histogram.observe(value)
 
+    # ─────────────────── 一等指标（面试缺口 #19） ───────────────────
+    # 从事件级数据聚合出可直接告警的运营指标：工具调用失败率、RAG 引用命中率。
+    # 计数走既有 incr（tool_calls_total / kb_citations_total），本模块提供
+    # 比率聚合——避免消费方各自算口径。
+    @staticmethod
+    def _match(counters: dict[tuple[str, tuple], float], name: str, labels: dict[str, str] | None) -> float:
+        """按部分标签求和：labels 为空时聚合该指标全部标签组合。"""
+        total = 0.0
+        wanted = labels or {}
+        for (counter_name, counter_labels), value in counters.items():
+            if counter_name != name:
+                continue
+            items = dict(counter_labels)
+            if all(items.get(k) == v for k, v in wanted.items()):
+                total += value
+        return total
+
+    def rate(
+        self,
+        numerator: str,
+        denominator: str,
+        labels: dict[str, str] | None = None,
+        *,
+        numerator_extra: dict[str, str] | None = None,
+    ) -> float:
+        """分子/分母计数器比率（0~1）；分母为 0 时返回 0（不告警空转）。
+
+        labels 为空时聚合该指标全部标签组合；numerator_extra 只在分子上附加
+        约束（如失败率：分母 = 全部调用，分子 = status=error 的调用）。
+        """
+        wanted = dict(labels or {})
+        num = self._match(self._counters, numerator, {**wanted, **(numerator_extra or {})})
+        den = self._match(self._counters, denominator, wanted)
+        if den <= 0:
+            return 0.0
+        return num / den
+
+    def tool_failure_rate(self, labels: dict[str, str] | None = None) -> float:
+        """工具调用失败率 = error 计数 / 全部计数。
+
+        labels 为空时聚合全部工具；带 tool 标签时单工具口径。
+        """
+        return self.rate(
+            "tool_calls_total",
+            "tool_calls_total",
+            labels,
+            numerator_extra={"status": "error"},
+        )
+
+    def citation_hit_rate(self, labels: dict[str, str] | None = None) -> float:
+        """RAG 引用命中率 = cited 引用数 / 引用总数（正文 [n] 命中证据台账的比例）。
+
+        检索类工具结果 metadata.citations 由 EvidencePool 登记，cited=True 表示
+        正文实际引用——命中率低意味着答案脱离检索上下文（幻觉面）。
+        """
+        return self.rate(
+            "kb_citations_total",
+            "kb_citations_total",
+            labels,
+            numerator_extra={"cited": "true"},
+        )
+
     # ───────────────────────── exposition ─────────────────────────
     def render(self) -> str:
         lines: list[str] = []

@@ -194,6 +194,10 @@ class OpenAICompatLLM(BaseLLM):
         for key in ("temperature", "top_p", "stop", "tool_choice"):
             if (value := getattr(merged, key)) is not None:
                 kwargs[key] = value
+        # 随机种子（面试缺口 #19）：固定 seed 后同输入同参数可复现——与 #17
+        # 输入快照组合成完整复现条件（拿快照 + seed 离线重放）
+        if merged.seed is not None:
+            kwargs["seed"] = merged.seed
         if max_tokens := merged.max_tokens or self.max_output_tokens:
             kwargs[self._max_tokens_field] = max_tokens
         if merged.tools:

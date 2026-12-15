@@ -56,6 +56,9 @@ class ChatParams(BaseModel):
     # 前缀缓存（面试缺口 #13）：True 时给系统提示/工具定义加 cache_control 断点
     # （Anthropic 风格）——同前缀的重复调用命中 KV 缓存降本。None = 跟随模型级默认。
     prompt_cache: bool | None = None
+    # 随机种子（面试缺口 #19）：固定 seed 后同输入同参数可复现（#17 输入快照 +
+    # seed = 完整复现条件）。None = 端点默认随机。
+    seed: int | None = None
 
     def merge(self, overrides: ChatParams | None) -> ChatParams:
         """Layer ``overrides`` on top of ``self``.
