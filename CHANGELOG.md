@@ -7,6 +7,14 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#9 chunk 级增量同步）
+
+> 对照面试十二问补齐的缺口之企业 RAG 篇（Q8）。核心问题：文档更新原先是"文档级删旧重插"——同标题更新先删整篇旧文档再全量重分块/重嵌入，改一个错别字也重算全部段落的向量（嵌入是 RAG 最贵的操作），且 chunk id 全变、外部引用失效。核心决策：chunks 表加 `content_hash` 版本列（旧库 ADD COLUMN 迁移，零配置升级），按段落内容哈希 diff——未变段落复用旧向量（只嵌变化段落）、被删段落 prune、文档行原地更新（chunk id 稳定）；旧库无指纹或首入库退回全量嵌入（保守安全）；嵌入失败时旧文档原样保留的保证不变（先算 diff、后动库）。
+
+- **存储层**：`StoredChunk.content_hash` 字段；SQLite chunks 表加列 + 旧库迁移；`add_chunks` 写指纹；新增 `get_chunks`（diff 基线）与 `prune_chunks`（删除不在新集合内的段落，SQLite 与 Qdrant 双实现，Qdrant 按 payload chunk_id 过滤删除）；Qdrant payload 加 content_hash。
+- **服务层**：`ingest_text` 替换分支改为段落级 diff——按 content_hash 求新旧段落差集，变化段落批量嵌入、未变段落直接取旧向量，prune 被删段落并同步 BM25 索引；文档行原地更新（同 id 重写元数据）。
+- 回归 2 条（`tests/test_rag.py`）：同标题更新语义（文档原地更新、chunk 数稳定、旧措辞 prune）+ **增量同步专测**（5 段改 1 段：嵌入调用从全量降到 1 次，`embedder.calls` 精确断言）；`test_round6_fixes` 的替换语义断言同步更新（原地更新 vs 新 id——有意语义变更，嵌入失败保旧文档的保证不变）。基线：**707 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#5 任意点 Checkpoint 续跑）
 
 > 对照面试十二问补齐的缺口之长任务可靠性篇（Q3）。核心问题：恢复能力原先精确锚定在"审批停车点"——进程崩溃在非审批态只能由 reconcile_orphan_runs 把整 run 置 failed，不能从中间步骤续跑；30 分钟长任务崩一次全部作废。核心决策：检查点即事件流与会话历史（每次工具结果 add 进消息即落库、run_events 存全过程、run.usage 存预算消耗），不新建 checkpoint 表——已有数据就是检查点；恢复 = 以现有消息为新起点重建循环，"再走一轮"（模型已见过全部历史，不会重做已完成步骤）；预算从 run.usage 续算（步数/工具调用/成本/墙钟剩余），不因续跑刷新；原子认领防止并发续跑双执行。

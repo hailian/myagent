@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import logging
 import time
 from collections.abc import Callable
@@ -215,17 +216,49 @@ class KnowledgeService:
         # 分块离载事件循环（全库核对七 低项）：ingest_file 已把解析放在线程里，本路径却同步直跑——
         # 2M 字符实测 131ms 停顿，与 AGENTS「CPU 密集活走 run_sync」的约定不一致
         chunks = await _to_thread(
-            functools.partial(
-                chunk_with_metadata, text, size=chunk_size, overlap=chunk_overlap, title=title, page_map=page_map
-            )
+            functools.partial(chunk_with_metadata, text, size=chunk_size, overlap=chunk_overlap, title=title, page_map=page_map)
         )
-        vectors = await self.embedder.embed([c["text"] for c in chunks])
-        # 先嵌入、后删旧（全库核对六 中-3）：原顺序先删旧文档再嵌入——嵌入端点
-        # 瞬时不可用（LLMError）时旧文档已删、新文档未写，同标题更新变成数据丢失
-        # （实测库由 1 篇变 0 篇）。replace_existing 是默认值，控制台/CLI 的常规
-        # 更新都走这条路；失败抛错时旧文档原样保留，重试即可。
+        # 段落内容指纹（面试点 #9 增量同步）：未变的段落复用旧向量，省去重新嵌入
+        for c in chunks:
+            c["content_hash"] = hashlib.sha256(c["text"].encode("utf-8")).hexdigest()
+        # 增量替换（面试点 #9）：同标题更新不再"删旧重插"——按 content_hash 段落级
+        # diff：未变段落直接复用旧向量（省去嵌入调用）、新增/修改段落只嵌这些、
+        # 被删段落 prune。旧文档行保留（同文档 id 重写元数据），检索的 chunk id
+        # 因此稳定，外部引用不失效。无旧文档或旧库无指纹（升级前数据）时退回
+        # 全文嵌入（保守安全，不猜）。
+        existing = None
         if replace_existing:
-            await self._delete_same_title(kb, title, principal=principal)
+            for doc in await self.list_documents(kb, principal=principal):
+                if doc.title == title:
+                    existing = doc
+                    break
+        document_id = existing.id if existing is not None else new_id("doc")
+        reused_vectors: dict[int, Any] = {}
+        if existing is not None:
+            old_chunks = await _to_thread(self.store.get_chunks, existing.id, scope=scope)
+            old_by_hash = {c.content_hash: c for c in old_chunks if c.content_hash}
+            changed = [i for i, c in enumerate(chunks) if c["content_hash"] not in old_by_hash]
+            if changed:
+                new_vectors = await self.embedder.embed([chunks[i]["text"] for i in changed])
+                for pos, i in enumerate(changed):
+                    reused_vectors[i] = new_vectors[pos]
+            for i, c in enumerate(chunks):
+                old = old_by_hash.get(c["content_hash"])
+                if old is not None:
+                    reused_vectors[i] = old.embedding
+            await _to_thread(self.store.prune_chunks, existing.id, {f"{document_id}:{c['index']}" for c in chunks}, scope=scope)
+            # BM25 同步移除被删段落（delete_document 的索引清理同款口径）
+            new_ids = {f"{document_id}:{c['index']}" for c in chunks}
+            for key in [item for item in self._bm25_by_key if self._index_covers(item, scope.tenant, kb)]:
+                async with self._index_lock(key):
+                    index = self._bm25_by_key.get(key)
+                    if index is None:
+                        continue
+                    for chunk_id in [cid for cid in index.ids() if cid.startswith(f"{document_id}:") and cid not in new_ids]:
+                        index.remove(chunk_id)
+        else:
+            vectors = await self.embedder.embed([c["text"] for c in chunks])
+        vectors = [reused_vectors.get(i, vectors[i] if existing is None else None) for i in range(len(chunks))]
         stored = [
             StoredChunk(
                 id=f"{document_id}:{c['index']}",
@@ -237,6 +270,7 @@ class KnowledgeService:
                 page=c.get("page"),
                 heading=c.get("heading", ""),
                 tenant=scope.tenant,
+                content_hash=c["content_hash"],
             )
             for i, c in enumerate(chunks)
         ]
@@ -477,9 +511,7 @@ class KnowledgeService:
         # 进不了重排视野。池大小 = max(top_k, reranker.max_candidates)。
         pool = self._candidate_pool(top_k, rerank=rerank)
         hits = await self._search_one(query, chunks, bm25_index, pool=pool)
-        return await self._finalize(
-            query, hits, scope=scope, kb=kb, top_k=top_k, will_rerank=will_rerank, started=started
-        )
+        return await self._finalize(query, hits, scope=scope, kb=kb, top_k=top_k, will_rerank=will_rerank, started=started)
 
     async def search_with_rewrite(
         self,
@@ -573,9 +605,7 @@ class KnowledgeService:
             channels.append((plan.hyde, True))
         # 一次批量嵌入：词法路由的通道不消耗嵌入（query_vec=None 走纯词法），
         # 其余通道（含 HyDE 纯向量腿）统一进入这一个 embed 调用
-        need_vec = [
-            i for i, (text, vector_only) in enumerate(channels) if vector_only or self.retriever.route(text) != "lexical"
-        ]
+        need_vec = [i for i, (text, vector_only) in enumerate(channels) if vector_only or self.retriever.route(text) != "lexical"]
         vectors: dict[int, Any] = {}
         if need_vec:
             batch = await self.embedder.embed([channels[i][0] for i in need_vec])
@@ -605,9 +635,7 @@ class KnowledgeService:
         channel_hits: list[list[RetrievedChunk]] = [outcomes[0]]
         for i, outcome in enumerate(outcomes[1:], start=1):
             if isinstance(outcome, BaseException):
-                logger.warning(
-                    "rewrite channel %d (%.40s…) failed — dropped: %s", i, channels[i][0], outcome.__class__.__name__
-                )
+                logger.warning("rewrite channel %d (%.40s…) failed — dropped: %s", i, channels[i][0], outcome.__class__.__name__)
                 plan.channel_errors += 1
                 channel_hits.append([])
             else:
@@ -616,9 +644,7 @@ class KnowledgeService:
             return channel_hits[0]  # 无有效派生通道：原问题结果原样返回（单查询等价）
         return self._fuse_channels(channels, channel_hits)
 
-    def _fuse_channels(
-        self, channels: list[tuple[str, bool]], channel_hits: list[list[RetrievedChunk]]
-    ) -> list[RetrievedChunk]:
+    def _fuse_channels(self, channels: list[tuple[str, bool]], channel_hits: list[list[RetrievedChunk]]) -> list[RetrievedChunk]:
         """跨通道 RRF（复用 retriever.rrf_fuse）：去重合并、回填最优腿分与命中通道列表。
 
         融合后 score/fused_score 为跨通道 RRF 分（单通道融合分被覆盖，各腿分取该块
@@ -696,8 +722,7 @@ class KnowledgeService:
         # 仅 admin（无论当前是否存在失配块）；SQLite 路径按发起者作用域过滤
         if hasattr(self.store, "recreate_collection_for_dim") and not scope.all_tenants:
             raise PermissionDeniedError(
-                "Qdrant 类存储的维度重建删除并重建共享集合，物理上影响全部租户——"
-                "请以 admin（* 通配权限）执行 kb-reembed"
+                "Qdrant 类存储的维度重建删除并重建共享集合，物理上影响全部租户——请以 admin（* 通配权限）执行 kb-reembed"
             )
         dims = await _to_thread(self.store.dim_histogram, kb, scope=scope)
         probe = (await self.embedder.embed(["dimension probe"]))[0]

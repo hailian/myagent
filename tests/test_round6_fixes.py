@@ -327,11 +327,12 @@ async def test_replace_existing_keeps_old_document_when_embed_fails(tmp_path):
     docs = await svc.list_documents("default")
     assert len(docs) == 1 and docs[0].id == old.id, "嵌入失败不得删除旧文档"
 
-    # 成功路径仍是"同标题替换"语义
+    # 成功路径仍是"同标题替换"语义（面试点 #9 增量同步：文档行原地更新、chunk id
+    # 稳定——未变段落复用旧向量；嵌入失败时旧文档原样保留的保证不变）
     svc.embedder = FakeEmbedder()
     new = await svc.ingest_text("保修政策：整机保修 36 个月。", title="保修政策", kb="default")
     docs = await svc.list_documents("default")
-    assert len(docs) == 1 and docs[0].id == new.id and docs[0].id != old.id
+    assert len(docs) == 1 and docs[0].id == old.id and docs[0].id == new.id
 
 
 # ───────────────────────── 中-15：Qdrant 全新部署/维度不匹配的可操作错误 ─────────────────────────

@@ -164,9 +164,7 @@ class QdrantVectorStore:
     def _scroll_all(self, collection: str, flt: Any, *, with_vectors: bool = False) -> list[Any]:
         """带偏移翻页的 scroll（全库核对一 中-19：原单页 limit——超过 1000/10000 条
         的部分静默不可见）。"""
-        points, offset = self._client.scroll(
-            collection, scroll_filter=flt, limit=self._page_size, with_vectors=with_vectors
-        )
+        points, offset = self._client.scroll(collection, scroll_filter=flt, limit=self._page_size, with_vectors=with_vectors)
         out = list(points)
         while offset is not None:
             points, offset = self._client.scroll(
@@ -350,6 +348,38 @@ class QdrantVectorStore:
                 )
             )
         return out
+
+    def prune_chunks(self, document_id: str, keep_ids: set[str], *, scope: KbScope | None = None) -> int:
+        """删除该文档下不在 keep_ids 的 chunk point（增量同步：被删改的段落）。"""
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+        if not self._chunks_collection_ready() or not keep_ids:
+            # keep_ids 为空：整文档段落全删
+            flt = _scope_filter(scope)
+            doc_cond = FieldCondition(key="document_id", match=MatchValue(value=document_id))
+            if flt is not None:
+                flt.must.append(doc_cond)
+            else:
+                flt = Filter(must=[doc_cond])
+            self._client.delete(_COLLECTION_CHUNKS, points_selector=flt)
+            return 0
+        removed = 0
+        flt = _scope_filter(scope)
+        doc_cond = FieldCondition(key="document_id", match=MatchValue(value=document_id))
+        if flt is not None:
+            flt.must.append(doc_cond)
+        else:
+            flt = Filter(must=[doc_cond])
+        points = self._client.scroll(_COLLECTION_CHUNKS, scroll_filter=flt, limit=1000, with_vectors=False)[0]
+        stale = [
+            str(uuid.uuid5(uuid.NAMESPACE_URL, p.payload.get("chunk_id", "")))
+            for p in points
+            if p.payload.get("chunk_id") not in keep_ids
+        ]
+        if stale:
+            self._client.delete(_COLLECTION_CHUNKS, points_selector=stale)
+            removed = len(stale)
+        return removed
 
     def recreate_collection_for_dim(self, dim: int) -> None:
         """维度迁移专用：删除并按新维度重建 chunks 集合（全库核对一 中-19）。

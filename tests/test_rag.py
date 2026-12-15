@@ -42,13 +42,12 @@ FAQ_MD = """# 常见问题
 会员积分有效期为 12 个月。
 """
 
+
 async def _chunks(service, kb_name):  # noqa: ANN001, ANN202
     """list_chunks 已随第七轮死代码清理移除；测试用 store.all_chunks 直读（线程池离载）。"""
     from myagent.rag.store import _to_thread
 
     return await _to_thread(service.store.all_chunks, kb_name)
-
-
 
 
 @pytest.fixture
@@ -361,7 +360,9 @@ def test_ocr_deskew_correction():
 
     img = np.full((900, 700, 3), 255, np.uint8)
     for y in range(120, 820, 70):
-        cv2.putText(img, "The quick brown fox jumps over the lazy dog", (50, y), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA)
+        cv2.putText(
+            img, "The quick brown fox jumps over the lazy dog", (50, y), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2, cv2.LINE_AA
+        )
 
     matrix = cv2.getRotationMatrix2D((350, 450), 3.0, 1.0)
     tilted = cv2.warpAffine(img, matrix, (700, 900), flags=cv2.INTER_LINEAR, borderValue=(255, 255, 255))
@@ -943,7 +944,9 @@ async def test_cross_encoder_real_inference():
 
     reranker = CrossEncoderReranker(cache_dir="data/models/reranker")
     chunks = [
-        RetrievedChunk(chunk_id="c1", document_id="d", kb="kb", title="t", source="", text="退货需在签收后 7 天内申请", score=0.1),
+        RetrievedChunk(
+            chunk_id="c1", document_id="d", kb="kb", title="t", source="", text="退货需在签收后 7 天内申请", score=0.1
+        ),
         RetrievedChunk(chunk_id="c2", document_id="d", kb="kb", title="t", source="", text="会员积分 12 个月有效", score=0.2),
     ]
     reranked = await reranker.rerank("怎么申请退货", chunks)
@@ -1004,13 +1007,15 @@ async def test_permissions_gate_ingest_and_search(kb: KnowledgeService, tmp_path
 
 
 async def test_ingest_same_title_replaces_existing(kb: KnowledgeService):
-    """同 kb+title 二次入库视为更新（去重）：旧文档删除、内容替换；False 恢复追加旧行为。"""
+    """同 kb+title 二次入库视为更新（去重）：文档行原地更新、chunk 段落级 diff——
+    未变段落复用旧向量，被删段落 prune，检索只命中新内容（面试点 #9 增量同步）。"""
     first = await kb.ingest_text("旧版本内容：一年保修", title="产品手册", kb="docs")
     assert (await kb.stats("docs"))["documents"] == 1
     second = await kb.ingest_text("新版本内容：两年保修", title="产品手册", kb="docs")
-    assert second.id != first.id
+    # 增量同步语义：文档行原地更新（id 稳定——chunk id 与外部引用因此不失效）
+    assert second.id == first.id
     stats = await kb.stats("docs")
-    assert stats == {"documents": 1, "chunks": stats["chunks"]}  # 仍只有一篇（旧块被级联删除）
+    assert stats == {"documents": 1, "chunks": stats["chunks"]}  # 仍只有一篇（旧段落被 prune）
     hits = await kb.search("保修", top_k=5)
     assert all("一年保修" not in hit.text for hit in hits)  # 旧块不再被检索
     # 追加旧行为（False）
@@ -1146,9 +1151,7 @@ async def test_qdrant_store_auto_dim_pagination_and_migration(tmp_path):
     for i in range(25):
         vec = np.zeros((64,), dtype=np.float32)
         vec[i] = 1.0
-        chunks.append(
-            StoredChunk(id=f"c{i}", document_id="d", kb="kb", index=i, text=f"第 {i} 块内容", embedding=vec)
-        )
+        chunks.append(StoredChunk(id=f"c{i}", document_id="d", kb="kb", index=i, text=f"第 {i} 块内容", embedding=vec))
     assert store.add_chunks(chunks) == 25
     assert len(store.all_chunks("kb")) == 25, "翻页后应取回全部块（修复前单页截断）"
     # 维度迁移：换 32 维 → update_embedding 触发重建；reembed 流程随后整批回填
@@ -1173,7 +1176,6 @@ async def test_qdrant_reembed_refills_all_kbs(tmp_path):
     选中 KB 的失配块：未选中 KB 的向量连同选中 KB 的已匹配块一起被静默清空。"""
     import contextlib
     import gc
-
 
     try:
         from myagent.rag.qdrant_store import QdrantVectorStore
@@ -1278,7 +1280,9 @@ def test_vector_store_concurrent_writes_do_not_crash(tmp_path):
                 store.add_document(doc)
                 store.add_chunks(
                     [
-                        StoredChunk(id=f"{doc.id}:{c.index}", document_id=doc.id, kb="kb", index=c.index, text=c.text, embedding=v)
+                        StoredChunk(
+                            id=f"{doc.id}:{c.index}", document_id=doc.id, kb="kb", index=c.index, text=c.text, embedding=v
+                        )
                         for c, v in zip(chunks, vecs, strict=False)
                     ]
                 )
@@ -1319,9 +1323,13 @@ def test_qdrant_dim_mismatch_actionable_error(tmp_path):
         pytest.skip("qdrant-client 未安装")
 
     store = QdrantVectorStore(str(tmp_path / "q"), dim=64)
-    store.add_chunks([StoredChunk(id="c1", document_id="d", kb="kb", index=0, text="x", embedding=np.ones((64,), dtype=np.float32))])
+    store.add_chunks(
+        [StoredChunk(id="c1", document_id="d", kb="kb", index=0, text="x", embedding=np.ones((64,), dtype=np.float32))]
+    )
     with pytest.raises(Exception) as exc_info:  # noqa: PT011 - 断言领域错误与指引，见下
-        store.add_chunks([StoredChunk(id="c2", document_id="d", kb="kb", index=1, text="y", embedding=np.ones((128,), dtype=np.float32))])
+        store.add_chunks(
+            [StoredChunk(id="c2", document_id="d", kb="kb", index=1, text="y", embedding=np.ones((128,), dtype=np.float32))]
+        )
     assert "kb-reembed" in str(exc_info.value), f"报错必须可操作：{exc_info.value}"
     assert not isinstance(exc_info.value, ValueError), "不得透出裸 ValueError"
     with contextlib.suppress(Exception):
@@ -1344,7 +1352,10 @@ async def test_rerank_prompt_fences_candidate_content():
             seen["user"] = messages[1].content
             return Message(role="assistant", content='{"order": [1, 2, 3, 4, 5]}')
 
-    rc = [RetrievedChunk(chunk_id=str(i), document_id="d", kb="kb", title=f"t{i}", source="", text=f"内容{i}", score=0.1 * i) for i in range(1, 6)]
+    rc = [
+        RetrievedChunk(chunk_id=str(i), document_id="d", kb="kb", title=f"t{i}", source="", text=f"内容{i}", score=0.1 * i)
+        for i in range(1, 6)
+    ]
     reranked = await LLMReranker(_RecordingLLM()).rerank("退货", rc)
     assert "««« 候选 1 开始 »»»" in seen["user"], "候选必须经围栏包裹"
     assert "««« 候选 5 结束 »»»" in seen["user"]
@@ -1419,9 +1430,7 @@ async def test_search_with_rewrite_reranks_once_with_anchor(tmp_path: Path, embe
 
 
 async def test_search_with_rewrite_no_derived_matches_plain_search(tmp_path: Path, embedder: FakeEmbedder):
-    kb = KnowledgeService(
-        VectorStore(tmp_path / "kb.db"), embedder, rewriter=_StubRewriter(RewritePlan(original=""))
-    )
+    kb = KnowledgeService(VectorStore(tmp_path / "kb.db"), embedder, rewriter=_StubRewriter(RewritePlan(original="")))
     await kb.ingest_text(POLICY_MD, title="售后政策")
     plain = await kb.search("怎么申请退货退款", top_k=3)
     outcome = await kb.search_with_rewrite("怎么申请退货退款", options={"condense": True}, top_k=3)
@@ -1526,9 +1535,7 @@ async def test_derived_channel_error_recorded_in_metric_and_trace(tmp_path: Path
         VectorStore(tmp_path / "kb.db"),
         embedder,
         metrics=metrics,
-        rewriter=_StubRewriter(
-            RewritePlan(original="", standalone="二线城市住宿费标准是多少")
-        ),
+        rewriter=_StubRewriter(RewritePlan(original="", standalone="二线城市住宿费标准是多少")),
     )
     await kb.ingest_text(_TRAVEL_B, title="住宿条款", kb="travel")
 
@@ -1560,3 +1567,25 @@ async def test_candidate_pool_decouples_from_top_k(tmp_path: Path, embedder: Fak
     await kb.search("退货", top_k=3, rerank=True)
     assert reranker.candidates == [20], "top_k=3 但重排器拿到 20 个融合候选（池与 top_k 解耦）"
     assert reranker.calls == ["退货"]
+
+
+async def test_incremental_sync_reuses_vectors_for_unchanged_chunks(kb: KnowledgeService):
+    """面试点 #9：同标题更新只对变化段落重新嵌入——未变段落复用旧向量。
+    5 段中只改 1 段：嵌入调用从 5 次降到 1 次（calls 计的是 embed 批量调用数）。"""
+
+    embedder = kb.embedder
+    base = "\n\n".join(f"第 {i} 段：退货政策第 {i} 条，运费由买家承担。" for i in range(5))
+    first = await kb.ingest_text(base, title="退货政策", kb="policy", chunk_size=40, chunk_overlap=0)
+    calls_after_first = embedder.calls
+    # 同标题更新：只把第 3 段改掉，其余 4 段内容不变
+    updated = base.replace("第 3 段：退货政策第 3 条，运费由买家承担。", "第 3 段：退货政策第 3 条，运费由卖家承担。")
+    second = await kb.ingest_text(updated, title="退货政策", kb="policy", chunk_size=40, chunk_overlap=0)
+    assert second.id == first.id  # 文档行原地更新
+    # 只嵌了 1 个变化段落（而非 5 段全量）
+    assert embedder.calls - calls_after_first == 1
+    # 文档行仍一篇、chunk 数不变（段落级替换而非删旧重插）
+    stats = await kb.stats("policy")
+    assert stats["documents"] == 1 and stats["chunks"] == second.chunk_count and second.chunk_count > 1
+    # 被改段落的新措辞可被检索到（变化段落已重嵌入进库）
+    hits = await kb.search("卖家承担", top_k=5)
+    assert any("卖家承担" in hit.text for hit in hits)
