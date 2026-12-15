@@ -7,6 +7,14 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#6 前端 JSON Schema 动态表单）
+
+> 对照面试十二问补齐的缺口之前端篇（Q4）。核心问题：`GET /api/v1/tools` 的 describe() 早已返回完整 parameters（JSON Schema），但前端 ToolInfo 类型没接这字段、ToolsView 用裸 textarea 手写 JSON 调试——schema 数据到了门口没人消费。核心决策：表单生成做成纯函数模块（schema → 字段描述、值 → JSON 对象），渲染与提交解耦（同 citations.ts 口径）；后端 schema 缺失的工具退回 textarea 兜底（老 MCP 工具形态不受影响）；必填缺失在提交前拦截（不发请求），类型转换（number/boolean）失败保留原样交后端自纠错。
+
+- **纯函数层**：`web/src/lib/jsonSchemaForm.ts`——`schemaToFields`（properties 遍历：string/number/boolean/enum，required 标红星，enum 转 select）、`formValuesToArgs`（类型转换 + 必填校验返回 missing）、`initialFormValues`（default 预填）。
+- **控制台**：`web/src/api.ts` 的 ToolInfo 加 `parameters?: Record<string, unknown>`；ToolsView 调试面板改 schema 驱动表单（枚举/布尔用 select，number 用数字输入，说明文案保留），无 schema 退回原 textarea。
+- 回归 13 条（`jsonSchemaForm.test.ts` 9 条纯函数 + `toolsViewForm.test.tsx` 4 条组件：渲染字段/必填拦截/类型转换提交/无 schema 兜底）。基线：前端 vitest **124 用例**全绿，eslint + tsc build 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#1 PlanExecute depends_on 依赖编排）
 
 > 对照面试十二问补齐的缺口之架构篇（Q1 DAG）。核心问题：PlanExecute 原先是纯顺序线性计划（PLAN_PROMPT 明确"依赖用顺序表达"），无法表达"同层并行、依赖满足才执行"的 DAG 子任务。核心决策：向后兼容优先——未声明 depends_on 的计划走原顺序路径（行为逐字节不变）；声明了依赖的计划走惰性拓扑波次（同层 asyncio.gather 并行，审批停车语义不变）；失败级联 fail-fast（依赖失败步骤的下游标 skipped 不执行，不烧预算重跑）；弱模型幻觉引用不存在的依赖 id 时过滤该依赖而非让整个计划非法。

@@ -77,6 +77,7 @@ export interface Citation {
 export interface ToolInfo {
   name: string;
   description: string;
+  parameters?: Record<string, unknown>; // JSON Schema（面试点 #6：后端已返回，前端动态表单消费）
   risk_level: string;
   source: string;
   requires_approval: boolean;
