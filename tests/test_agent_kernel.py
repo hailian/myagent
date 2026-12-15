@@ -1324,3 +1324,68 @@ async def test_plan_execute_dag_skips_steps_after_dependency_failure(settings):
     assert statuses[1] == "failed"  # 上游步骤真失败（模型调用异常 → failed 级联触发点）
     assert statuses[2] == "skipped"  # 依赖失败的上游 → 下游标 skipped，不执行
     assert statuses[3] == "done"  # 无依赖兄弟照常完成
+
+
+async def test_supervisor_integration_prompt_includes_conflict_arbitration(settings):
+    """面试点 #2：多专家报告冲突时，整合提示词带冲突仲裁条款——先列差异、
+    按来源权威性裁决、无法判定时如实告知分歧。单报告不带该条款（零开销）。"""
+    from myagent.core.events import EventType
+
+    kb_a = AgentSpec(name="agent_a", mode="react", system_prompt="专家A", use_knowledge=False, max_steps=3)
+    kb_b = AgentSpec(name="agent_b", mode="react", system_prompt="专家B", use_knowledge=False, max_steps=3)
+    supervisor = AgentSpec(
+        name="sup2", mode="supervisor", system_prompt="主管", subagents=["agent_a", "agent_b"], max_steps=8
+    )
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"fanout": [{"agent": "agent_a", "instruction": "查政策版本"},
+                                                 {"agent": "agent_b", "instruction": "查用户反馈"}]}, ensure_ascii=False)),  # decide
+            turn(content="官方政策版本：保修 24 个月。"),  # agent_a report
+            turn(content="用户反馈普遍认为只保 12 个月。"),  # agent_b report
+            turn(content=json.dumps({"final": True}, ensure_ascii=False)),  # decide #2
+            turn(content="综合来看：官方政策为 24 个月保修。"),  # integrate
+        ],
+        settings,
+        specs=[supervisor, kb_a, kb_b],
+    )
+    session = await runner.create_session("alice", "sup2")
+    run = await runner.start_run(session.id, "保修多久", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    # 整合轮的 llm.request 快照（#17 同链路）里有冲突仲裁条款
+    requests = [e for e in run.events if e.type == EventType.LLM_REQUEST.value]
+    systems = [
+        m["content"]
+        for r in requests
+        for m in r.data.get("messages", [])
+        if m.get("role") == "system" and "整合规则" in str(m.get("content", ""))
+    ]
+    assert any("冲突处理" in s and "来源权威性" in s for s in systems), "多报告整合缺少冲突仲裁条款"
+
+
+async def test_supervisor_single_report_omits_conflict_rule(settings):
+    """单报告整合不带冲突条款（零配置开销）。"""
+    from myagent.core.events import EventType
+
+    kb = AgentSpec(name="solo_qa", mode="react", system_prompt="单专家", use_knowledge=False, max_steps=3)
+    supervisor = AgentSpec(name="sup_solo", mode="supervisor", system_prompt="主管", subagents=["solo_qa"], max_steps=8)
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"agent": "solo_qa", "instruction": "直答"}, ensure_ascii=False)),
+            turn(content="单专家答案。"),
+            turn(content=json.dumps({"final": True}, ensure_ascii=False)),
+            turn(content="直接回答。"),
+        ],
+        settings,
+        specs=[supervisor, kb],
+    )
+    session = await runner.create_session("alice", "sup_solo")
+    run = await runner.start_run(session.id, "问", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    requests = [e for e in run.events if e.type == EventType.LLM_REQUEST.value]
+    systems = [
+        m["content"]
+        for r in requests
+        for m in r.data.get("messages", [])
+        if m.get("role") == "system" and "整合规则" in str(m.get("content", ""))
+    ]
+    assert systems and all("冲突处理" not in s for s in systems), "单报告不应带冲突条款"

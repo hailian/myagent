@@ -1377,13 +1377,27 @@ class SupervisorLoop(BaseLoop):
         digest = "\n\n".join(f"【{r['agent']}】{r['report']}" for r in reports)
         from ..grounding import KEEP_INDEX_RULE
 
+        # 冲突仲裁（面试点 #2）：多个专家报告结论冲突时——先显式指出差异
+        # （"资料 A 说…资料 B 说…"），再按来源权威性裁决；无法裁决时如实告知
+        # 分歧给用户选择，而不是静默选边或把矛盾揉成一句含糊话。
+        many_reports = len(reports) > 1
+        integrate_rules = (
+            "整合规则：以用户视角直接回答，不要提及'子代理'或'报告'等内部过程。\n"
+            + (
+                "冲突处理：专家结论相互矛盾时，先分别列出各来源的说法（标出差异点），"
+                "再按来源权威性（官方政策 > 通用知识 > 推测）给出倾向性结论并说明依据；"
+                "无法判定时明确告知用户存在分歧及各自来源，由用户决定——不可静默选边。\n"
+                if many_reports
+                else ""
+            )
+        )
         messages, _cb, _s, _ids = await self.services.context_builder.build(
             system=[
                 Message(
                     role=Role.SYSTEM,
                     content=(
                         f"{self.spec.system_prompt or PERSONA_FALLBACK}\n\n"
-                        "整合规则：以用户视角直接回答，不要提及'子代理'或'报告'等内部过程。\n"
+                        f"{integrate_rules}"
                         f"{self.grounding_rules()}\n{KEEP_INDEX_RULE}"
                     ),
                 )

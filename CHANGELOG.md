@@ -7,6 +7,13 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#2 supervisor 冲突仲裁）
+
+> 对照面试十二问补齐的缺口之多智能体篇（Q2）。核心问题：多个专家报告结论相互矛盾时（一个要退款一个要保留订单），整合只把报告拼起来丢给模型——静默揉成一句含糊话或随意选边，用户无从察觉分歧。核心决策：仲裁规则进整合提示词（纯提示层机制，与项目既有 persona 规则同口径，不新增模型调用）：多报告时强制"先分别列出各来源说法（标差异）→ 按来源权威性（官方政策 > 通用知识 > 推测）给倾向性结论并说明依据 → 无法判定时如实告知分歧由用户决定"；单报告不带该条款（零开销）。
+
+- **整合规则**：`SupervisorLoop._integrate` 的 system 消息按报告数条件注入冲突仲裁条款（`many_reports = len(reports) > 1`），与既有"不要提及内部过程"整合规则、接地规则同段。
+- 回归 2 条（`tests/test_agent_kernel.py`）：fanout 两个专家冲突报告 → 整合轮 llm.request 快照（#17 同链路）含"冲突处理/来源权威性"条款；单报告整合不带该条款（零配置开销）。已知偶发用例 `test_approval_race_keeps_resumed_execution_events` 复跑通过（本机偶发，HEAD 基线亦偶发）。基线：**722 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#8 知识库级 ACL）
 
 > 对照面试十二问补齐的缺口之 RAG 权限篇（Q7：租户隔离之上的属主 + 授权名单）。核心问题：隔离只到租户级——租户内所有 KB 共享，任何 editor 可检索同租户任意 KB（README 自认为已知边界）。核心决策：ACL 判定收敛到唯一纯函数（kb_acl_allows：admin 恒可见 → 属主 → 授权名单 → owner=None 回退租户共享）；ACL 元数据用 sidecar sqlite（kb_acls 表按 (kb, tenant) 键，SQLite/Qdrant 双向量后端共用一份）；fail-closed——不可见 KB 不进合并检索视图、显式 kb 访问抛 PermissionDeniedError（不是"检索为空"，避免泄露存在性）；属主 = 首次入库者（INSERT OR IGNORE 幂等，第二次入库不换主）；开关默认关（RetrievalSettings.acl_enabled，env MYAGENT_RETRIEVAL__ACL_ENABLED），零配置行为逐字节不变。
