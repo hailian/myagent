@@ -74,6 +74,7 @@ class StoredChunk:
     heading: str = ""
     index: int = 0
     tenant: str = ""  # 与文档同租户（检索层行过滤的键）
+    content_hash: str = ""  # 段落内容哈希——增量同步的版本指纹（面试点 #9）
 
 
 class VectorStore:
@@ -106,18 +107,24 @@ class VectorStore:
                 embedding BLOB,
                 page INTEGER,
                 heading TEXT NOT NULL DEFAULT '',
-                tenant TEXT NOT NULL DEFAULT ''
+                tenant TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_chunks_kb ON chunks(kb);
             CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(document_id);
             """
         )
         # 旧库升级（knowledge.db 是裸 sqlite3，没有主库的轻量列迁移）：缺租户列
-        # 以 ADD COLUMN 补齐——旧行 tenant='' 即默认租户，零配置升级后可见性不变
+        # 以 ADD COLUMN 补齐——旧行 tenant='' 即默认租户，零配置升级后可见性不变。
+        # content_hash 同款迁移（面试点 #9 增量同步）：旧行空串表示无版本指纹，
+        # 下次同标题更新时按内容哈希 diff（旧行为全量重建，语义上保守安全）。
         for table in ("documents", "chunks"):
             columns = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
             if columns and "tenant" not in columns:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN tenant TEXT NOT NULL DEFAULT ''")
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(chunks)")}
+        if columns and "content_hash" not in columns:
+            self._conn.execute("ALTER TABLE chunks ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_tenant_kb ON chunks(tenant, kb)")
         self._conn.execute("PRAGMA foreign_keys = ON")
         # WAL + busy_timeout 对齐主库配置（全库核对二 低-25）：knowledge.db 原为
@@ -156,6 +163,36 @@ class VectorStore:
             (document_id, *tenant_params),
         ).fetchone()
         return self._doc_from_row(row) if row else None
+
+    def get_chunks(self, document_id: str, *, scope: KbScope | None = None) -> list[StoredChunk]:
+        """按文档取全部 chunk（增量同步的 diff 基线，面试点 #9）。"""
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        suffix = f" AND {tenant_sql}" if tenant_sql else ""
+        rows = self._conn.execute(
+            f"SELECT id, document_id, kb, idx, text, embedding, page, heading, tenant, content_hash "
+            f"FROM chunks WHERE document_id = ?{suffix}",
+            (document_id, *tenant_params),
+        ).fetchall()
+        return [self._chunk_from_row(row) for row in rows]
+
+    def prune_chunks(self, document_id: str, keep_ids: set[str], *, scope: KbScope | None = None) -> int:
+        """删除该文档下不在 keep_ids 的 chunk 行（增量同步：被删改的段落）。"""
+        tenant_sql, tenant_params = _tenant_clause(scope)
+        suffix = f" AND {tenant_sql}" if tenant_sql else ""
+        with self._write_lock:
+            if keep_ids:
+                # 动态构造占位符集合；规模 = 段落数（数百级），安全
+                marks = ",".join("?" for _ in keep_ids)
+                cursor = self._conn.execute(
+                    f"DELETE FROM chunks WHERE document_id = ? AND id NOT IN ({marks}){suffix}",
+                    (document_id, *keep_ids, *tenant_params),
+                )
+            else:
+                cursor = self._conn.execute(
+                    f"DELETE FROM chunks WHERE document_id = ?{suffix}", (document_id, *tenant_params)
+                )
+            self._conn.commit()
+        return cursor.rowcount
 
     def list_documents(self, kb: str | None = None, *, scope: KbScope | None = None) -> list[Document]:
         where, params = [], []
@@ -212,7 +249,8 @@ class VectorStore:
         with self._write_lock:
             self._conn.executemany(
                 "INSERT OR REPLACE INTO chunks "
-                "(id, document_id, kb, idx, text, embedding, page, heading, tenant) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "(id, document_id, kb, idx, text, embedding, page, heading, tenant, content_hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         chunk.id,
@@ -224,6 +262,7 @@ class VectorStore:
                         chunk.page,
                         chunk.heading,
                         chunk.tenant,
+                        chunk.content_hash,
                     )
                     for chunk in chunks
                 ],
@@ -294,6 +333,7 @@ class VectorStore:
             page=row[6],
             heading=row[7],
             tenant=row[8] if len(row) > 8 else "",
+            content_hash=row[9] if len(row) > 9 else "",
         )
 
     def stats(self, kb: str | None = None, *, scope: KbScope | None = None) -> dict[str, int]:

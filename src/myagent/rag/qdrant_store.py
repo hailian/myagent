@@ -238,6 +238,7 @@ class QdrantVectorStore:
                         "page": chunk.page,
                         "heading": chunk.heading,
                         "tenant": chunk.tenant,
+                        "content_hash": chunk.content_hash,
                     },
                 )
             )
@@ -310,7 +311,45 @@ class QdrantVectorStore:
             page=payload.get("page"),
             heading=payload.get("heading", ""),
             tenant=payload.get("tenant", ""),
+            content_hash=payload.get("content_hash", ""),
         )
+
+    def get_chunks(self, document_id: str, *, scope: KbScope | None = None) -> list[StoredChunk]:
+        """按文档取全部 chunk（增量同步的 diff 基线，面试点 #9）。"""
+        from qdrant_client.models import FieldCondition, Filter, MatchValue
+
+        if not self._chunks_collection_ready():
+            return []
+        flt = _scope_filter(scope)
+        doc_cond = FieldCondition(key="document_id", match=MatchValue(value=document_id))
+        if flt is not None:
+            flt.must.append(doc_cond)
+        else:
+            flt = Filter(must=[doc_cond])
+        points = self._client.scroll(_COLLECTION_CHUNKS, scroll_filter=flt, limit=500, with_vectors=True)[0]
+        out = []
+        for point in points:
+            payload = point.payload
+            vector = (
+                np.asarray(point.vector.get("default") if isinstance(point.vector, dict) else point.vector, dtype=np.float32)
+                if point.vector
+                else None
+            )
+            out.append(
+                StoredChunk(
+                    id=payload.get("chunk_id", ""),
+                    document_id=payload.get("document_id", ""),
+                    kb=payload.get("kb", ""),
+                    index=payload.get("idx", 0),
+                    text=payload.get("text", ""),
+                    embedding=vector,
+                    page=payload.get("page"),
+                    heading=payload.get("heading", ""),
+                    tenant=payload.get("tenant", ""),
+                    content_hash=payload.get("content_hash", ""),
+                )
+            )
+        return out
 
     def recreate_collection_for_dim(self, dim: int) -> None:
         """维度迁移专用：删除并按新维度重建 chunks 集合（全库核对一 中-19）。
