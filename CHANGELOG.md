@@ -7,6 +7,15 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#5 任意点 Checkpoint 续跑）
+
+> 对照面试十二问补齐的缺口之长任务可靠性篇（Q3）。核心问题：恢复能力原先精确锚定在"审批停车点"——进程崩溃在非审批态只能由 reconcile_orphan_runs 把整 run 置 failed，不能从中间步骤续跑；30 分钟长任务崩一次全部作废。核心决策：检查点即事件流与会话历史（每次工具结果 add 进消息即落库、run_events 存全过程、run.usage 存预算消耗），不新建 checkpoint 表——已有数据就是检查点；恢复 = 以现有消息为新起点重建循环，"再走一轮"（模型已见过全部历史，不会重做已完成步骤）；预算从 run.usage 续算（步数/工具调用/成本/墙钟剩余），不因续跑刷新；原子认领防止并发续跑双执行。
+
+- **runner 层**：`AgentRunner.resume_run(run_id)`——只有 failed 可续（completed/cancelled 拒绝，非崩溃无检查点语义），原子认领 failed→running（与审批恢复同款），按会话消息重建 ConversationState，LoopBudget 从 run.usage 续算，principal 从持久化的角色快照重建（多租户作用域不因重启漂移），发 `run.resumed` 事件（restored_messages/prior_steps），复用 `_execute_resumed` 通道。
+- **事件协议**：`EventType.RUN_RESUMED = "run.resumed"`——三消费者（SSE/持久化/评测回放）共用。
+- **HTTP**：`POST /api/v1/runs/{id}/resume`——404/403 fail-closed（会话属主校验），审计落库。
+- 回归 4 条（`tests/test_run_checkpoint.py` 全部离线）：failed run 续跑完成（run.resumed 事件 + restored_messages ≥ 2）/非 failed 拒绝/未知 run 404/预算续算不刷新（steps ≥ 3）。已知偶发用例 `test_approval_race_keeps_resumed_execution_events` 复跑通过（本机偶发，HEAD 基线亦偶发）。基线：**705 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#10 单步 Prompt 调试视图）
 
 > 对照面试十二问补齐的缺口之前端篇。#17 的 llm.request 事件已把最终 Prompt 快照送到门口，这里只差消费：RunsView 时间线把每次模型调用展开成可读调试视图——模型名、消息条数、工具数，逐条 `[role] content` 展示系统提示/历史/召回。答非所问时定位是哪段历史或召回把模型带偏，不再需要翻服务端日志。核心决策：只消费既有事件、零新接口；无 messages 载荷时退回通用 JSON（防御降级）；单条 240 字 + 整包 1600 字截断，长会话时间线不爆。

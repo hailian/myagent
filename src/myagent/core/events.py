@@ -19,6 +19,7 @@ from ..utils import json_dumps
 
 class EventType(StrEnum):
     RUN_STARTED = "run.started"
+    RUN_RESUMED = "run.resumed"  # 崩溃/中断后从持久化检查点续跑（面试点 #5）
     STEP_STARTED = "step.started"
     LLM_REQUEST = "llm.request"  # 发送给模型的最终消息快照（输入快照，面试点 #17/#10）
     REASONING_DELTA = "reasoning.delta"

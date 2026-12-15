@@ -39,7 +39,7 @@ class ApprovalRequest(BaseModel):
 class SessionCreate(BaseModel):
     agent: str = "general"
     # sessions.title 列 String(200)：超长标题 SQLite 畅通、PG 上 INSERT 即 500
-    #（全库核对七 低项）
+    # （全库核对七 低项）
     title: str = Field("", max_length=200)
 
 
@@ -222,9 +222,7 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     # 子代理引用校验（全库核对五 高-3）：配置错误的 supervisor（如热加载了坏
     # agents.yaml）原先在后台任务里才炸——SSE 开流后无任何事件、无 run 记录，
     # 客户端挂到 600s 空闲超时。入口先查引用，422 快速失败。
-    unknown_subagents = [
-        sub for sub in state.services.agents.get(agent).subagents if sub not in state.services.agents.names()
-    ]
+    unknown_subagents = [sub for sub in state.services.agents.get(agent).subagents if sub not in state.services.agents.names()]
     if unknown_subagents:
         raise InvalidInputError(
             f"agent '{agent}' references unknown subagent(s): {', '.join(unknown_subagents)}",
@@ -373,6 +371,21 @@ async def cancel_run(run_id: str, state: StateDep, principal: PrincipalDep):
     cancelled = await state.runner.request_cancel(run_id)
     await state.store.audit(actor=principal.subject, action="run.cancel", resource=run_id)
     return {"requested": cancelled}
+
+
+@runs_router.post("/runs/{run_id}/resume")
+async def resume_run(run_id: str, state: StateDep, principal: PrincipalDep):
+    """崩溃/中断续跑（list.md 面试缺口 #5）：failed run 从持久化检查点（会话消息
+    + run_events + run.usage）重建循环状态继续执行，不重头再来。"""
+    run = await state.runner.get_run(run_id)
+    if run is None:
+        raise HTTPException(404, detail="run not found")
+    session = await state.runner.get_session(run.session_id)
+    if session is None or not can_access_session(principal, session.subject):
+        raise HTTPException(404, detail="run not found")  # fail-closed（全库核对三 低-21）
+    resumed = await state.runner.resume_run(run_id)
+    await state.store.audit(actor=principal.subject, action="run.resume", resource=run_id)
+    return {"status": resumed.status.value}
 
 
 @runs_router.post("/runs/{run_id}/approval")

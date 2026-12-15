@@ -475,7 +475,7 @@ class AgentRunner:
             # subagents: []（热加载/自定义 spec 均可产生，第五轮 高-3 的"未知名字"
             # 校验罩不住空列表）时 SupervisorLoop.__init__ 抛 ValueError——原先在
             # create_run + 用户消息落库之后才炸，留下永久 running 的孤儿 run
-            #（cancel 返回 False、SSE 只剩 keepalive、3 条后会话 429）。
+            # （cancel 返回 False、SSE 只剩 keepalive、3 条后会话 429）。
             loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
             await self.store.create_run(run)
             session.messages.append(user_message(content))
@@ -486,7 +486,7 @@ class AgentRunner:
                 write_failure = exc
         if write_failure is not None:
             # run 行已落库而用户消息写失败（DB 锁/断连）：按终态契约把 run 收口为 failed
-            #（带 run.failed 事件可重放）再把异常抛给调用方——否则这行永久 running，占据
+            # （带 run.failed 事件可重放）再把异常抛给调用方——否则这行永久 running，占据
             # 会话并发槽直到进程重启的启动收口。必须在会话锁之外做：_fail_run 的快照
             # 清理要拿同一把非重入锁，锁内调用即死锁。
             await self._fail_run(run, loop, write_failure)
@@ -1443,9 +1443,7 @@ class AgentRunner:
                 name=f"run:{run.id}:pending",
             )
             self._tasks[run.id] = exec_task
-            exec_task.add_done_callback(
-                lambda t, rid=run.id: self._tasks.pop(rid, None) if self._tasks.get(rid) is t else None
-            )
+            exec_task.add_done_callback(lambda t, rid=run.id: self._tasks.pop(rid, None) if self._tasks.get(rid) is t else None)
             try:
                 await exec_task
             except asyncio.CancelledError:
@@ -1455,9 +1453,7 @@ class AgentRunner:
                 self._tasks.pop(run.id, None)
                 with contextlib.suppress(Exception):
                     await self._persist_session(session, state)
-                await self._write_cancelled_terminal(
-                    run, loop, reason="cancelled during approval execution", budget=budget
-                )
+                await self._write_cancelled_terminal(run, loop, reason="cancelled during approval execution", budget=budget)
                 await self._cleanup_snapshots_best_effort(run.session_id)
                 self._drop_principal(run.id)
                 return await self.store.get_run(run.id) or run
@@ -1517,6 +1513,84 @@ class AgentRunner:
         self._principals[run.id] = principal
         self._tasks[run.id] = task
         task.add_done_callback(lambda _t, run_id=run.id: self._tasks.pop(run_id, None))
+        return await self.store.get_run(run.id) or run
+
+    async def resume_run(self, run_id: str, *, wait: bool = False) -> RunRecord:
+        """崩溃/中断续跑（list.md 面试缺口 #5）：从持久化检查点恢复 failed run。
+
+        检查点即事件流与会话历史：会话消息全量持久化（每次工具结果 add 进历史
+        即落库）、run_events 存全过程、run.usage 存预算消耗——重启后按消息重建
+        循环状态即可从断点继续，不用重头执行。区别于审批停车（decide_approval）：
+        停车 run 保存精确的"断在哪一步"（pending_call），failed run 只保存"走到
+        哪"（消息序列），恢复 = 以现有消息为新起点再走一轮（模型已见过全部
+        历史，不会重做已完成步骤；预算从 run.usage 续算，不因续跑刷新）。
+
+        只有 failed 可续（completed/cancelled/未知状态拒绝）；运行中的 run 拒绝。
+        """
+        run = await self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"unknown run '{run_id}'")
+        if run.status is not RunStatus.FAILED:
+            raise ValueError(f"run '{run_id}' is not failed (status={run.status.value}) — nothing to resume")
+        session = await self.store.get_session(run.session_id)
+        if session is None:
+            raise KeyError("session vanished")
+        # 原子认领（与审批恢复同款）：并发续跑恰好一个生效
+        if not await self.store.transition_run_status(run.id, RunStatus.FAILED.value, RunStatus.RUNNING.value):
+            raise ValueError(f"run '{run_id}' was resumed by a concurrent request")
+        fresh = await self.store.get_run(run.id)
+        if fresh is not None and len(fresh.events) > len(run.events):
+            run.events = fresh.events
+        spec = self.agents.get(run.agent)
+        if spec is None:
+            raise ValueError(f"unknown agent '{run.agent}' — cannot rebuild the loop")
+        subagents = {name: self.agents.get(name) for name in spec.subagents}
+        loop = build_loop(self.services, spec, EventEmitter(run.id, keep=len(run.events) + 200), subagents)
+        state = ConversationState(
+            messages=list(session.messages), rolling_summary=session.rolling_summary, scratchpad=session.scratchpad
+        )
+        budget = LoopBudget(
+            max_steps=spec.max_steps,
+            max_cost=self.services.settings.agent.max_cost_per_run if self.services.settings else 2.0,
+            deadline=time.monotonic() + self.max_seconds_per_run,
+        )
+        prior_usage = run.usage or {}
+        budget.steps = int(prior_usage.get("steps") or 0)
+        budget.tool_calls = int(prior_usage.get("tool_calls") or 0)
+        budget.tool_errors = int(prior_usage.get("tool_errors") or 0)
+        wall_left = prior_usage.get("wall_clock_left")
+        if wall_left is not None:
+            budget.deadline = time.monotonic() + max(0.0, float(wall_left))
+        budget.usage = Usage(
+            input_tokens=int(prior_usage.get("input_tokens") or 0),
+            output_tokens=int(prior_usage.get("output_tokens") or 0),
+            reasoning_tokens=int(prior_usage.get("reasoning_tokens") or 0),
+            cached_tokens=int(prior_usage.get("cached_tokens") or 0),
+            cost=float(prior_usage.get("cost") or 0),
+        )
+        principal = self._principals.get(run_id)
+        if principal is None and run.principal_roles:
+            principal = Principal.from_roles(session.subject, run.principal_roles, tenant=run.principal_tenant)
+            logger.info("run %s resumed from persisted principal roles %s", run_id, run.principal_roles)
+        if principal is None:
+            principal = Principal.from_roles(session.subject, ["editor"], tenant=run.principal_tenant)
+            logger.warning("run %s resumed without a recorded principal (legacy row); using editor roles", run_id)
+        self._attach_audit(loop.events, run.id, session, principal)
+        await loop.events.emit(
+            EventType.RUN_RESUMED,
+            {"restored_messages": len(state.messages), "prior_steps": budget.steps},
+        )
+        run.events = self._collect_events(run, loop)
+        await self.store.update_run(run)
+        task = asyncio.create_task(
+            self._execute_resumed(run, session, loop, spec, principal, state, budget),
+            name=f"run:{run.id}:resume",
+        )
+        self._principals[run.id] = principal
+        self._tasks[run.id] = task
+        task.add_done_callback(lambda _t, run_id=run.id: self._tasks.pop(run_id, None))
+        if wait:
+            await self._await_task(run.id, task)
         return await self.store.get_run(run.id) or run
 
     async def _execute_resumed(
