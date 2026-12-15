@@ -201,6 +201,10 @@ class RetrievalSettings(BaseModel):
     min_score: float = Field(default=0.0, ge=0)
     # 查询改写（自动召回多通道检索）：默认全关，见 RewriteSettings
     rewrite: RewriteSettings = Field(default_factory=RewriteSettings)
+    # 知识库级 ACL（面试点 #8）：首次入库者成为属主 + 授权名单（租户隔离之上
+    # 的收窄，fail-closed——不可见 KB 不进合并检索视图）。False = 租户共享语义
+    # （零配置行为不变）。
+    acl_enabled: bool = False
 
 
 class RerankSettings(BaseModel):

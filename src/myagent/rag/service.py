@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import InvalidDocumentError, InvalidInputError, PermissionDeniedError, RetrievalError
-from ..security.permissions import TENANT_RE, KbScope, Principal, has_permission, kb_scope
+from ..security.permissions import TENANT_RE, KbScope, Principal, has_permission, kb_acl_allows, kb_scope
 from ..utils import new_id
 from .chunking import chunk_with_metadata
 from .parsers import guess_title, parse_bytes, parse_file
@@ -70,6 +70,7 @@ class KnowledgeService:
         rerank_top_n: int | None = None,
         min_score: float = 0.0,
         rewriter: Any | None = None,
+        acl: Any | None = None,  # KbAclStore（面试点 #8：KB 级 ACL；None = 未启用租户共享语义）
     ) -> None:
         self.ocr = ocr
         self.store = store
@@ -92,6 +93,7 @@ class KnowledgeService:
         self.reranker = reranker
         # 查询改写器（rag/query_rewrite.py；None = 未装配，search_with_rewrite 回落单查询）
         self.rewriter = rewriter
+        self.acl = acl  # KB 级 ACL（面试点 #8；None = 未启用，回退租户共享语义）
         self.metrics = metrics
         # BM25 索引按 (租户, kb) 复合键管理：每 KB 一份 + kb=None 的作用域合并视图
         # 统一存放——同名知识库分属不同租户绝不共用词法索引（多租户隔离）。
@@ -128,13 +130,29 @@ class KnowledgeService:
         return index
 
     # ───────────────────────── index management ─────────────────────────
-    async def _candidate_kbs(self, scope: KbScope) -> list[str]:
-        """kb=None 的候选知识库：代理绑定优先，否则该作用域内实际存在的知识库。"""
+    async def _candidate_kbs(self, scope: KbScope, *, principal: Principal | None = None) -> list[str]:
+        """kb=None 的候选知识库：代理绑定优先，否则该作用域内实际存在的知识库。
+
+        KB 级 ACL（面试点 #8）：绑定优先时不过滤（绑定是平台注入，属主/授权
+        语义由绑定本身收口）；从存储枚举的候选按 ACL 收敛——不可见的 KB 不
+        进合并检索视图（fail-closed，与"绑定外按无权限处理"同口径）。
+        """
         if scope.kbs:
             return sorted(scope.kbs)
-        return await _to_thread(self.store.list_kbs, scope)
+        names = await _to_thread(self.store.list_kbs, scope)
+        if self.acl is None or scope.all_tenants:
+            return names
+        visible = []
+        for name in names:
+            acl = self.acl.get(name, scope.tenant)
+            if acl is None:
+                visible.append(name)  # 未启用 ACL 的 KB：租户共享语义（零配置兼容）
+                continue
+            if kb_acl_allows(principal, owner=acl.get("owner"), granted=acl.get("granted", [])):
+                visible.append(name)
+        return visible
 
-    async def _ensure_scope_index(self, scope: KbScope, kb: str | None) -> BM25Index:
+    async def _ensure_scope_index(self, scope: KbScope, kb: str | None, *, principal: Principal | None = None) -> BM25Index:
         """按 (作用域, kb) 首建或取回词法索引；kb=None 为该作用域内的合并视图。"""
         key = self._index_key(scope, kb)
         async with self._index_lock(key):
@@ -144,7 +162,7 @@ class KnowledgeService:
                     chunks = await _to_thread(self.store.all_chunks, kb, scope=scope)
                 else:
                     chunks = []
-                    for name in await self._candidate_kbs(scope):
+                    for name in await self._candidate_kbs(scope, principal=principal):
                         chunks.extend(await _to_thread(self.store.all_chunks, name, scope=scope))
 
                 def _build(idx: BM25Index = index, rows: list[StoredChunk] = chunks) -> None:
@@ -201,6 +219,10 @@ class KnowledgeService:
         self._require_write(principal)
         scope = kb_scope(principal)  # 写入恒落发起者自己的租户（admin 也不例外）
         self._validate_kb(kb)
+        # KB 级 ACL 属主登记（面试点 #8）：首次入库者成为属主（幂等——已属主的
+        # KB 不被第二次入库改写）；principal=None（进程内可信调用）不登记。
+        if self.acl is not None and principal is not None:
+            self.acl.register_owner(kb, scope.tenant, principal.subject)
         if not text or not text.strip():
             raise RetrievalError("cannot ingest empty text")
         title = title.strip() if title else ""
@@ -425,8 +447,13 @@ class KnowledgeService:
             if scope.kbs and kb not in scope.kbs:
                 # 绑定之外的知识库按无权限处理——不是"检索为空"（那会泄露其存在性）
                 raise PermissionDeniedError(f"knowledge base '{kb}' is not bound to this principal's scope")
-        bm25_index = await self._ensure_scope_index(scope, kb)
-        names = [kb] if kb else await self._candidate_kbs(scope)
+            if self.acl is not None and not scope.all_tenants:
+                # KB 级 ACL（面试缺口 #8）：显式 kb 访问也过属主/授权判定
+                acl = self.acl.get(kb, scope.tenant)
+                if acl is not None and not kb_acl_allows(principal, owner=acl.get("owner"), granted=acl.get("granted", [])):
+                    raise PermissionDeniedError(f"no access to knowledge base '{kb}' (owner-only or granted)")
+        bm25_index = await self._ensure_scope_index(scope, kb, principal=principal)
+        names = [kb] if kb else await self._candidate_kbs(scope, principal=principal)
         chunks: list[StoredChunk] = []
         for name in names:
             chunks.extend(await _to_thread(self.store.all_chunks, name, scope=scope))
@@ -887,6 +914,14 @@ def build_knowledge(
         if retrieval is not None
         else {}
     )
+    # KB 级 ACL（面试点 #8）：acl_enabled 时装配 sidecar 存储（双向量后端共用），
+    # 关闭时 None——知识库维持租户共享语义（零配置行为不变）。
+    acl = None
+    acl_enabled = bool(getattr(retrieval, "acl_enabled", False)) if retrieval is not None else False
+    if acl_enabled:
+        from .kb_acl import KbAclStore
+
+        acl = KbAclStore(Path(settings.data_dir) / "kb_acls.db")
     return KnowledgeService(
         store,
         embedder,
@@ -895,6 +930,7 @@ def build_knowledge(
         ocr=ocr_settings(settings),
         rerank_top_n=getattr(rerank_cfg, "top_n", None),
         rewriter=rewriter,
+        acl=acl,
         **retrieval_kwargs,
     )
 

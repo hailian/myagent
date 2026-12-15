@@ -139,6 +139,24 @@ def kb_scope(principal: Principal | None, *, kbs: Sequence[str] | None = None) -
     return KbScope(tenant=principal.tenant or "", kbs=binding)
 
 
+def kb_acl_allows(principal: Principal | None, *, owner: str | None, granted: Sequence[str] = ()) -> bool:
+    """知识库级 ACL 唯一判定点（租户隔离之上的属主 + 授权名单）。
+
+    判定顺序：admin 恒可见（跨租户检索作用域同口径）；属主可见；授权名单命中。
+    ``owner=None``（无属主记录，老数据/未启用 ACL 的 KB）→ 回退租户共享语义
+    （黄金法则：零配置行为不变，ACL 是收窄不是扩权）。
+    """
+    if principal is None:
+        return True  # 进程内可信调用：维持服务层不重复认证契约
+    if principal.is_admin:
+        return True
+    if owner is None:
+        return True  # 无属主记录 = 未启用 ACL → 租户共享语义（零配置兼容）
+    if principal.subject == owner:
+        return True
+    return principal.subject in set(granted)
+
+
 def has_permission(principal: Principal | None, required: str | None) -> bool:
     if not required:
         return True

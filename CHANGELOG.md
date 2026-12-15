@@ -7,6 +7,15 @@
 
 ### Added
 
+#### 2026-12-15 list.md 面试缺口修复批（#8 知识库级 ACL）
+
+> 对照面试十二问补齐的缺口之 RAG 权限篇（Q7：租户隔离之上的属主 + 授权名单）。核心问题：隔离只到租户级——租户内所有 KB 共享，任何 editor 可检索同租户任意 KB（README 自认为已知边界）。核心决策：ACL 判定收敛到唯一纯函数（kb_acl_allows：admin 恒可见 → 属主 → 授权名单 → owner=None 回退租户共享）；ACL 元数据用 sidecar sqlite（kb_acls 表按 (kb, tenant) 键，SQLite/Qdrant 双向量后端共用一份）；fail-closed——不可见 KB 不进合并检索视图、显式 kb 访问抛 PermissionDeniedError（不是"检索为空"，避免泄露存在性）；属主 = 首次入库者（INSERT OR IGNORE 幂等，第二次入库不换主）；开关默认关（RetrievalSettings.acl_enabled，env MYAGENT_RETRIEVAL__ACL_ENABLED），零配置行为逐字节不变。
+
+- **判定层**：`security/permissions.py::kb_acl_allows`（黄金法则 7 同款口径：唯一解析点，principal 只来自已认证身份）。
+- **存储层**：`rag/kb_acl.py::KbAclStore`——register_owner（属主幂等登记）/get/grant/revoke（逗号分隔名单）/visible_kbs；WAL + 锁，与主库同款并发纪律。
+- **服务层**：KnowledgeService 构造注入 acl（None = 未启用）；`_candidate_kbs` 按 ACL 收敛合并检索视图（绑定优先时不过滤——平台绑定自身收口）；`_prepare` 显式 kb 访问过 fail-closed 校验；ingest_text 登记属主；build_knowledge 按 settings.retrieval.acl_enabled 装配（data_dir/kb_acls.db）。
+- 回归 13 条（`tests/test_kb_acl.py` 全部离线）：判定纯函数 5 条（admin/属主/名单/owner=None 回退/进程内信任）+ store 4 条（属主幂等/授权撤销往返/无记录授权创建/租户隔离）+ 服务端到端 4 条（属主可检索+被拒+授权后可检索、合并视图 fail-closed、关闭时租户共享不变、admin 跨 KB）。基线：**720 Python 用例**全绿，lint 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#6 前端 JSON Schema 动态表单）
 
 > 对照面试十二问补齐的缺口之前端篇（Q4）。核心问题：`GET /api/v1/tools` 的 describe() 早已返回完整 parameters（JSON Schema），但前端 ToolInfo 类型没接这字段、ToolsView 用裸 textarea 手写 JSON 调试——schema 数据到了门口没人消费。核心决策：表单生成做成纯函数模块（schema → 字段描述、值 → JSON 对象），渲染与提交解耦（同 citations.ts 口径）；后端 schema 缺失的工具退回 textarea 兜底（老 MCP 工具形态不受影响）；必填缺失在提交前拦截（不发请求），类型转换（number/boolean）失败保留原样交后端自纠错。
