@@ -157,11 +157,18 @@ function EventRow({ event }: { event: RunEvent }) {
   const interesting = new Set([
     "message.completed", "tool.call", "tool.result", "approval.required",
     "plan.created", "plan.updated", "handoff", "guardrail.blocked", "cache.hit", "run.failed", "retrieval",
-    "grounding.checked",
+    "grounding.checked", "llm.request",
   ]);
   if (!interesting.has(event.type) && !TERMINAL.has(event.type)) return null;
   let payload = "";
-  if (event.type === "tool.call") payload = `${event.data.tool}(${JSON.stringify(event.data.arguments)})`;
+  if (event.type === "llm.request") {
+    // 单步 Prompt 调试视图（面试缺口 #10/#17）：展示发送给模型的完整消息快照
+    const messages = (event.data.messages as { role: string; content: string }[] | undefined) ?? [];
+    const parts = messages.map((m) => `[${m.role}] ${String(m.content).slice(0, 240)}`);
+    payload = `${event.data.model ?? "?"} · ${messages.length} 条消息 · 工具 ${event.data.tools_count ?? 0} 个
+${parts.join("\n")}`.slice(0, 1600);
+  }
+  else if (event.type === "tool.call") payload = `${event.data.tool}(${JSON.stringify(event.data.arguments)})`;
   else if (event.type === "tool.result") payload = `${event.data.tool} → ${String(event.data.output).slice(0, 220)}`;
   else if (event.type === "message.completed") payload = String(event.data.content).slice(0, 400);
   else if (event.type === "handoff") payload = `转交 ${event.data.to}: ${String(event.data.instruction || "").slice(0, 120)}`;
