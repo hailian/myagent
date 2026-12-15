@@ -993,8 +993,10 @@ class SupervisorLoop(BaseLoop):
         if not subagents:
             raise ValueError("supervisor mode needs at least one sub-agent")
         self.subagents = subagents
-        self.max_handoffs = 3
-        self.max_parallel = 4
+        # 调度上限可配置（面试点 #3）：agents.yaml max_handoffs/max_parallel 覆盖
+        # 平台默认（3 轮 handoff / 4 并发）——防"聊天爆炸"的两个硬边界随部署可调
+        self.max_handoffs = spec.max_handoffs if spec.max_handoffs is not None else 3
+        self.max_parallel = spec.max_parallel if spec.max_parallel is not None else 4
 
     async def run(self, state: ConversationState, ctx: Any, budget: LoopBudget, *, subject: str = "anonymous") -> LoopResult:
         goal = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
@@ -1303,8 +1305,12 @@ class SupervisorLoop(BaseLoop):
         return out
 
     async def _decide(self, goal: str, reports: list[dict[str, Any]], budget: LoopBudget) -> dict[str, Any]:
+        # 职责边界声明（面试点 #3）：roster 展示每个子代理的边界——description
+        # （职责）+ tools（允许清单，None = 全部可见工具）——主管按边界派发，
+        # 不把请求转给职责外的专家（防聊天爆炸的第一道闸：边界清晰才不重复转交）
         roster = "\n".join(
-            f"- {s.name}: {s.description or (s.system_prompt.splitlines() or ['(专家子代理)'])[0][:60]}"
+            f"- {s.name}（职责：{s.description or (s.system_prompt.splitlines() or ['(专家子代理)'])[0][:80]}"
+            f"；工具：{'全部可见工具' if not s.tools else '、'.join(s.tools)}）"
             for s in self.subagents.values()
         )
         system = (
@@ -1381,15 +1387,12 @@ class SupervisorLoop(BaseLoop):
         # （"资料 A 说…资料 B 说…"），再按来源权威性裁决；无法裁决时如实告知
         # 分歧给用户选择，而不是静默选边或把矛盾揉成一句含糊话。
         many_reports = len(reports) > 1
-        integrate_rules = (
-            "整合规则：以用户视角直接回答，不要提及'子代理'或'报告'等内部过程。\n"
-            + (
-                "冲突处理：专家结论相互矛盾时，先分别列出各来源的说法（标出差异点），"
-                "再按来源权威性（官方政策 > 通用知识 > 推测）给出倾向性结论并说明依据；"
-                "无法判定时明确告知用户存在分歧及各自来源，由用户决定——不可静默选边。\n"
-                if many_reports
-                else ""
-            )
+        integrate_rules = "整合规则：以用户视角直接回答，不要提及'子代理'或'报告'等内部过程。\n" + (
+            "冲突处理：专家结论相互矛盾时，先分别列出各来源的说法（标出差异点），"
+            "再按来源权威性（官方政策 > 通用知识 > 推测）给出倾向性结论并说明依据；"
+            "无法判定时明确告知用户存在分歧及各自来源，由用户决定——不可静默选边。\n"
+            if many_reports
+            else ""
         )
         messages, _cb, _s, _ids = await self.services.context_builder.build(
             system=[

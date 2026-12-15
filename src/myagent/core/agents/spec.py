@@ -44,6 +44,11 @@ class AgentSpec(BaseModel):
     # 缺席的键继续跟随全局（未知键被忽略——改写输出永远只是查询文本）
     query_rewrite: dict[str, bool] | None = None
     subagents: list[str] = Field(default_factory=list)  # for supervisor mode
+    # supervisor 调度上限（面试点 #3：职责边界声明 + 上限可配置，agents.yaml 可热加载）：
+    # None = 平台默认（3 轮 handoff / 4 并发）；职责边界由 subagents 的 description
+    # 声明（roster 展示），本字段控制"转交几轮""并发几个"两个硬边界。
+    max_handoffs: int | None = None
+    max_parallel: int | None = None
     output_style: str = ""  # appended formatting instructions
     metadata: dict[str, Any] = Field(default_factory=dict)
 

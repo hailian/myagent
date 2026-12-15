@@ -1333,13 +1333,20 @@ async def test_supervisor_integration_prompt_includes_conflict_arbitration(setti
 
     kb_a = AgentSpec(name="agent_a", mode="react", system_prompt="专家A", use_knowledge=False, max_steps=3)
     kb_b = AgentSpec(name="agent_b", mode="react", system_prompt="专家B", use_knowledge=False, max_steps=3)
-    supervisor = AgentSpec(
-        name="sup2", mode="supervisor", system_prompt="主管", subagents=["agent_a", "agent_b"], max_steps=8
-    )
+    supervisor = AgentSpec(name="sup2", mode="supervisor", system_prompt="主管", subagents=["agent_a", "agent_b"], max_steps=8)
     runner, llm = make_kernel(
         [
-            turn(content=json.dumps({"fanout": [{"agent": "agent_a", "instruction": "查政策版本"},
-                                                 {"agent": "agent_b", "instruction": "查用户反馈"}]}, ensure_ascii=False)),  # decide
+            turn(
+                content=json.dumps(
+                    {
+                        "fanout": [
+                            {"agent": "agent_a", "instruction": "查政策版本"},
+                            {"agent": "agent_b", "instruction": "查用户反馈"},
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            ),  # decide
             turn(content="官方政策版本：保修 24 个月。"),  # agent_a report
             turn(content="用户反馈普遍认为只保 12 个月。"),  # agent_b report
             turn(content=json.dumps({"final": True}, ensure_ascii=False)),  # decide #2
@@ -1389,3 +1396,69 @@ async def test_supervisor_single_report_omits_conflict_rule(settings):
         if m.get("role") == "system" and "整合规则" in str(m.get("content", ""))
     ]
     assert systems and all("冲突处理" not in s for s in systems), "单报告不应带冲突条款"
+
+
+# ───────────────────────── 面试缺口 #3：职责边界声明 + 上限可配置 ─────────────────────────
+
+
+async def test_supervisor_limits_configurable_via_spec(settings):
+    """面试点 #3：max_handoffs/max_parallel 从 AgentSpec 读取（默认 3/4，yaml 可覆盖）。"""
+    from myagent.core.agents.loops import SupervisorLoop
+    from myagent.core.events import EventEmitter
+
+    sub = AgentSpec(name="solo", mode="react", system_prompt="x")
+    default_spec = AgentSpec(name="sup_def", mode="supervisor", subagents=["solo"])
+    custom_spec = AgentSpec(name="sup_custom", mode="supervisor", subagents=["solo"], max_handoffs=7, max_parallel=2)
+    default_loop = SupervisorLoop(LoopServices.__new__(LoopServices), default_spec, EventEmitter("r"), {"solo": sub})
+    custom_loop = SupervisorLoop(LoopServices.__new__(LoopServices), custom_spec, EventEmitter("r"), {"solo": sub})
+    assert default_loop.max_handoffs == 3 and default_loop.max_parallel == 4  # 平台默认
+    assert custom_loop.max_handoffs == 7 and custom_loop.max_parallel == 2  # yaml 覆盖
+
+
+async def test_supervisor_roster_declares_role_boundaries(settings):
+    """roster 展示职责 + 工具边界：decide 轮快照里子代理带 description 与工具清单。"""
+    from myagent.core.events import EventType
+
+    kb = AgentSpec(
+        name="kb_qa",
+        mode="react",
+        system_prompt="知识库助手",
+        description="回答知识库问题",
+        use_knowledge=False,
+        tools=["knowledge_search"],
+        max_steps=3,
+    )
+    cs = AgentSpec(
+        name="customer_service",
+        mode="react",
+        system_prompt="客服",
+        description="处理订单与退款",
+        use_knowledge=False,
+        tools=["get_order", "process_refund"],
+        max_steps=3,
+    )
+    supervisor = AgentSpec(
+        name="sup3", mode="supervisor", system_prompt="主管", subagents=["kb_qa", "customer_service"], max_steps=8
+    )
+    runner, llm = make_kernel(
+        [
+            turn(content=json.dumps({"agent": "kb_qa", "instruction": "查退货政策"}, ensure_ascii=False)),
+            turn(content="政策规定 7 天无理由退货。"),
+            turn(content=json.dumps({"final": True}, ensure_ascii=False)),
+            turn(content="退货政策是 7 天。"),
+        ],
+        settings,
+        specs=[supervisor, kb, cs],
+    )
+    session = await runner.create_session("alice", "sup3")
+    run = await runner.start_run(session.id, "退货政策", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    requests = [e for e in run.events if e.type == EventType.LLM_REQUEST.value]
+    decide_systems = [
+        m["content"]
+        for r in requests
+        for m in r.data.get("messages", [])
+        if m.get("role") == "system" and "可用子代理" in str(m.get("content", ""))
+    ]
+    assert decide_systems, "decide 轮未发出"
+    assert any("职责：回答知识库问题" in s and "knowledge_search" in s for s in decide_systems), "roster 缺职责/工具边界声明"
