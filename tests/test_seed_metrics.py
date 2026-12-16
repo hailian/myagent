@@ -91,9 +91,16 @@ def test_citation_hit_rate():
 
 
 def test_rate_renders_in_exposition():
-    """基础计数器随 /metrics 文本导出（比率指标的消费方读原始计数自行聚合或用 rate）。"""
+    """基础计数器与聚合比率都随 /metrics 文本导出——告警规则可直接引用比率，
+    不必消费方各自用 PromQL 重算口径。"""
     metrics = Metrics()
     metrics.incr("tool_calls_total", {"tool": "calculator", "status": "error"})
+    metrics.incr("tool_calls_total", {"tool": "calculator", "status": "ok"})
+    metrics.incr("kb_citations_total", {"cited": "true"})
+    metrics.incr("kb_citations_total", {"cited": "false"})
     text = metrics.render()
     assert "myagent_tool_calls_total" in text
     assert 'status="error"' in text
+    assert "myagent_tool_failure_rate 0.5" in text
+    assert "myagent_citation_hit_rate 0.5" in text
+    assert metrics.snapshot()["rates"] == {"tool_failure_rate": 0.5, "citation_hit_rate": 0.5}

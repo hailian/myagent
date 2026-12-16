@@ -828,9 +828,10 @@ class PlanExecuteLoop(BaseLoop):
                     result = await self._execute_step(step_messages, ctx, budget, state, mirror=mirror)
                     status = "done"
                 except ApprovalRequired:
-                    # 兄弟任务取消由 gather 的异常传播自然触发——gather 默认在首个
-                    # 异常时取消其余任务，协议镜像随各自缓冲丢弃（与顺序路径一致：
-                    # 停车步骤的结果随审批恢复重放）
+                    # 兄弟步骤由下层 FIRST_EXCEPTION 收敛：首个异常（停车/预算/取消）
+                    # 出现即取消并等待其余任务落地再上抛，避免带副作用的兄弟在用户
+                    # 看到审批请求前执行。协议镜像随各自缓冲丢弃（与顺序路径一致：
+                    # 停车步骤的结果随审批恢复重放）。
                     raise
                 except (LLMBudgetExceededError, RunCancelled):
                     raise

@@ -103,7 +103,6 @@ class KbAclStore:
         *,
         subject: str,
         is_admin: bool,
-        owner_of: dict[str, str],
     ) -> list[str]:
         """按 ACL 过滤候选 KB 列表（可见性判定单点）。admin 全可见；属主/授权命中可见；
         无 ACL 记录（enable 前老数据）回退租户共享——全部可见。"""
