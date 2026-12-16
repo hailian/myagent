@@ -839,11 +839,41 @@ class PlanExecuteLoop(BaseLoop):
                     status = "failed"
                 return {"id": step["id"], "title": step["title"], "result": result, "status": status}, result, mirror
 
-            outcomes = await asyncio.gather(*[_one(s) for s in ready], return_exceptions=True)
+            # FIRST_EXCEPTION 收敛（与 supervisor fanout 同款）：gather(return_exceptions=True)
+            # 会在某步 ApprovalRequired 时继续等兄弟跑完，带副作用的工具在用户看到审批
+            # 请求前就已执行。首个异常（停车/预算/取消）出现即取消并收敛其余兄弟再上抛。
+            # 结果按 ready 声明序回填，保持 progress 顺序稳定。
+            tasks = [asyncio.create_task(_one(s)) for s in ready]
+            outcomes: list[Any] = [None] * len(ready)
+            first_failure: BaseException | None = None
+            inflight = set(tasks)  # 勿与外层"待执行步骤" pending 重名
+            try:
+                while inflight:
+                    done, inflight = await asyncio.wait(inflight, return_when=asyncio.FIRST_EXCEPTION)
+                    for task in done:
+                        index = tasks.index(task)
+                        if task.cancelled():
+                            outcomes[index] = asyncio.CancelledError()
+                            continue
+                        task_exc = task.exception()
+                        if task_exc is None:
+                            outcomes[index] = task.result()
+                        elif first_failure is None:
+                            first_failure = task_exc
+                            for other in inflight:
+                                other.cancel()
+                            if inflight:
+                                await asyncio.gather(*inflight, return_exceptions=True)
+                            inflight = set()
+            except asyncio.CancelledError:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            if first_failure is not None:
+                raise first_failure
             for step, outcome in zip(ready, outcomes, strict=False):
                 if isinstance(outcome, BaseException):
-                    if isinstance(outcome, ApprovalRequired):
-                        raise outcome
                     result = f"步骤失败：{outcome.__class__.__name__}: {outcome}"
                     status = "failed"
                     mirror: list[Message] = []
@@ -962,7 +992,19 @@ class PlanExecuteLoop(BaseLoop):
             deps = step.get("depends_on") or []
             if isinstance(deps, str):  # 弱模型可能给单个 id 而非数组
                 deps = [deps]
-            step["depends_on"] = [d for d in deps if isinstance(d, (int, str)) and int(d) in valid_ids] if deps else []
+            normalized: list[int] = []
+            for dep in deps:
+                # 弱模型可能给 "step_one" 这类非数字依赖——只丢弃该依赖，不能让
+                # int(d) 抛 ValueError 把整个计划/整轮 run 打挂。
+                if not isinstance(dep, (int, str)) or isinstance(dep, bool):
+                    continue
+                try:
+                    dep_id = int(dep)
+                except (TypeError, ValueError):
+                    continue
+                if dep_id in valid_ids:
+                    normalized.append(dep_id)
+            step["depends_on"] = normalized
         return parsed
 
     async def _execute_step(

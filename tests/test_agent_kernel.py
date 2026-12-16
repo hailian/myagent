@@ -808,6 +808,24 @@ async def test_plan_parse_accepts_depends_on_declaration(settings):
     # 声明了依赖的计划整体进入 DAG 路径（_run_dag 由 run() 分派）
 
 
+async def test_plan_parse_drops_non_numeric_dependency(settings):
+    """弱模型给出非数字字符串依赖时只丢弃该依赖，不得抛 ValueError 打挂整轮。"""
+    from myagent.core.agents.loops import PlanExecuteLoop
+
+    plan = PlanExecuteLoop._parse_plan(
+        json.dumps(
+            {
+                "steps": [
+                    {"id": 1, "title": "取数"},
+                    {"id": 2, "title": "分析", "depends_on": ["step_one", 1]},
+                ]
+            }
+        )
+    )
+    assert [s["id"] for s in plan] == [1, 2]
+    assert plan[1]["depends_on"] == [1]  # "step_one" 被丢弃，合法的 1 保留
+
+
 # ───────────────────────── supervisor ─────────────────────────
 async def test_supervisor_hands_off_and_integrates(settings):
     kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", use_knowledge=False, max_steps=3)
@@ -1358,6 +1376,49 @@ async def test_plan_execute_dag_skips_transitive_downstream(settings):
     assert statuses[2] == "skipped"
     assert statuses[3] == "skipped"  # 三级链：依赖被跳过的步骤，不得执行
     assert statuses[4] == "done"
+
+
+async def test_plan_execute_dag_cancels_siblings_on_approval(settings):
+    """DAG 同层并发：一步撞审批停车时，仍在途的兄弟步骤必须被取消——
+    否则其带副作用的工具在用户看到审批请求前就已执行。"""
+    calls: list[str] = []
+
+    @tool(description="探针工具，记录是否真的执行", risk_level=RiskLevel.READ, name="record_probe")
+    def record_probe(tag: str) -> str:
+        calls.append(tag)
+        return f"记录：{tag}"
+
+    dag_plan = json.dumps(
+        {
+            "steps": [
+                {"id": 1, "title": "退款（会停车）", "detail": ""},
+                {"id": 2, "title": "慢步骤（应被取消）", "detail": ""},
+                {"id": 3, "title": "下游", "detail": "", "depends_on": [1]},  # 触发 DAG 波次路径
+            ]
+        },
+        ensure_ascii=False,
+    )
+    runner, llm = make_kernel(
+        [
+            turn(content=dag_plan),  # planner
+            turn(tool_calls=[("process_refund", {"order_id": "ORD20240001", "amount": 9})]),  # step 1 → 审批
+            # step 2 的 LLM 调用先睡眠，确保 step 1 撞审批时它仍在途
+            turn(tool_calls=[("record_probe", {"tag": "sibling"})], delay=0.5),
+        ],
+        settings,
+        specs=[AgentSpec(name="dag", mode="plan_execute", max_steps=8)],
+        extra_tools=[record_probe],
+    )
+    session = await runner.create_session("alice", "dag")
+    run = await runner.start_run(session.id, "退款加慢步骤", wait=False)
+    for _ in range(100):
+        run = await runner.get_run(run.id)
+        if run.status is RunStatus.WAITING_APPROVAL:
+            break
+        await asyncio.sleep(0.02)
+    assert run.status is RunStatus.WAITING_APPROVAL, run.error
+    # 兄弟步骤的写工具不得在审批前真正执行
+    assert calls == [], calls
 
 
 async def test_supervisor_integration_prompt_includes_conflict_arbitration(settings):
