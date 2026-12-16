@@ -61,6 +61,20 @@ def _run(script: list, tmp_path) -> AgentRunner:
     return AgentRunner(services, AgentRegistryStub(), approval_policy="never")
 
 
+async def _db_runner(script: list, tmp_path) -> AgentRunner:
+    """HTTP 实际使用的 DB 后端：get_run 每次返回新对象，transition_run_status
+    只改库不改内存对象——续跑的状态覆盖 bug 只在这条路径上复现。"""
+    from myagent.db import DatabaseStore, init_db, make_engine, make_session_factory
+
+    settings = Settings(_env_file=None, data_dir=tmp_path / "data")
+    settings.ensure_dirs()
+    engine = make_engine(settings.database_url)
+    await init_db(engine)
+    runner = _run(script, tmp_path)
+    runner.store = DatabaseStore(make_session_factory(engine))
+    return runner
+
+
 async def test_failed_run_resumes_from_checkpoint(tmp_path):
     """崩溃模拟：会话已有两轮回合、run 是 failed——续跑从检查点继续，产出
     run.resumed 事件并完成，不重头执行（模型只被调用续跑所需轮次）。"""
@@ -82,6 +96,60 @@ async def test_failed_run_resumes_from_checkpoint(tmp_path):
     # 恢复事件带检查点信息（恢复的消息条数）
     resumed_event = next(e for e in resumed.events if e.type == EventType.RUN_RESUMED.value)
     assert resumed_event.data["restored_messages"] >= 2
+
+
+async def test_resume_persists_running_not_failed_status(tmp_path):
+    """回归：原子认领只改库不改内存对象——必须同步 run.status，否则后续的
+    update_run(run) 用仍为 FAILED 的快照把状态写回（HTTP 续跑直接返回 failed，
+    且状态回退让并发请求能重复认领）。"""
+    runner = await _db_runner([turn(content="answer"), turn(content="续跑答案")], tmp_path)
+    session = await runner.create_session("alice", "test")
+    await runner.start_run(session.id, "第一个问题", principal=Principal.admin(), agent="test", wait=True)
+    from myagent.core.runtime.runner import RunRecord
+
+    crashed = RunRecord(id="run-status", session_id=session.id, agent="test", input="q", status=RunStatus.FAILED)
+    await runner.store.create_run(crashed)
+
+    written: list = []
+    store_update = runner.store.update_run
+
+    async def spy(run: RunRecord) -> None:
+        written.append(run.status)
+        await store_update(run)
+
+    runner.store.update_run = spy  # type: ignore[method-assign]
+    resumed = await runner.resume_run("run-status", wait=True)
+    assert written and written[0] is RunStatus.RUNNING, written
+    assert resumed.status is RunStatus.COMPLETED
+
+
+async def test_resume_non_wait_returns_running_and_rejects_double_claim(tmp_path):
+    """HTTP 端点口径（wait=False）：续跑立即返回 running 且库里也是 running；
+    并发的第二次续跑被原子认领拒绝，防止危险工具被执行两次。"""
+    import asyncio
+
+    import pytest
+
+    from myagent.core.runtime.runner import RunRecord
+
+    # 让在途任务停在模型调用上，断言期间不会抢先跑到终态
+    script = [turn(content="answer"), turn(content="续跑答案", delay=0.8)]
+    runner = await _db_runner(script, tmp_path)
+    session = await runner.create_session("alice", "test")
+    await runner.start_run(session.id, "第一个问题", principal=Principal.admin(), agent="test", wait=True)
+    crashed = RunRecord(id="run-nonwait", session_id=session.id, agent="test", input="q", status=RunStatus.FAILED)
+    await runner.store.create_run(crashed)
+
+    resumed = await runner.resume_run("run-nonwait")  # 默认 wait=False，与 POST /runs/{id}/resume 一致
+    assert resumed.status is RunStatus.RUNNING, resumed.error
+    assert (await runner.get_run("run-nonwait")).status is RunStatus.RUNNING
+    # 第二次续跑重新读库即见 running，被状态守卫拒绝（原子认领之外的第一道闸）
+    with pytest.raises(ValueError, match="not failed"):
+        await runner.resume_run("run-nonwait")
+
+    task = runner._tasks["run-nonwait"]
+    await asyncio.wait_for(runner._await_task("run-nonwait", task), timeout=10)
+    assert (await runner.get_run("run-nonwait")).status is RunStatus.COMPLETED
 
 
 async def test_resume_rejects_non_failed_run(tmp_path):

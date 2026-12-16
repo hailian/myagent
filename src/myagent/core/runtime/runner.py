@@ -1597,6 +1597,10 @@ class AgentRunner:
         # 原子认领（与审批恢复同款）：并发续跑恰好一个生效
         if not await self.store.transition_run_status(run.id, RunStatus.FAILED.value, RunStatus.RUNNING.value):
             raise ValueError(f"run '{run_id}' was resumed by a concurrent request")
+        # 原子认领只改库不改内存对象（DatabaseStore 的 get_run 每次返回新对象）：
+        # 必须同步 run.status，否则后面的 update_run(run) 用仍为 FAILED 的快照写回——
+        # wait=False 的 HTTP 续跑直接返回 failed，且状态回退让并发请求能重复认领。
+        run.status = RunStatus.RUNNING
         fresh = await self.store.get_run(run.id)
         if fresh is not None and len(fresh.events) > len(run.events):
             run.events = fresh.events
