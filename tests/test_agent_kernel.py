@@ -1326,6 +1326,40 @@ async def test_plan_execute_dag_skips_steps_after_dependency_failure(settings):
     assert statuses[3] == "done"  # 无依赖兄弟照常完成
 
 
+async def test_plan_execute_dag_skips_transitive_downstream(settings):
+    """面试点 #1 DAG 级联：A 失败 → B 跳过 → C(依赖 B) 也必须跳过。
+    回归：旧实现把 skipped 算进 done_ok，且本轮无 ready 时兜底把 C 当独立层执行。"""
+    dag_plan = json.dumps(
+        {
+            "steps": [
+                {"id": 1, "title": "取数（会失败）", "detail": "调用坏工具"},
+                {"id": 2, "title": "分析（依赖 1）", "detail": "", "depends_on": [1]},
+                {"id": 3, "title": "报告（依赖 2）", "detail": "", "depends_on": [2]},
+                {"id": 4, "title": "独立对比", "detail": "无依赖"},
+            ]
+        },
+        ensure_ascii=False,
+    )
+    runner, llm = make_kernel(
+        [
+            turn(content=dag_plan),  # planner
+            turn(error="数据源不可用"),  # step 1 failed（级联触发点）
+            turn(content="对比完成：两季度各不相同。"),  # step 4 answer (independent)
+            turn(content="最终：独立对比已完成；取数失败，两条下游均跳过。"),  # synthesize
+        ],
+        settings,
+        specs=[AgentSpec(name="analyst", mode="plan_execute", max_steps=8)],
+    )
+    session = await runner.create_session("alice", "analyst")
+    run = await runner.start_run(session.id, "分析", wait=True)
+    assert run.status is RunStatus.COMPLETED, run.error
+    statuses = {p["id"]: p["status"] for p in run.plan}
+    assert statuses[1] == "failed"
+    assert statuses[2] == "skipped"
+    assert statuses[3] == "skipped"  # 三级链：依赖被跳过的步骤，不得执行
+    assert statuses[4] == "done"
+
+
 async def test_supervisor_integration_prompt_includes_conflict_arbitration(settings):
     """面试点 #2：多专家报告冲突时，整合提示词带冲突仲裁条款——先列差异、
     按来源权威性裁决、无法判定时如实告知分歧。单报告不带该条款（零开销）。"""

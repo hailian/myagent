@@ -761,26 +761,41 @@ class PlanExecuteLoop(BaseLoop):
         执行（fail-fast 级联，不烧预算重跑）。步骤结果仍按执行序追加进
         state.messages 与 progress（协议镜像沿用顺序路径口径）。
         """
-        # 惰性分层：每轮取"依赖全部就绪"的步骤成层执行；依赖已失败的直接标
-        # skipped（fail-fast，下游不烧预算），依赖未就绪的留在 pending 等下一轮。
-        # 预分层无法感知运行时失败——惰性分层在每轮结算后才推进。
+        # 惰性分层：每轮取"依赖全部就绪"的步骤成层执行；依赖已失败/跳过的步骤
+        # 连同其传递下游一起标 skipped（fail-fast 级联，不烧预算），依赖仍未就绪
+        # 的留在 pending 等下一轮。预分层无法感知运行时失败——惰性分层每轮结算。
         pending = list(plan)
         while pending:
             budget.check()
-            failed = {p["id"] for p in progress if p["status"] == "failed"}
-            done_ok = {p["id"] for p in progress if p["status"] != "failed"}
-            # 就绪 = 依赖全部成功完成（失败/skipped 的依赖不算就绪——那是 blocked）
-            ready = [s for s in pending if all(d in done_ok for d in s.get("depends_on", []))]
-            # 依赖已失败的步骤本轮标 skipped（不再执行）；依赖未就绪的留在 pending
-            blocked = [s for s in pending if s not in ready and any(d in failed for d in s.get("depends_on", []))]
-            for step in blocked:
+            # 只有 done 算依赖已满足；failed/skipped 都不算。先求 bad 的传递闭包：
+            # A 失败 → B(依赖 A) skipped → C(依赖 B) 也必须 skipped。若只看 progress
+            # 里已有的 skipped，C 会在 B 被本轮标记的同时被"无 ready"兜底当成独立
+            # 层执行——三级链级联失效。
+            bad = {p["id"] for p in progress if p["status"] in ("failed", "skipped")}
+            changed = True
+            while changed:
+                changed = False
+                for step in pending:
+                    if step["id"] not in bad and any(d in bad for d in step.get("depends_on", [])):
+                        bad.add(step["id"])
+                        changed = True
+            done_ok = {p["id"] for p in progress if p["status"] == "done"}
+            ready = [
+                s for s in pending if s["id"] not in bad and all(d in done_ok for d in s.get("depends_on", []))
+            ]
+            for step in [s for s in pending if s["id"] in bad]:
                 progress.append(
-                    {"id": step["id"], "title": step["title"], "result": "依赖的步骤失败，本步骤跳过", "status": "skipped"}
+                    {
+                        "id": step["id"],
+                        "title": step["title"],
+                        "result": "依赖的步骤失败或已跳过，本步骤跳过",
+                        "status": "skipped",
+                    }
                 )
-            pending = [s for s in pending if s not in blocked]
-            if not ready:
-                # 依赖环或全部阻塞（引用失效兜底在 _parse_plan 已过滤，理论到这
-                # 不该发生）：剩余按原序当一层跑，行为优于失败
+            pending = [s for s in pending if s not in ready and s["id"] not in bad]
+            if not ready and pending:
+                # 依赖环（引用失效兜底在 _parse_plan 已过滤，理论到这不该发生）：
+                # 剩余按原序当一层跑，行为优于失败
                 ready = pending
                 pending = []
 
