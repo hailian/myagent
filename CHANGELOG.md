@@ -15,14 +15,14 @@
 - **runner**：`start_run`/`prepare_run` 新增 `plan=`——显式计划写会话 scratchpad 复用 plan_execute 快照入口（从步骤 0 执行预置计划、跳过规划 LLM，仍走 depends_on 波次调度/审批停车/预算/收尾）；`explicit` 标记区分"新预置计划"与审批恢复快照（首个步骤启动后被常规快照覆盖，恢复语义不变）；投给非 plan_execute 代理 fail-fast ValueError（HTTP 层转 422，不再静默忽略）。
 - **事件协议**：显式计划同样发 `plan.created`（载荷增 `source: "explicit"` 区分模型自规划）——SSE/持久化/评测三消费者零改动（黄金法则 4）。
 - **控制台**：新「编排」页——SVG 连线画布（拖拽摆位、节点「→」引出依赖、连线中点删除、整理布局）、步骤编辑面板（标题/说明/依赖芯片）、执行面板（目标 + 仅列 plan_execute 代理 + 运行/停止）；代理下拉默认落在第一个 plan_execute 代理（留空会被服务端 default_agent（react）拒 422）；运行中 `step.started`/`plan.updated` 实时回涂节点状态徽标，`message.completed` 进输出框；`api.ts` 抽 `streamSsePost` 共用层，`streamWorkflow` 与 `streamChat` 同款断线续播。
-- 回归 11 条后端（`tests/test_workflow_dag_ui.py` 全部离线：计划校验/跳过规划器执行/失败级联/全新计划无恢复话术/非 plan_execute 拒绝/环 422/端点流式与落库）+ 19 条前端（`dagLayout.test.ts` 12 条纯函数 + `workflowView.test.tsx` 7 条组件：代理过滤/连线/环拦截/删线/流式回涂/422 展示）；explicit/resume 混淆回归测试在修复前源码上复跑确认失败（变异复核）。基线：**769 Python 用例**（767 通过 + 2 skip）+ 前端 vitest **150 用例**全绿，ruff / eslint / tsc build 全绿。（待提交）
+- 回归 11 条后端（`tests/test_workflow_dag_ui.py` 全部离线：计划校验/跳过规划器执行/失败级联/全新计划无恢复话术/非 plan_execute 拒绝/环 422/端点流式与落库）+ 19 条前端（`dagLayout.test.ts` 12 条纯函数 + `workflowView.test.tsx` 7 条组件：代理过滤/连线/环拦截/删线/流式回涂/422 展示）；explicit/resume 混淆回归测试在修复前源码上复跑确认失败（变异复核）。基线：**769 Python 用例**（767 通过 + 2 skip）+ 前端 vitest **150 用例**全绿，ruff / eslint / tsc build 全绿。（e507f41）
 
 #### 2026-12-15 list.md 面试缺口修复批（#16 离线打包脚本）
 
 > 对照面试十二问补齐的缺口之私有化/SaaS 篇（Q11：私有化打包成离线包，含所有依赖；客户环境差异是最大坑）。核心问题：README 只有"有网机器预下载到 data/models/"的文字指引，无配套打包脚本——镜像导出、权重收集、compose 配置全靠手工。核心决策：脚本化交付——docker build（EXTRAS 可配）→ docker save → 权重收集（有则打包、无则放下载指引占位，体积与许可由部署方决定）→ compose/.env.offline/排查指引随包；排查指引覆盖三大坑（网络不通/GPU 驱动老旧/存储选型），对应用户实际遇到的环境差异。
 
 - **scripts/offline-bundle.sh**（可执行）：镜像构建（INSTALL_EXTRAS 与 compose profile 对齐）→ 镜像导出 → 模型权重收集（fastembed/ppocrv6/reranker，data/models 约定与 embeddings.py/ocr_ppocrv6.py 一致）→ compose + .env.offline（零 Key 离线演示）+ README-offline.md（三大坑排查）→ tar.gz 打包。
-- 回归 5 条（`tests/test_offline_bundle.py` 全部离线）：脚本存在与执行权限、bash 语法、关键步骤齐全（docker build/save/tar/compose/env/指引/权重目录）、EXTRAS 可配、三大坑覆盖。（待提交）
+- 回归 5 条（`tests/test_offline_bundle.py` 全部离线）：脚本存在与执行权限、bash 语法、关键步骤齐全（docker build/save/tar/compose/env/指引/权重目录）、EXTRAS 可配、三大坑覆盖。（4ecb868）
 
 #### 2026-12-15 list.md 面试缺口修复批（#15 Helm chart）
 
@@ -30,14 +30,14 @@
 
 - **chart 结构**：`deploy/helm/myagent/`——Chart.yaml（v0.4.0）、values.yaml（replicaCount/image/resources/persistence/env/probes/autoscaling/ingress 全套，env 任意 MYAGENT_* 键透传）、templates（deployment/service/pvc/hpa/_helpers）。
 - **values 设计**：`env` 字典逐键映射 Deployment env（12-factor）；`persistence.enabled` 控制 PVC vs emptyDir；`autoscaling.enabled` 挂 HPA（CPU 信号，max_runs_per_session 是天然并发信号由应用侧约束）；探针对齐 /health。
-- 回归 6 条（`tests/test_helm_chart.py` 全部离线）：Chart.yaml/values 合法性、模板齐全、关键资源定义、占位渲染结构验证、helm CLI 可用时 helm lint（本机跳过）。（待提交）
+- 回归 6 条（`tests/test_helm_chart.py` 全部离线）：Chart.yaml/values 合法性、模板齐全、关键资源定义、占位渲染结构验证、helm CLI 可用时 helm lint（本机跳过）。（d92c1bc）
 
 #### 2026-12-15 list.md 面试缺口修复批（#14 chat 批量推理聚合）
 
 > 对照面试十二问补齐的缺口之模型调度篇（Q10：批量推理降低单位 Token 成本）。核心问题：chat 层无并发聚合——评测多用例、supervisor fanout 子代理等独立调用场景逐个串行，连接与延迟开销随用例数线性放大。核心决策：BaseLLM.chat_batch 用 asyncio.gather 并发执行多个独立请求（共享 HTTP 连接池），结果按请求序保序返回；各请求独立成败（return_exceptions=True），失败的以 LLMResponse.error（str）占位而非中断整批——批量场景的隔离语义。
 
 - **BaseLLM**：新增 `chat_batch(requests: list[tuple[list[Message], ChatParams | None]]) -> list[LLMResponse]`——空列表零请求；失败请求 error 字段承载 `ClassName: message`（pydantic 不直接存异常对象），正常 chat 路径该字段恒 None（向后兼容）。
-- 回归 5 条（`tests/test_chat_batch.py` 全部离线，脚本化假 LLM）：并发全成功/空列表/部分失败不中断/保序/真并发验证（max_concurrent > 1）。已知偶发用例复跑通过。基线：**751 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 5 条（`tests/test_chat_batch.py` 全部离线，脚本化假 LLM）：并发全成功/空列表/部分失败不中断/保序/真并发验证（max_concurrent > 1）。已知偶发用例复跑通过。基线：**751 Python 用例**全绿，lint 全绿。（a122ad6）
 
 #### 2026-12-15 list.md 面试缺口修复批（#19 seed 支持 + 一等指标）
 
@@ -45,7 +45,7 @@
 
 - **ChatParams**：新增 `seed: int | None` 字段；`_request_kwargs` seed 非 None 时进请求体（默认不发，端点随机行为不变）。
 - **Metrics**（observability/metrics.py）：`_match` 部分标签求和（labels 空 = 聚合全部标签组合）；`rate` 支持 numerator_extra（分子附加约束）；`tool_failure_rate`（error/全部）、`citation_hit_rate`（cited/(cited+uncited)）——数据源是既有 tool_calls_total 与新增的 kb_citations_total（runner._finalize_success 引用解析后按 cited 标签计数）。
-- 回归 8 条（`tests/test_seed_metrics.py` 全部离线）：seed 透传/默认不发/seed=0 合法/merge 语义；失败率单工具与全工具聚合/无数据返回 0；引用命中率；/metrics 文本导出含原始计数。已知偶发用例复跑通过。基线：**746 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 8 条（`tests/test_seed_metrics.py` 全部离线）：seed 透传/默认不发/seed=0 合法/merge 语义；失败率单工具与全工具聚合/无数据返回 0；引用命中率；/metrics 文本导出含原始计数。已知偶发用例复跑通过。基线：**746 Python 用例**全绿，lint 全绿。（a27241e）
 
 #### 2026-12-15 list.md 面试缺口修复批（#13 前缀缓存主动标记）
 
@@ -54,14 +54,14 @@
 - **ChatParams**：新增 `prompt_cache: bool | None`——逐调用可覆盖模型级默认。
 - **OpenAICompatLLM**：构造参数 `prompt_cache`；`_request_kwargs` 转换消息一次后给最后一条系统消息打 cache_control 断点（修复初版两次转换列表独立导致标记丢失的 bug）。
 - **装配链**：`_openai_llm_from_spec` 从 `spec.params.prompt_cache` 读取并 pop（防混进 extra_body 发给端点）。
-- 回归 5 条（`tests/test_prompt_cache.py` 全部离线）：断点标记位置（最后一条系统消息、前面的不带）/默认关闭无字段/逐调用覆盖/无系统消息防御/spec 级透传。已知偶发用例复跑通过。基线：**738 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 5 条（`tests/test_prompt_cache.py` 全部离线）：断点标记位置（最后一条系统消息、前面的不带）/默认关闭无字段/逐调用覆盖/无系统消息防御/spec 级透传。已知偶发用例复跑通过。基线：**738 Python 用例**全绿，lint 全绿。（5dea80f）
 
 #### 2026-12-15 list.md 面试缺口修复批（#18 OTel LLM 子 span）
 
 > 对照面试十二问补齐的缺口之可观测篇（Q12：全链路 trace 的模型调用段）。核心问题：OTel 桥只导出 run 总 span + tool.\* 子 span——model span 的 docstring 声称有、代码无分支（已知边界），模型调用的时长/token/成本在 trace 里不可见。核心决策：复用 #17 已建的事件协议（llm.request ↔ message.completed 天然配对，零新事件），终态导出时 FIFO 配对两者产出 llm.chat.* span（属性：model/input_tokens/output_tokens/cost）——桥不可用时零开销原契约不变。
 
 - **runner**：`_export_otel_spans` 新增 LLM_REQUEST/MESSAGE_COMPLETED 分支——llm.request 记开始时间与模型名，message.completed 的 usage 载荷配对出 span；无 completed 配对的孤儿 request 不产出 span（防御）。
-- 回归 4 条（`tests/test_otel_llm_span.py` 全部离线，假桥记录导出调用）：token 属性/与 run/tool span 共存/桥不可用零导出/孤儿 request 防御。已知偶发用例复跑通过。基线：**732 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 4 条（`tests/test_otel_llm_span.py` 全部离线，假桥记录导出调用）：token 属性/与 run/tool span 共存/桥不可用零导出/孤儿 request 防御。已知偶发用例复跑通过。基线：**732 Python 用例**全绿，lint 全绿。（1605245）
 
 #### 2026-12-15 list.md 面试缺口修复批（#11 前端引用原文 spans 高亮）
 
@@ -69,7 +69,7 @@
 
 - **纯函数**：`web/src/lib/citations.ts` 新增 `highlightSegments`（区间排序、重叠/相接合并、越界与倒序防御、切分高亮段）与 `renderHighlightedSnippet`（escapeHtml + `<mark class="cite-hit">`）。
 - **控制台**：ChatView 来源条目集成——`c.spans` 非空时渲染 `<details class="cite-snippet">`（原文依据），markdown 渲染同链路的 spans 数据直接消费。
-- 回归 8 条（`web/src/test/citations.test.tsx` 追加：highlightSegments 6 条——无 spans/单区间/多区间/重叠合并/脏数据防御/相接合并；renderHighlightedSnippet 2 条——转义安全/无 spans 纯文本）。另修 #6 遗留测试类型断言。基线：前端 vitest **132 用例**全绿，eslint + build 全绿。（待提交）
+- 回归 8 条（`web/src/test/citations.test.tsx` 追加：highlightSegments 6 条——无 spans/单区间/多区间/重叠合并/脏数据防御/相接合并；renderHighlightedSnippet 2 条——转义安全/无 spans 纯文本）。另修 #6 遗留测试类型断言。基线：前端 vitest **132 用例**全绿，eslint + build 全绿。（66a3ea9）
 
 #### 2026-12-15 list.md 面试缺口修复批（#4 run 级共享黑板）
 
@@ -77,7 +77,7 @@
 
 - **SupervisorLoop.run**：黑板初始化（首跑 goal 入板）+ 审批恢复时从已恢复报告重建；fanout 批量报告与 handoff 报告到达即写黑板（截断 400 字，防膨胀）。
 - **共享通道**：黑板即 scratchpad 子键——工具层 `ctx.scratchpad["blackboard"]` 可读写（协作式共享的落地通道，不新增 API）。
-- 回归 2 条（`tests/test_agent_kernel.py`）：handoff 报告入黑板且 goal/报告随会话持久化；黑板经 ToolContext.scratchpad 与会话同源（工具层可直接读）。基线：**726 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 2 条（`tests/test_agent_kernel.py`）：handoff 报告入黑板且 goal/报告随会话持久化；黑板经 ToolContext.scratchpad 与会话同源（工具层可直接读）。基线：**726 Python 用例**全绿，lint 全绿。（c1b7360）
 
 #### 2026-12-15 list.md 面试缺口修复批（#3 子代理职责边界声明 + 上限可配置）
 
@@ -85,14 +85,14 @@
 
 - **AgentSpec**：新增 `max_handoffs`/`max_parallel`（int | None，默认 None）——supervisor 调度两硬边界随 agents.yaml 配置。
 - **SupervisorLoop**：上限从 spec 读取（覆盖平台默认）；`_decide` 的 roster 改为结构化声明（职责 + 工具边界，工具 None 显示"全部可见工具"）。
-- 回归 2 条（`tests/test_agent_kernel.py`）：上限默认 3/4、spec 覆盖 7/2；decide 轮 llm.request 快照含「职责：…；工具：…」边界声明。已知偶发用例复跑通过。基线：**724 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 2 条（`tests/test_agent_kernel.py`）：上限默认 3/4、spec 覆盖 7/2；decide 轮 llm.request 快照含「职责：…；工具：…」边界声明。已知偶发用例复跑通过。基线：**724 Python 用例**全绿，lint 全绿。（35abab0）
 
 #### 2026-12-15 list.md 面试缺口修复批（#2 supervisor 冲突仲裁）
 
 > 对照面试十二问补齐的缺口之多智能体篇（Q2）。核心问题：多个专家报告结论相互矛盾时（一个要退款一个要保留订单），整合只把报告拼起来丢给模型——静默揉成一句含糊话或随意选边，用户无从察觉分歧。核心决策：仲裁规则进整合提示词（纯提示层机制，与项目既有 persona 规则同口径，不新增模型调用）：多报告时强制"先分别列出各来源说法（标差异）→ 按来源权威性（官方政策 > 通用知识 > 推测）给倾向性结论并说明依据 → 无法判定时如实告知分歧由用户决定"；单报告不带该条款（零开销）。
 
 - **整合规则**：`SupervisorLoop._integrate` 的 system 消息按报告数条件注入冲突仲裁条款（`many_reports = len(reports) > 1`），与既有"不要提及内部过程"整合规则、接地规则同段。
-- 回归 2 条（`tests/test_agent_kernel.py`）：fanout 两个专家冲突报告 → 整合轮 llm.request 快照（#17 同链路）含"冲突处理/来源权威性"条款；单报告整合不带该条款（零配置开销）。已知偶发用例 `test_approval_race_keeps_resumed_execution_events` 复跑通过（本机偶发，HEAD 基线亦偶发）。基线：**722 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 2 条（`tests/test_agent_kernel.py`）：fanout 两个专家冲突报告 → 整合轮 llm.request 快照（#17 同链路）含"冲突处理/来源权威性"条款；单报告整合不带该条款（零配置开销）。已知偶发用例 `test_approval_race_keeps_resumed_execution_events` 复跑通过（本机偶发，HEAD 基线亦偶发）。基线：**722 Python 用例**全绿，lint 全绿。（ca6e32f）
 
 #### 2026-12-15 list.md 面试缺口修复批（#8 知识库级 ACL）
 
@@ -101,7 +101,7 @@
 - **判定层**：`security/permissions.py::kb_acl_allows`（黄金法则 7 同款口径：唯一解析点，principal 只来自已认证身份）。
 - **存储层**：`rag/kb_acl.py::KbAclStore`——register_owner（属主幂等登记）/get/grant/revoke（逗号分隔名单）/visible_kbs；WAL + 锁，与主库同款并发纪律。
 - **服务层**：KnowledgeService 构造注入 acl（None = 未启用）；`_candidate_kbs` 按 ACL 收敛合并检索视图（绑定优先时不过滤——平台绑定自身收口）；`_prepare` 显式 kb 访问过 fail-closed 校验；ingest_text 登记属主；build_knowledge 按 settings.retrieval.acl_enabled 装配（data_dir/kb_acls.db）。
-- 回归 13 条（`tests/test_kb_acl.py` 全部离线）：判定纯函数 5 条（admin/属主/名单/owner=None 回退/进程内信任）+ store 4 条（属主幂等/授权撤销往返/无记录授权创建/租户隔离）+ 服务端到端 4 条（属主可检索+被拒+授权后可检索、合并视图 fail-closed、关闭时租户共享不变、admin 跨 KB）。基线：**720 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 13 条（`tests/test_kb_acl.py` 全部离线）：判定纯函数 5 条（admin/属主/名单/owner=None 回退/进程内信任）+ store 4 条（属主幂等/授权撤销往返/无记录授权创建/租户隔离）+ 服务端到端 4 条（属主可检索+被拒+授权后可检索、合并视图 fail-closed、关闭时租户共享不变、admin 跨 KB）。基线：**720 Python 用例**全绿，lint 全绿。（84b3e62）
 
 #### 2026-12-15 list.md 面试缺口修复批（#6 前端 JSON Schema 动态表单）
 
@@ -109,7 +109,7 @@
 
 - **纯函数层**：`web/src/lib/jsonSchemaForm.ts`——`schemaToFields`（properties 遍历：string/number/boolean/enum，required 标红星，enum 转 select）、`formValuesToArgs`（类型转换 + 必填校验返回 missing）、`initialFormValues`（default 预填）。
 - **控制台**：`web/src/api.ts` 的 ToolInfo 加 `parameters?: Record<string, unknown>`；ToolsView 调试面板改 schema 驱动表单（枚举/布尔用 select，number 用数字输入，说明文案保留），无 schema 退回原 textarea。
-- 回归 13 条（`jsonSchemaForm.test.ts` 9 条纯函数 + `toolsViewForm.test.tsx` 4 条组件：渲染字段/必填拦截/类型转换提交/无 schema 兜底）。基线：前端 vitest **124 用例**全绿，eslint + tsc build 全绿。（待提交）
+- 回归 13 条（`jsonSchemaForm.test.ts` 9 条纯函数 + `toolsViewForm.test.tsx` 4 条组件：渲染字段/必填拦截/类型转换提交/无 schema 兜底）。基线：前端 vitest **124 用例**全绿，eslint + tsc build 全绿。（daadc4d）
 
 #### 2026-12-15 list.md 面试缺口修复批（#1 PlanExecute depends_on 依赖编排）
 
@@ -117,7 +117,7 @@
 
 - **计划解析**：`_parse_plan` 保留 depends_on 声明（默认空列表），非法引用过滤；PLAN_PROMPT 增加 depends_on 使用说明（同层无依赖的步骤并行执行）。
 - **波次调度**：`PlanExecuteLoop._run_dag`——惰性分层（每轮取依赖全部成功完成的步骤成层，避免预分层无法感知运行时失败）；层内并发用步骤级协议镜像缓冲（`_execute_step` 新增 mirror 参数），结束后按声明序合并进会话历史——并发写共享 state.messages 会交错错乱；依赖失败步骤的下游标 skipped；依赖环兜底按原序跑。
-- 回归 3 条（`tests/test_agent_kernel.py`）：garbage 解析断言更新（depends_on 键默认存在）+ depends_on 解析（非法引用过滤）+ DAG 集成（上游 failed → 下游 skipped、无依赖兄弟照常 done）。基线：**708 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 3 条（`tests/test_agent_kernel.py`）：garbage 解析断言更新（depends_on 键默认存在）+ depends_on 解析（非法引用过滤）+ DAG 集成（上游 failed → 下游 skipped、无依赖兄弟照常 done）。基线：**708 Python 用例**全绿，lint 全绿。（d0946b5）
 
 #### 2026-12-15 list.md 面试缺口修复批（#9 chunk 级增量同步）
 
@@ -125,7 +125,7 @@
 
 - **存储层**：`StoredChunk.content_hash` 字段；SQLite chunks 表加列 + 旧库迁移；`add_chunks` 写指纹；新增 `get_chunks`（diff 基线）与 `prune_chunks`（删除不在新集合内的段落，SQLite 与 Qdrant 双实现，Qdrant 按 payload chunk_id 过滤删除）；Qdrant payload 加 content_hash。
 - **服务层**：`ingest_text` 替换分支改为段落级 diff——按 content_hash 求新旧段落差集，变化段落批量嵌入、未变段落直接取旧向量，prune 被删段落并同步 BM25 索引；文档行原地更新（同 id 重写元数据）。
-- 回归 2 条（`tests/test_rag.py`）：同标题更新语义（文档原地更新、chunk 数稳定、旧措辞 prune）+ **增量同步专测**（5 段改 1 段：嵌入调用从全量降到 1 次，`embedder.calls` 精确断言）；`test_round6_fixes` 的替换语义断言同步更新（原地更新 vs 新 id——有意语义变更，嵌入失败保旧文档的保证不变）。基线：**707 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 2 条（`tests/test_rag.py`）：同标题更新语义（文档原地更新、chunk 数稳定、旧措辞 prune）+ **增量同步专测**（5 段改 1 段：嵌入调用从全量降到 1 次，`embedder.calls` 精确断言）；`test_round6_fixes` 的替换语义断言同步更新（原地更新 vs 新 id——有意语义变更，嵌入失败保旧文档的保证不变）。基线：**707 Python 用例**全绿，lint 全绿。（4c93a48（前半 a574bd8））
 
 #### 2026-12-15 list.md 面试缺口修复批（#5 任意点 Checkpoint 续跑）
 
@@ -134,14 +134,14 @@
 - **runner 层**：`AgentRunner.resume_run(run_id)`——只有 failed 可续（completed/cancelled 拒绝，非崩溃无检查点语义），原子认领 failed→running（与审批恢复同款），按会话消息重建 ConversationState，LoopBudget 从 run.usage 续算，principal 从持久化的角色快照重建（多租户作用域不因重启漂移），发 `run.resumed` 事件（restored_messages/prior_steps），复用 `_execute_resumed` 通道。
 - **事件协议**：`EventType.RUN_RESUMED = "run.resumed"`——三消费者（SSE/持久化/评测回放）共用。
 - **HTTP**：`POST /api/v1/runs/{id}/resume`——404/403 fail-closed（会话属主校验），审计落库。
-- 回归 4 条（`tests/test_run_checkpoint.py` 全部离线）：failed run 续跑完成（run.resumed 事件 + restored_messages ≥ 2）/非 failed 拒绝/未知 run 404/预算续算不刷新（steps ≥ 3）。已知偶发用例 `test_approval_race_keeps_resumed_execution_events` 复跑通过（本机偶发，HEAD 基线亦偶发）。基线：**705 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 4 条（`tests/test_run_checkpoint.py` 全部离线）：failed run 续跑完成（run.resumed 事件 + restored_messages ≥ 2）/非 failed 拒绝/未知 run 404/预算续算不刷新（steps ≥ 3）。已知偶发用例 `test_approval_race_keeps_resumed_execution_events` 复跑通过（本机偶发，HEAD 基线亦偶发）。基线：**705 Python 用例**全绿，lint 全绿。（728ab03）
 
 #### 2026-12-15 list.md 面试缺口修复批（#10 单步 Prompt 调试视图）
 
 > 对照面试十二问补齐的缺口之前端篇。#17 的 llm.request 事件已把最终 Prompt 快照送到门口，这里只差消费：RunsView 时间线把每次模型调用展开成可读调试视图——模型名、消息条数、工具数，逐条 `[role] content` 展示系统提示/历史/召回。答非所问时定位是哪段历史或召回把模型带偏，不再需要翻服务端日志。核心决策：只消费既有事件、零新接口；无 messages 载荷时退回通用 JSON（防御降级）；单条 240 字 + 整包 1600 字截断，长会话时间线不爆。
 
 - **控制台**：`web/src/components/RunsView.tsx` 的 `EventRow` 新增 `llm.request` 分支——`interesting` 集合收录该类型，载荷渲染为 `模型 · N 条消息 · 工具 M 个` + 逐条 `[role] content`；子代理轮次沿用事件自带 agent 字段。
-- 前端回归 3 条（`web/src/test/promptSnapshot.test.tsx`，fetch 打桩无网络）：完整消息渲染（系统提示 + 用户消息）/多轮历史逐条展示/无载荷防御降级。基线：前端 vitest **110 用例**全绿，eslint + tsc build 全绿。（待提交）
+- 前端回归 3 条（`web/src/test/promptSnapshot.test.tsx`，fetch 打桩无网络）：完整消息渲染（系统提示 + 用户消息）/多轮历史逐条展示/无载荷防御降级。基线：前端 vitest **110 用例**全绿，eslint + tsc build 全绿。（1417fa2）
 
 #### 2026-12-15 list.md 面试缺口修复批（#17 Prompt 输入快照）
 
@@ -150,14 +150,14 @@
 - **事件协议**：`EventType.LLM_REQUEST = "llm.request"`；`BaseLoop.call_model` 在调用前发事件，载荷 = 最终拼装消息（role/content/tool_calls/tool_call_id/name，含系统提示与历史）+ 模型名 + 工具数。子代理轮次带 agent 字段；事件随 run_events 落库、随 SSE 实时推、评测回放同口径。
 - **持久化脱敏**：`db/repository.py` 的 run_events 落库对 llm.request 递归 PII 脱敏（messages 各条 content 与 message.* 同口径 redact_text），手机号/卡号不落库。
 - **配置**：`ObservabilitySettings.prompt_snapshot`（env `MYAGENT_OBSERVABILITY__PROMPT_SNAPSHOT`，默认 True）；core 层 getattr 鸭子读取，未配置时默认开。
-- 回归 4 条（`tests/test_prompt_snapshot.py` 全部离线）：快照含系统提示与用户消息/开关关闭不发事件/默认开启/落库 PII 脱敏（手机号 138****1234 遮蔽，原文不出现在重放数据）。基线：**701 Python 用例**全绿，lint 全绿。（待提交）
+- 回归 4 条（`tests/test_prompt_snapshot.py` 全部离线）：快照含系统提示与用户消息/开关关闭不发事件/默认开启/落库 PII 脱敏（手机号 138****1234 遮蔽，原文不出现在重放数据）。基线：**701 Python 用例**全绿，lint 全绿。（df938fd）
 
 #### 2026-12-15 list.md 面试缺口修复批（#7 工具调用幂等）
 
 > 对照面试十二问补齐的缺口之工具体系篇（审计 2026-12-15 核对见 list.md 顶部）。核心问题：弱模型经常重复调用同一工具（幻觉重发或同 turn 双发等价 call），写操作工具（退款/发邮件/写文件）因此产生第二次副作用。核心决策：只在注册表层拦截——单一拦截点，三处调用（模型循环/事件/直调）都过它；只回放成功结果（失败是自纠错重试的正常路径，瞬时故障不能固化为回放缓存里的确定结论）；按 (工具, 会话/主体, 指纹) 判重——隔离优先于 LRU 紧凑，跨会话跨 run 不串答案；人工直调 strict 模式不走重放（人的重复点击必须真正执行）。
 
 - **注册表层幂等**：`ToolRegistry` 新增 `idempotent_replay_window_s`（默认 60s，0 关闭）与会话级重放窗口（`OrderedDict` 键 = (工具, run_id/session_id/subject, 指纹/业务键)，容量 4096 兜底 LRU）；窗口内同工具同参数（或调用显式传 `idempotency_key`——业务级幂等优先于参数指纹）直接回放上次成功结果，不真正执行；`ToolContext.idempotency_key` 供服务端注入；配置 `MYAGENT_TOOLS__IDEMPOTENT_REPLAY_WINDOW_S` 经 `state.py` 生产装配接线（config 层 `ToolsSettings` 新增字段，默认安全值）。
-- 回归 9 条（`tests/test_tool_idempotency.py` 全部离线）：同参回放/不同参数不串/失败不回放（瞬时故障可自纠错重试）/业务幂等键优先（同键不同参数只执行一次）/跨会话隔离（不同 run/会话同参必须真正执行）/窗口过期重新执行/零窗口关闭/strict 人工直调不重放/配置默认值与 env 覆盖。基线：**695 Python 用例**（694 通过 + 1 条 cross-encoder 真实推理缺权重自动跳过）全绿，lint 全绿。（3f6b6d2）
+- 回归 9 条（`tests/test_tool_idempotency.py` 全部离线）：同参回放/不同参数不串/失败不回放（瞬时故障可自纠错重试）/业务幂等键优先（同键不同参数只执行一次）/跨会话隔离（不同 run/会话同参必须真正执行）/窗口过期重新执行/零窗口关闭/strict 人工直调不重放/配置默认值与 env 覆盖。基线：**695 Python 用例**（694 通过 + 1 条 cross-encoder 真实推理缺权重自动跳过）全绿，lint 全绿。（6f5182d）
 
 #### 2026-12-08 查询改写改进批
 

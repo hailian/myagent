@@ -28,6 +28,7 @@ make test                     # 全量测试（离线，无需网络）
 | 上下文工程 | Token 预算分配、工具结果裁剪、历史滑窗（工具对不拆散）、LLM 滚动摘要压缩（`core/context_engineering.py`） |
 | 多轮对话 | 会话持久化（SQLite/PostgreSQL）、SSE 流式；事件持久化到 run_events，断线经 `GET /runs/{id}/events?after_seq=N` 重放（直播流不可重连——同副本重发消息即可） |
 | 多智能体 | Supervisor 编排 + Handoff：分类转交专家子代理 → 汇总整合（`SupervisorLoop`）；另有 LangGraph 对照实现（`integrations/langgraph_adapter.py`） |
+| DAG 编排 | 显式计划执行：PlanExecute `depends_on` 波次调度（同层并行、失败级联跳过）+ 控制台可视化编排画布（拖拽摆位/连线/运行事件实时回涂，`POST /api/v1/workflows/run` 跳过规划 LLM）（`core/agents/loops.py::_run_dag`、`web/src/components/WorkflowView.tsx`） |
 
 ### 业务场景落地
 
@@ -157,7 +158,7 @@ make test        # 或 .venv/bin/python -m pytest tests/ -q
 make coverage    # 测试 + 覆盖率报告（门槛 78%；本机禁网口径约 91.4%（`make coverage`），CI 口径随可选依赖跳过略有漂移）
 ```
 
-26 个测试文件、686 用例（本机 685 通过 + 1 条 cross-encoder 真实推理在缺本地权重时自动跳过 + 1 条时序敏感的审批竞态用例，本机与上一基线 HEAD 上均偶发、与本批改动无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、查询改写规划与失败回落、多通道 RRF 融合、重排鲁棒性、质量门、cross-encoder 降级）；多租户检索隔离（作用域解析、身份来源、存储迁移、跨租户不泄露、BM25 分键、代理绑定收窄、HTTP 双租户端到端）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率与论点级质量指标（忠实度/召回、LLM 复核降级）。控制台前端另有 107 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度、评测质量展示、查询改写事件展示）+ eslint。
+37 个测试文件、771 用例（本机 769 通过 + 2 条环境性自动跳过：cross-encoder 权重缺失 / helm CLI 缺失；另有 1 条时序敏感的审批竞态用例本机偶发、与基线 HEAD 无关），全部离线：进程内 mock OpenAI 服务器覆盖真实流式解析；stdio + 真实 uvicorn 的 MCP 双传输端到端；SSE 审批暂停/恢复；DB 仓储往返；RAG 检索质量（融合公式、查询路由、查询改写规划与失败回落、多通道 RRF 融合、重排鲁棒性、质量门、cross-encoder 降级）；多租户检索隔离（作用域解析、身份来源、存储迁移、跨租户不泄露、BM25 分键、代理绑定收窄、HTTP 双租户端到端）；证据台账/引用解析/接地检查（词法、NLI/LLM 语义层假模型、弃答、flag/annotate/block）；评测通过率与论点级质量指标（忠实度/召回、LLM 复核降级）；显式 DAG 编排（校验/波次执行/HTTP 端点）。控制台前端另有 150 个 vitest 用例（markdown 安全过滤、错误边界、API 客户端/key 存储、SSE 断线续播、主题解析、可访问性、审批恢复、多智能体流分段、检索各腿分数展示、引用角标与接地度、评测质量展示、查询改写事件展示、JSON Schema 动态表单、DAG 编排画布）+ eslint。
 
 ```bash
 cd web && npm test && npm run lint   # 或 make web-test / make web-lint
