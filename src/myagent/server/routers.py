@@ -473,6 +473,8 @@ async def resume_run(run_id: str, state: StateDep, principal: PrincipalDep):
     session = await state.runner.get_session(run.session_id)
     if session is None or not can_access_session(principal, session.subject):
         raise HTTPException(404, detail="run not found")  # fail-closed（全库核对三 低-21）
+    # 续跑重新进入执行循环（可触发写工具），与 /chat 同口径校验 agent:run
+    require(principal, "agent:run")
     resumed = await state.runner.resume_run(run_id)
     await state.store.audit(actor=principal.subject, action="run.resume", resource=run_id)
     return {"status": resumed.status.value}

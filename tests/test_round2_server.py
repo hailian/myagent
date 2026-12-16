@@ -82,6 +82,24 @@ async def test_chat_requires_agent_run_permission(tmp_path: Path):
         ).status_code == 200
 
 
+async def test_resume_requires_agent_run_permission(tmp_path: Path):
+    """续跑会重新进入执行循环（可触发写工具），零权限 key 不得续跑 failed run。"""
+    from myagent.core.runtime.runner import RunRecord, RunStatus
+    from tests.test_api import _live_server
+
+    settings = _settings_with_zero_key(tmp_path)
+    async with _live_server(settings) as (http, platform):
+        session = await platform.runner.create_session("zero-user", "general")
+        crashed = RunRecord(
+            id="run-perm", session_id=session.id, agent="general", input="q", status=RunStatus.FAILED
+        )
+        await platform.store.create_run(crashed)
+
+        zero = await http.post("/api/v1/runs/run-perm/resume", headers={"X-API-Key": ZERO_KEY})
+        assert zero.status_code == 403
+        assert zero.json()["error"]["code"] == "permission_denied"
+
+
 def test_zero_permission_principal_lacks_agent_run():
     """单元级：roles=[] permissions=[] 的 principal 不含 agent:run。"""
     from myagent.security.permissions import Principal, has_permission
