@@ -412,17 +412,18 @@ async function recoverAfterDisconnect(
 }
 
 /**
- * POST /chat and incrementally parse the SSE stream.
+ * POST 一个 SSE 流式端点并增量解析事件（/chat 与 /workflows/run 共用）。
  * 低-29：流中途断开（读流出错/服务端提前关闭且未到终态）时不再整流丢弃——
  * 解析 `id: runId:seq` 得到的水位驱动 after_seq 重放补齐缺失事件后继续；
  * 主动中止（signal）静默收场。
  */
-export async function streamChat(
-  body: { content: string; session_id?: string; agent?: string },
+async function streamSsePost(
+  path: string,
+  body: unknown,
   callbacks: StreamCallbacks,
   options?: { recoveryRetryDelayMs?: number },
 ): Promise<void> {
-  const response = await fetch("/api/v1/chat", {
+  const response = await fetch(path, {
     method: "POST",
     headers: headers(),
     body: JSON.stringify(body),
@@ -443,4 +444,25 @@ export async function streamChat(
   }
   // 流提前关闭但未收到终态事件：视为断线，走续播
   await recoverAfterDisconnect(callbacks, progress, new Error("连接被服务端提前关闭"), options);
+}
+
+export async function streamChat(
+  body: { content: string; session_id?: string; agent?: string },
+  callbacks: StreamCallbacks,
+  options?: { recoveryRetryDelayMs?: number },
+): Promise<void> {
+  return streamSsePost("/api/v1/chat", body, callbacks, options);
+}
+
+/**
+ * 执行编排画布画好的 DAG 计划（面试缺口 #12）：POST /api/v1/workflows/run。
+ * 计划由请求体显式给出（服务端不调规划 LLM），SSE 帧形态与 /chat 完全一致，
+ * 断线续播语义同款。
+ */
+export async function streamWorkflow(
+  body: { goal: string; steps: { id: number; title: string; detail?: string; depends_on: number[] }[]; agent?: string; session_id?: string },
+  callbacks: StreamCallbacks,
+  options?: { recoveryRetryDelayMs?: number },
+): Promise<void> {
+  return streamSsePost("/api/v1/workflows/run", body, callbacks, options);
 }

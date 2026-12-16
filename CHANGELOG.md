@@ -7,6 +7,16 @@
 
 ### Added
 
+#### 2026-12-16 list.md 面试缺口修复批（#12 DAG 可视化编排界面）
+
+> 对照面试十二问补齐的缺口之全栈前端篇（Q5：DAG 可视化拖拽编排界面，与缺口 #1 联动）。核心问题：#1 的 depends_on 波次调度已在循环层落地，但只在 API/模型侧存在——无编排配置 UI（Agent 注册表只读展示），用户画不了执行拓扑、也看不到显式计划怎么跑。核心决策：编排画布走显式计划通道——前端校验（validateDag 与后端 normalize_explicit_plan 同口径）先行拦截环/悬空引用，`POST /workflows/run` 显式执行（服务端跳过规划 LLM），SSE 帧形态与 /chat 完全一致（断线续播同款）；运行事件实时回涂节点状态；布局/校验做成纯函数模块（与 jsonSchemaForm/citations 同约定）。顺带修复注入计划的语义缺陷：显式计划复用续跑快照入口时被误判成"审批恢复"——用户画的无依赖步骤收到"之前的工具调用已获批准并执行完毕"的恢复话术（实际什么都没发生），且不向三消费者发 plan.created。
+
+- **HTTP**：`POST /api/v1/workflows/run`——与 /chat 同构（`agent:run` 把门、agent 预检、并发上限、审计 `workflow.run`、准备段同步失败即退订并回滚新建会话、`_sse_run_response` 共用投递栅栏）；`normalize_explicit_plan`（core/agents/loops.py）严格校验用户计划：重复 id/自依赖/悬空引用/依赖环（Kahn）/`depends_on` 非数组一律 422（弱模型才容错，用户输入必须严格）、最多 12 步、声明序保留、依赖去重。
+- **runner**：`start_run`/`prepare_run` 新增 `plan=`——显式计划写会话 scratchpad 复用 plan_execute 快照入口（从步骤 0 执行预置计划、跳过规划 LLM，仍走 depends_on 波次调度/审批停车/预算/收尾）；`explicit` 标记区分"新预置计划"与审批恢复快照（首个步骤启动后被常规快照覆盖，恢复语义不变）；投给非 plan_execute 代理 fail-fast ValueError（HTTP 层转 422，不再静默忽略）。
+- **事件协议**：显式计划同样发 `plan.created`（载荷增 `source: "explicit"` 区分模型自规划）——SSE/持久化/评测三消费者零改动（黄金法则 4）。
+- **控制台**：新「编排」页——SVG 连线画布（拖拽摆位、节点「→」引出依赖、连线中点删除、整理布局）、步骤编辑面板（标题/说明/依赖芯片）、执行面板（目标 + 仅列 plan_execute 代理 + 运行/停止）；代理下拉默认落在第一个 plan_execute 代理（留空会被服务端 default_agent（react）拒 422）；运行中 `step.started`/`plan.updated` 实时回涂节点状态徽标，`message.completed` 进输出框；`api.ts` 抽 `streamSsePost` 共用层，`streamWorkflow` 与 `streamChat` 同款断线续播。
+- 回归 11 条后端（`tests/test_workflow_dag_ui.py` 全部离线：计划校验/跳过规划器执行/失败级联/全新计划无恢复话术/非 plan_execute 拒绝/环 422/端点流式与落库）+ 19 条前端（`dagLayout.test.ts` 12 条纯函数 + `workflowView.test.tsx` 7 条组件：代理过滤/连线/环拦截/删线/流式回涂/422 展示）；explicit/resume 混淆回归测试在修复前源码上复跑确认失败（变异复核）。基线：**769 Python 用例**（767 通过 + 2 skip）+ 前端 vitest **150 用例**全绿，ruff / eslint / tsc build 全绿。（待提交）
+
 #### 2026-12-15 list.md 面试缺口修复批（#16 离线打包脚本）
 
 > 对照面试十二问补齐的缺口之私有化/SaaS 篇（Q11：私有化打包成离线包，含所有依赖；客户环境差异是最大坑）。核心问题：README 只有"有网机器预下载到 data/models/"的文字指引，无配套打包脚本——镜像导出、权重收集、compose 配置全靠手工。核心决策：脚本化交付——docker build（EXTRAS 可配）→ docker save → 权重收集（有则打包、无则放下载指引占位，体积与许可由部署方决定）→ compose/.env.offline/排查指引随包；排查指引覆盖三大坑（网络不通/GPU 驱动老旧/存储选型），对应用户实际遇到的环境差异。

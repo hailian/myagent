@@ -8,8 +8,9 @@ import { KBView } from "./components/KBView";
 import { EvalsView } from "./components/EvalsView";
 import { RunsView } from "./components/RunsView";
 import { ToolsView } from "./components/ToolsView";
+import { WorkflowView } from "./components/WorkflowView";
 
-type Tab = "chat" | "kb" | "runs" | "tools" | "evals";
+type Tab = "chat" | "workflow" | "kb" | "runs" | "tools" | "evals";
 
 /** lucide 风格线性图标（stroke 继承 currentColor，16px 网格）。 */
 function Icon(props: SVGProps<SVGSVGElement>) {
@@ -48,6 +49,15 @@ const ICONS = {
     </Icon>
   ),
   moon: <Icon><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" /></Icon>,
+  workflow: (
+    <Icon>
+      <circle cx="6" cy="6" r="3" />
+      <circle cx="18" cy="18" r="3" />
+      <circle cx="6" cy="18" r="3" />
+      <path d="M6 9v6" />
+      <path d="M9 6h5a4 4 0 0 1 4 4v5" />
+    </Icon>
+  ),
   sun: (
     <Icon>
       <circle cx="12" cy="12" r="4" />
@@ -68,6 +78,7 @@ const NAV_GROUPS: { label: string; items: [Tab, string][] }[] = [
     label: "功能",
     items: [
       ["chat", "对话"],
+      ["workflow", "编排"],
       ["kb", "知识库"],
       ["runs", "运行与 Trace"],
       ["evals", "评测"],
@@ -204,6 +215,7 @@ export function App() {
         {error && <div className="banner banner-error">{error}</div>}
         <main className="content">
           {tab === "chat" && <ChatView agents={agents} />}
+          {tab === "workflow" && <WorkflowView agents={agents} />}
           {tab === "kb" && <KBView />}
           {tab === "runs" && <RunsView />}
           {tab === "tools" && <ToolsView tools={tools} agents={agents} />}

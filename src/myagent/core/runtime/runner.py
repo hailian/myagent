@@ -36,6 +36,7 @@ from ..agents.loops import (
     LoopBudget,
     LoopResult,
     LoopServices,
+    PlanExecuteLoop,
     build_loop,
 )
 from ..agents.spec import AgentRegistry, AgentSpec
@@ -417,6 +418,7 @@ class AgentRunner:
         wait: bool = False,
         run_id: str | None = None,
         extract_memory: bool = True,
+        plan: list[dict[str, Any]] | None = None,
     ) -> RunRecord:
         """Create a run for one user turn. ``wait=True`` runs it inline (CLI/evals).
 
@@ -428,7 +430,7 @@ class AgentRunner:
         # 会话追加写与 _persist_session/rename/archive 同锁（全库核对三 中-10）：
         # 锁内重读最新消息再追加——无锁时两个并发 start_run 各持陈旧副本互相
         # 整表覆盖，用户消息瞬间丢失；且陈旧 save_session 会抹掉停车 run 的协议。
-        prepared = await self.prepare_run(session_id, content, principal=principal, agent=agent, run_id=run_id)
+        prepared = await self.prepare_run(session_id, content, principal=principal, agent=agent, run_id=run_id, plan=plan)
         return await self.launch(prepared, wait=wait, extract_memory=extract_memory)
 
     async def prepare_run(
@@ -439,6 +441,7 @@ class AgentRunner:
         principal: Principal | None = None,
         agent: str | None = None,
         run_id: str | None = None,
+        plan: list[dict[str, Any]] | None = None,
     ) -> PreparedRun:
         """``start_run`` 的前半段：校验 → 建循环 → 落 run 行与用户消息 → 挂事件扇出，**不启动后台任务**。
 
@@ -477,8 +480,30 @@ class AgentRunner:
             # create_run + 用户消息落库之后才炸，留下永久 running 的孤儿 run
             # （cancel 返回 False、SSE 只剩 keepalive、3 条后会话 429）。
             loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
+            if plan and not isinstance(loop, PlanExecuteLoop):
+                # 显式计划只对 plan_execute 有意义（面试缺口 #12）：投给 react/
+                # supervisor 会被静默忽略——用户以为编排生效实际没有。fail-fast
+                # 让调用方（HTTP 层转 422）拿到可操作错误。
+                raise ValueError(f"explicit plan requires a plan_execute agent, got '{spec.mode}'")
             await self.store.create_run(run)
             session.messages.append(user_message(content))
+            if plan:
+                # 用户显式编排的 DAG 计划（面试缺口 #12）：写入 scratchpad 复用
+                # PlanExecuteLoop 的计划快照入口——从步骤 0 执行预置计划，跳过
+                # 规划 LLM 调用，但仍走 depends_on 波次调度/审批/预算/收尾。
+                # explicit 标记区分"新预置计划"与审批恢复快照（后者才有
+                # "已获批准并执行完毕"的续跑话术）；首个步骤启动后被
+                # _save_plan_state 常规快照覆盖，恢复语义不受影响。
+                # 落库与用户消息同锁同批；终态清理走既有的 plan_execute pop。
+                session.scratchpad["plan_execute"] = {
+                    "goal": content,
+                    "plan": [dict(step) for step in plan],
+                    "cursor": 0,
+                    "progress": [],
+                    "replanned": False,
+                    "step_start": len(session.messages),
+                    "explicit": True,
+                }
             write_failure: Exception | None = None
             try:
                 await self.store.save_session(session)

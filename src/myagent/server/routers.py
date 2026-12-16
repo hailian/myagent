@@ -11,6 +11,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from ..core.agents.loops import normalize_explicit_plan
 from ..errors import (
     AppError,
     ConflictError,
@@ -29,6 +30,22 @@ class ChatRequest(BaseModel):
     content: str = Field(min_length=1, max_length=24_000)
     session_id: str | None = None
     agent: str | None = None
+
+
+class WorkflowStepRequest(BaseModel):
+    """编排画布上的一个步骤：depends_on 列出必须先完成的步骤 id（面试缺口 #12）。"""
+
+    id: int = Field(gt=0)
+    title: str = Field(min_length=1, max_length=200)
+    detail: str = Field("", max_length=1000)
+    depends_on: list[int] = Field(default_factory=list)
+
+
+class WorkflowRunRequest(BaseModel):
+    goal: str = Field(min_length=1, max_length=24_000)
+    steps: list[WorkflowStepRequest] = Field(min_length=1, max_length=12)
+    agent: str | None = None
+    session_id: str | None = None
 
 
 class ApprovalRequest(BaseModel):
@@ -190,6 +207,45 @@ async def _read_upload_bounded(file: UploadFile, *, limit: int = MAX_UPLOAD_BYTE
     return data
 
 
+def _sse_run_response(runner: Any, run_id: str, queue: asyncio.Queue) -> StreamingResponse:
+    """SSE 帧投递 + 终态持久化栅栏 + 退订——/chat 与 /workflows/run 共用。"""
+    # 行为与原先内联在 /chat 中的 event_stream 逐字一致：5s keepalive、
+    # 600s 空闲断开、终态帧后等 run_events 落齐再收流。
+    async def event_stream():
+        try:
+            idle = 0.0
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=5.0)
+                except TimeoutError:
+                    idle += 5.0
+                    if idle > 600:  # 连续 10 分钟无事件即断开（非总流时长）
+                        break
+                    yield ": keepalive\n\n"
+                    continue
+                idle = 0.0
+                yield _sse_frame(event)
+                if event.type in ("run.completed", "run.failed", "run.cancelled"):
+                    # Persistence barrier: the runner persists the event list right
+                    # after the terminal fan-out; wait briefly so a client polling
+                    # GET /runs/{id}/events immediately after this stream closes
+                    # already sees the full history.
+                    for _ in range(100):
+                        stored = await runner.get_run(run_id)
+                        if stored is not None and stored.events and stored.events[-1].seq >= event.seq:
+                            break
+                        await asyncio.sleep(0.03)
+                    break
+        finally:
+            runner.unsubscribe(run_id, queue)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+    )
+
+
 @chat_router.post("/chat")
 async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     """Stream one agent turn as Server-Sent Events.
@@ -278,39 +334,73 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
     # 执行并持久化（事件经扇出进已订阅队列，不丢帧）。
     await state.runner.launch(prepared)
 
-    async def event_stream():
-        try:
-            idle = 0.0
-            while True:
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=5.0)
-                except TimeoutError:
-                    idle += 5.0
-                    if idle > 600:  # 连续 10 分钟无事件即断开（非总流时长）
-                        break
-                    yield ": keepalive\n\n"
-                    continue
-                idle = 0.0
-                yield _sse_frame(event)
-                if event.type in ("run.completed", "run.failed", "run.cancelled"):
-                    # Persistence barrier: the runner persists the event list right
-                    # after the terminal fan-out; wait briefly so a client polling
-                    # GET /runs/{id}/events immediately after this stream closes
-                    # already sees the full history.
-                    for _ in range(100):
-                        stored = await state.runner.get_run(run_id)
-                        if stored is not None and stored.events and stored.events[-1].seq >= event.seq:
-                            break
-                        await asyncio.sleep(0.03)
-                    break
-        finally:
-            state.runner.unsubscribe(run_id, queue)
+    return _sse_run_response(state.runner, run_id, queue)
 
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
+
+@chat_router.post("/workflows/run")
+async def run_workflow(body: WorkflowRunRequest, state: StateDep, principal: PrincipalDep):
+    """执行用户在编排画布上画好的 DAG 计划（面试缺口 #12）。
+
+    与 /chat 的差别：计划由请求体显式给出，不调用规划 LLM；经 runner 注入
+    scratchpad 后复用 PlanExecuteLoop 的 depends_on 波次调度（同层并行、
+    依赖失败级联跳过）、审批停车、预算与终态落库。SSE 帧形态与 /chat 完全一致。
+    """
+    require(principal, "agent:run")
+    plan = normalize_explicit_plan([step.model_dump() for step in body.steps])
+    agent = body.agent or (state.settings.default_agent if not body.session_id else "")
+    if body.session_id:
+        session = await state.runner.get_session(body.session_id)
+        if session is None:
+            raise HTTPException(404, detail="session not found")
+        if not can_access_session(principal, session.subject):
+            raise PermissionDeniedError("you do not have access to this session")
+        agent = body.agent or session.agent
+    if agent not in state.services.agents.names():
+        raise InvalidInputError(
+            f"unknown agent '{agent}'; available: {', '.join(state.services.agents.names())}",
+            details={"agent": agent, "available": state.services.agents.names()},
+        )
+    # 显式计划只对 plan_execute 有意义：投给 react/supervisor 会被静默忽略，
+    # 用户以为编排生效实际没有——入口即拒绝，给出可操作的 422。
+    if state.services.agents.get(agent).mode != "plan_execute":
+        raise InvalidInputError(
+            f"agent '{agent}' 不是 plan_execute 模式，无法执行编排计划",
+            details={"agent": agent, "mode": state.services.agents.get(agent).mode},
+        )
+    session_created_here = not body.session_id
+    if session_created_here:
+        session = await state.runner.create_session(principal.subject, agent)
+    run_id = new_id("run")
+    active_runs = [r for r in await state.runner.list_runs(session.id) if r.status.value in ("running", "waiting_approval")]
+    if len(active_runs) >= state.settings.rate_limit.max_runs_per_session:
+        raise RateLimitedError(
+            f"该会话已有 {len(active_runs)} 个运行在进行（含等待审批），请先处理或取消",
+            details={"retry_after_seconds": 5},
+        )
+    queue = state.runner.subscribe(run_id)
+    await state.store.audit(
+        actor=principal.subject,
+        action="workflow.run",
+        resource=run_id,
+        session_id=session.id,
+        detail={"agent": agent, "steps": len(plan)},
     )
+    try:
+        prepared = await state.runner.prepare_run(
+            session.id, body.goal, principal=principal, agent=agent, run_id=run_id, plan=plan
+        )
+    except Exception as exc:
+        state.runner.unsubscribe(run_id, queue)
+        if session_created_here and not await state.runner.list_runs(session.id):
+            with contextlib.suppress(Exception):
+                await state.runner.delete_session(session.id)
+        if isinstance(exc, ValueError):
+            raise InvalidInputError(str(exc)) from exc
+        if isinstance(exc, KeyError):
+            raise HTTPException(404, detail="session not found") from exc
+        raise
+    await state.runner.launch(prepared)
+    return _sse_run_response(state.runner, run_id, queue)
 
 
 @runs_router.get("/runs")

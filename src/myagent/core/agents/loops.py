@@ -23,7 +23,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ...errors import ApprovalRequired, LLMBudgetExceededError, LLMParseError, RunCancelled
+from ...errors import ApprovalRequired, InvalidInputError, LLMBudgetExceededError, LLMParseError, RunCancelled
 from ...utils import estimate_tokens, extract_json, truncate_text
 from ..events import EventEmitter, EventType
 from ..llm.base import BaseLLM, ChatParams
@@ -528,6 +528,83 @@ TOOL_RULES = (
 )
 
 
+def normalize_explicit_plan(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """校验并规范化用户在编排界面提交的显式 DAG 计划（面试缺口 #12）。
+
+    与弱模型产出的 :meth:`PlanExecuteLoop._parse_plan` 不同：这里是用户输入，
+    必须严格——重复 id、自依赖、引用不存在步骤、依赖环一律 422 而不是静默
+    丢弃（否则用户以为连了线、实际没生效）。返回结构直接复用 _run_dag 的
+    plan 口径，经 runner 注入 scratchpad 后由 PlanExecuteLoop 从步骤 0 执行。
+    """
+    if not isinstance(steps, list) or not steps:
+        raise InvalidInputError("计划至少需要一个步骤")
+    if len(steps) > 12:
+        raise InvalidInputError("计划最多 12 个步骤")
+    parsed: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for index, raw in enumerate(steps, 1):
+        if not isinstance(raw, dict):
+            raise InvalidInputError(f"第 {index} 个步骤不是对象")
+        title = str(raw.get("title", "")).strip()
+        if not title:
+            raise InvalidInputError(f"第 {index} 个步骤缺少标题")
+        raw_id = raw.get("id", index)
+        try:
+            step_id = int(raw_id)
+        except (TypeError, ValueError):
+            step_id = index
+        if step_id <= 0 or step_id in seen:
+            raise InvalidInputError(f"步骤 id 必须为正整数且唯一（第 {index} 个：{raw_id!r}）")
+        seen.add(step_id)
+        parsed.append(
+            {
+                "id": step_id,
+                "title": title[:200],
+                "detail": str(raw.get("detail", "")).strip()[:1000],
+                "depends_on": [],
+            }
+        )
+    ids = {s["id"] for s in parsed}
+    for step, raw in zip(parsed, steps, strict=False):
+        deps = raw.get("depends_on") or []
+        if not isinstance(deps, list):
+            # 严格：字符串 "1,2" / 裸数字这类模糊输入宁可 422 也不猜（HTTP 层
+            # pydantic 已挡一道，这里是直接调用方的防线）
+            raise InvalidInputError(f"步骤 {step['id']} 的 depends_on 必须是数组")
+        normalized: list[int] = []
+        for dep in deps:
+            try:
+                dep_id = int(dep)
+            except (TypeError, ValueError):
+                raise InvalidInputError(f"步骤 {step['id']} 的依赖 {dep!r} 不是合法 id") from None
+            if dep_id not in ids:
+                raise InvalidInputError(f"步骤 {step['id']} 依赖了不存在的步骤 {dep_id}")
+            if dep_id == step["id"]:
+                raise InvalidInputError(f"步骤 {step['id']} 不能依赖自己")
+            if dep_id not in normalized:
+                normalized.append(dep_id)
+        step["depends_on"] = normalized
+    # 环检测（Kahn 拓扑排序）：_run_dag 对环有"按原序当一层跑"的兜底，但显式
+    # 编排画出环是配置错误，应当场 422 指出，而不是静默重排后让用户困惑。
+    indegree = {s["id"]: len(s["depends_on"]) for s in parsed}
+    dependents: dict[int, list[int]] = {s["id"]: [] for s in parsed}
+    for step in parsed:
+        for dep in step["depends_on"]:
+            dependents[dep].append(step["id"])
+    queue = [sid for sid, degree in indegree.items() if degree == 0]
+    visited = 0
+    while queue:
+        sid = queue.pop()
+        visited += 1
+        for child in dependents[sid]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                queue.append(child)
+    if visited != len(parsed):
+        raise InvalidInputError("计划存在依赖环，请断开循环引用")
+    return parsed
+
+
 class PlanExecuteLoop(BaseLoop):
     """Plan once with a structured JSON output, execute steps, re-plan once, synthesize."""
 
@@ -545,7 +622,11 @@ class PlanExecuteLoop(BaseLoop):
         # 恢复时从停车点续跑——原实现恢复即整体重跑：重新规划、已完成步骤重复执行、
         # 已批准的退款以新 call id 再次要求审批（二次停车）。
         saved = state.scratchpad.get("plan_execute") if isinstance(state.scratchpad, dict) else None
-        resumed = isinstance(saved, dict) and bool(saved.get("plan"))
+        # 显式编排（面试缺口 #12）：runner 预置的用户 DAG 也是快照形态，但不是
+        # 审批恢复——不能走 resumed 分支的"之前的工具调用已获批准并执行完毕"
+        # 话术（用户画的无依赖步骤会被误导成恢复现场）。
+        explicit = isinstance(saved, dict) and bool(saved.get("explicit"))
+        resumed = isinstance(saved, dict) and bool(saved.get("plan")) and not explicit
         pool = getattr(ctx, "evidence", None) or EvidencePool()
         handoffs: list[dict[str, Any]] = []
         progress: list[dict[str, Any]] = []
@@ -555,6 +636,17 @@ class PlanExecuteLoop(BaseLoop):
             replanned = bool(saved.get("replanned", False))
             index = int(saved.get("cursor", 0))
             step_start = int(saved.get("step_start", len(state.messages)))
+        elif explicit:
+            plan = list(saved["plan"])
+            goal = str(saved.get("goal", ""))
+            # 用户编排的计划同样发 plan.created：run 时间线/重放能看到完整 DAG
+            #（source 标记区分于模型自规划，消费方按需展示）。
+            await self.events.emit(
+                EventType.PLAN_CREATED, {"goal": truncate_text(goal, 200), "steps": plan, "source": "explicit"}
+            )
+            replanned = False
+            index = 0
+            step_start = len(state.messages)
         else:
             goal = next((m.content for m in reversed(state.messages) if m.role is Role.USER), "")
             plan = await self._make_plan(goal, budget)
