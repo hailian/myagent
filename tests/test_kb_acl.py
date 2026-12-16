@@ -154,6 +154,26 @@ async def test_acl_enabled_merged_view_excludes_invisible_kb(tmp_path: Path):
     assert hits and any("薪酬" in h.text for h in hits)
 
 
+async def test_acl_enabled_bound_kbs_are_still_filtered(tmp_path: Path):
+    """回归：代理绑定只能收窄候选，不能绕过 ACL——同一用户显式 kb 被拒，
+    经绑定的 kb=None 路径也不得命中无权 KB 的内容。"""
+    from myagent.errors import PermissionDeniedError
+
+    acl = KbAclStore(tmp_path / "acl.db")
+    svc = _svc(tmp_path, acl)
+    alice = Principal.from_roles("alice", ["editor"])
+    bob = Principal.from_roles("bob", ["editor"])
+    await svc.ingest_text("机密：内部薪酬表。", title="薪酬", kb="hr_secret", principal=alice)
+
+    # 显式 kb：无权限被拒（既有行为）
+    with pytest.raises(PermissionDeniedError):
+        await svc.search("薪酬", kb="hr_secret", principal=bob)
+
+    # 绑定路径：旧实现直接返回绑定列表不过 ACL → 机密内容泄露
+    hits = await svc.search("薪酬", kbs=["hr_secret"], principal=bob)
+    assert not hits or all("薪酬" not in h.text for h in hits)
+
+
 async def test_acl_disabled_keeps_tenant_shared_semantics(tmp_path: Path):
     """acl=None（默认）：租户内共享语义不变——bob 可检索 alice 建的 KB。"""
     svc = _svc(tmp_path, acl=None)

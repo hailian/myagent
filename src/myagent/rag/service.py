@@ -133,13 +133,14 @@ class KnowledgeService:
     async def _candidate_kbs(self, scope: KbScope, *, principal: Principal | None = None) -> list[str]:
         """kb=None 的候选知识库：代理绑定优先，否则该作用域内实际存在的知识库。
 
-        KB 级 ACL（面试点 #8）：绑定优先时不过滤（绑定是平台注入，属主/授权
-        语义由绑定本身收口）；从存储枚举的候选按 ACL 收敛——不可见的 KB 不
-        进合并检索视图（fail-closed，与"绑定外按无权限处理"同口径）。
+        KB 级 ACL（面试点 #8）：绑定只收窄候选，不能扩权——与显式 kb 路径同口径，
+        绑定列表里的 KB 也要过属主/授权判定。否则同一用户经绑定可检索到无权 KB，
+        而显式传 kb 却被拒（两种路径权限不一致），构成 ACL 绕过。
         """
         if scope.kbs:
-            return sorted(scope.kbs)
-        names = await _to_thread(self.store.list_kbs, scope)
+            names = sorted(scope.kbs)
+        else:
+            names = await _to_thread(self.store.list_kbs, scope)
         if self.acl is None or scope.all_tenants:
             return names
         visible = []
