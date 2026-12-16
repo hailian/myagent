@@ -7,11 +7,8 @@ bash 语法通过、含 docker save/tar 打包/权重收集/排查指引关键�
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 from pathlib import Path
-
-import pytest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "offline-bundle.sh"
 
