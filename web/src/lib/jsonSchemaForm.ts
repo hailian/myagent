@@ -73,7 +73,7 @@ export function formValuesToArgs(fields: SchemaField[], values: Record<string, s
   for (const field of fields) {
     const raw = values[field.key];
     if (raw === undefined || raw === "") {
-      if (field.required && !field.default) missing.push(field.key);
+      if (field.required && field.default === undefined) missing.push(field.key);
       if (field.default !== undefined) args[field.key] = field.default;
       continue;
     }

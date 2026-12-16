@@ -58,6 +58,19 @@ describe("formValuesToArgs", () => {
     expect(args.precision).toBe(2);
   });
 
+  it("falsy 默认值（0/false）有 default 就不算缺失", () => {
+    const fields = schemaToFields({
+      required: ["limit", "enabled"],
+      properties: {
+        limit: { type: "number", default: 0 },
+        enabled: { type: "boolean", default: false },
+      },
+    });
+    const { args, missing } = formValuesToArgs(fields, {});
+    expect(missing).toEqual([]);
+    expect(args).toEqual({ limit: 0, enabled: false });
+  });
+
   it("非数字输入保留原样（交给后端报错自纠错，不丢信息）", () => {
     const fields = schemaToFields({ properties: { n: { type: "number" } } });
     const { args } = formValuesToArgs(fields, { n: "abc" });
