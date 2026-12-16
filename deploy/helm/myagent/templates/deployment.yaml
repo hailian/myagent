@@ -34,11 +34,11 @@ spec:
             - name: {{ $key }}
               value: {{ $value | quote }}
             {{- end }}
-          {{- if .Values.postgresql.enabled }}
-          envFrom:
-            - secretRef:
-                name: {{ include "myagent.fullname" . }}-pg-credentials
-          {{- end }}
+            {{- if and .Values.postgresql.enabled .Values.postgresql.externalUrl }}
+            # chart 不创建 Secret：连接串直接由 values 注入，避免悬空的 Secret 引用
+            - name: MYAGENT_DATABASE_URL
+              value: {{ .Values.postgresql.externalUrl | quote }}
+            {{- end }}
           volumeMounts:
             - name: data
               mountPath: /app/data

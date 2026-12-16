@@ -55,6 +55,15 @@ def test_templates_define_resources():
     assert "kind: HorizontalPodAutoscaler" in hpa
 
 
+def test_deployment_does_not_reference_missing_secret():
+    """chart 不创建 -pg-credentials Secret：连接串走 postgresql.externalUrl 注入，
+    避免 postgresql.enabled=true 时 Pod 卡在 CreateContainerConfigError。"""
+    deployment = (CHART_DIR / "templates" / "deployment.yaml").read_text(encoding="utf-8")
+    assert "secretRef" not in deployment
+    assert "MYAGENT_DATABASE_URL" in deployment
+    assert "postgresql.externalUrl" in deployment
+
+
 def test_templates_render_structurally():
     """占位渲染后仍是合法 YAML（模板指令闭合、无悬空块）。"""
     import re
