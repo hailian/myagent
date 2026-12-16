@@ -70,7 +70,7 @@ class KnowledgeService:
         rerank_top_n: int | None = None,
         min_score: float = 0.0,
         rewriter: Any | None = None,
-        acl: Any | None = None,  # KbAclStore（面试点 #8：KB 级 ACL；None = 未启用租户共享语义）
+        acl: Any | None = None,  # KbAclStore（KB 级 ACL；None = 未启用租户共享语义）
     ) -> None:
         self.ocr = ocr
         self.store = store
@@ -93,7 +93,7 @@ class KnowledgeService:
         self.reranker = reranker
         # 查询改写器（rag/query_rewrite.py；None = 未装配，search_with_rewrite 回落单查询）
         self.rewriter = rewriter
-        self.acl = acl  # KB 级 ACL（面试点 #8；None = 未启用，回退租户共享语义）
+        self.acl = acl  # KB 级 ACL（；None = 未启用，回退租户共享语义）
         self.metrics = metrics
         # BM25 索引按 (租户, kb) 复合键管理：每 KB 一份 + kb=None 的作用域合并视图
         # 统一存放——同名知识库分属不同租户绝不共用词法索引（多租户隔离）。
@@ -133,7 +133,7 @@ class KnowledgeService:
     async def _candidate_kbs(self, scope: KbScope, *, principal: Principal | None = None) -> list[str]:
         """kb=None 的候选知识库：代理绑定优先，否则该作用域内实际存在的知识库。
 
-        KB 级 ACL（面试点 #8）：绑定只收窄候选，不能扩权——与显式 kb 路径同口径，
+        KB 级 ACL：绑定只收窄候选，不能扩权——与显式 kb 路径同口径，
         绑定列表里的 KB 也要过属主/授权判定。否则同一用户经绑定可检索到无权 KB，
         而显式传 kb 却被拒（两种路径权限不一致），构成 ACL 绕过。
         """
@@ -220,7 +220,7 @@ class KnowledgeService:
         self._require_write(principal)
         scope = kb_scope(principal)  # 写入恒落发起者自己的租户（admin 也不例外）
         self._validate_kb(kb)
-        # KB 级 ACL 属主登记（面试点 #8）：首次入库者成为属主（幂等——已属主的
+        # KB 级 ACL 属主登记：首次入库者成为属主（幂等——已属主的
         # KB 不被第二次入库改写）；principal=None（进程内可信调用）不登记。
         if self.acl is not None and principal is not None:
             self.acl.register_owner(kb, scope.tenant, principal.subject)
@@ -241,10 +241,10 @@ class KnowledgeService:
         chunks = await _to_thread(
             functools.partial(chunk_with_metadata, text, size=chunk_size, overlap=chunk_overlap, title=title, page_map=page_map)
         )
-        # 段落内容指纹（面试点 #9 增量同步）：未变的段落复用旧向量，省去重新嵌入
+        # 段落内容指纹（增量同步）：未变的段落复用旧向量，省去重新嵌入
         for c in chunks:
             c["content_hash"] = hashlib.sha256(c["text"].encode("utf-8")).hexdigest()
-        # 增量替换（面试点 #9）：同标题更新不再"删旧重插"——按 content_hash 段落级
+        # 增量替换：同标题更新不再"删旧重插"——按 content_hash 段落级
         # diff：未变段落直接复用旧向量（省去嵌入调用）、新增/修改段落只嵌这些、
         # 被删段落 prune。旧文档行保留（同文档 id 重写元数据），检索的 chunk id
         # 因此稳定，外部引用不失效。无旧文档或旧库无指纹（升级前数据）时退回
@@ -449,7 +449,7 @@ class KnowledgeService:
                 # 绑定之外的知识库按无权限处理——不是"检索为空"（那会泄露其存在性）
                 raise PermissionDeniedError(f"knowledge base '{kb}' is not bound to this principal's scope")
             if self.acl is not None and not scope.all_tenants:
-                # KB 级 ACL（面试缺口 #8）：显式 kb 访问也过属主/授权判定
+                # KB 级 ACL：显式 kb 访问也过属主/授权判定
                 acl = self.acl.get(kb, scope.tenant)
                 if acl is not None and not kb_acl_allows(principal, owner=acl.get("owner"), granted=acl.get("granted", [])):
                     raise PermissionDeniedError(f"no access to knowledge base '{kb}' (owner-only or granted)")
@@ -915,7 +915,7 @@ def build_knowledge(
         if retrieval is not None
         else {}
     )
-    # KB 级 ACL（面试点 #8）：acl_enabled 时装配 sidecar 存储（双向量后端共用），
+    # KB 级 ACL：acl_enabled 时装配 sidecar 存储（双向量后端共用），
     # 关闭时 None——知识库维持租户共享语义（零配置行为不变）。
     acl = None
     acl_enabled = bool(getattr(retrieval, "acl_enabled", False)) if retrieval is not None else False

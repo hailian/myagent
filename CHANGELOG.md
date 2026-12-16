@@ -7,9 +7,9 @@
 
 ### Added
 
-#### 2026-12-16 list.md 面试缺口修复批（#12 DAG 可视化编排界面）
+#### 2026-12-16 功能补齐批（#12 DAG 可视化编排界面）
 
-> 对照面试十二问补齐的缺口之全栈前端篇（Q5：DAG 可视化拖拽编排界面，与缺口 #1 联动）。核心问题：#1 的 depends_on 波次调度已在循环层落地，但只在 API/模型侧存在——无编排配置 UI（Agent 注册表只读展示），用户画不了执行拓扑、也看不到显式计划怎么跑。核心决策：编排画布走显式计划通道——前端校验（validateDag 与后端 normalize_explicit_plan 同口径）先行拦截环/悬空引用，`POST /workflows/run` 显式执行（服务端跳过规划 LLM），SSE 帧形态与 /chat 完全一致（断线续播同款）；运行事件实时回涂节点状态；布局/校验做成纯函数模块（与 jsonSchemaForm/citations 同约定）。顺带修复注入计划的语义缺陷：显式计划复用续跑快照入口时被误判成"审批恢复"——用户画的无依赖步骤收到"之前的工具调用已获批准并执行完毕"的恢复话术（实际什么都没发生），且不向三消费者发 plan.created。
+> 核心问题：#1 的 depends_on 波次调度已在循环层落地，但只在 API/模型侧存在——无编排配置 UI（Agent 注册表只读展示），用户画不了执行拓扑、也看不到显式计划怎么跑。核心决策：编排画布走显式计划通道——前端校验（validateDag 与后端 normalize_explicit_plan 同口径）先行拦截环/悬空引用，`POST /workflows/run` 显式执行（服务端跳过规划 LLM），SSE 帧形态与 /chat 完全一致（断线续播同款）；运行事件实时回涂节点状态；布局/校验做成纯函数模块（与 jsonSchemaForm/citations 同约定）。顺带修复注入计划的语义缺陷：显式计划复用续跑快照入口时被误判成"审批恢复"——用户画的无依赖步骤收到"之前的工具调用已获批准并执行完毕"的恢复话术（实际什么都没发生），且不向三消费者发 plan.created。
 
 - **HTTP**：`POST /api/v1/workflows/run`——与 /chat 同构（`agent:run` 把门、agent 预检、并发上限、审计 `workflow.run`、准备段同步失败即退订并回滚新建会话、`_sse_run_response` 共用投递栅栏）；`normalize_explicit_plan`（core/agents/loops.py）严格校验用户计划：重复 id/自依赖/悬空引用/依赖环（Kahn）/`depends_on` 非数组一律 422（弱模型才容错，用户输入必须严格）、最多 12 步、声明序保留、依赖去重。
 - **runner**：`start_run`/`prepare_run` 新增 `plan=`——显式计划写会话 scratchpad 复用 plan_execute 快照入口（从步骤 0 执行预置计划、跳过规划 LLM，仍走 depends_on 波次调度/审批停车/预算/收尾）；`explicit` 标记区分"新预置计划"与审批恢复快照（首个步骤启动后被常规快照覆盖，恢复语义不变）；投给非 plan_execute 代理 fail-fast ValueError（HTTP 层转 422，不再静默忽略）。
@@ -17,144 +17,144 @@
 - **控制台**：新「编排」页——SVG 连线画布（拖拽摆位、节点「→」引出依赖、连线中点删除、整理布局）、步骤编辑面板（标题/说明/依赖芯片）、执行面板（目标 + 仅列 plan_execute 代理 + 运行/停止）；代理下拉默认落在第一个 plan_execute 代理（留空会被服务端 default_agent（react）拒 422）；运行中 `step.started`/`plan.updated` 实时回涂节点状态徽标，`message.completed` 进输出框；`api.ts` 抽 `streamSsePost` 共用层，`streamWorkflow` 与 `streamChat` 同款断线续播。
 - 回归 11 条后端（`tests/test_workflow_dag_ui.py` 全部离线：计划校验/跳过规划器执行/失败级联/全新计划无恢复话术/非 plan_execute 拒绝/环 422/端点流式与落库）+ 19 条前端（`dagLayout.test.ts` 12 条纯函数 + `workflowView.test.tsx` 7 条组件：代理过滤/连线/环拦截/删线/流式回涂/422 展示）；explicit/resume 混淆回归测试在修复前源码上复跑确认失败（变异复核）。基线：**769 Python 用例**（767 通过 + 2 skip）+ 前端 vitest **150 用例**全绿，ruff / eslint / tsc build 全绿。（e507f41）
 
-#### 2026-12-15 list.md 面试缺口修复批（#16 离线打包脚本）
+#### 2026-12-15 功能补齐批（#16 离线打包脚本）
 
-> 对照面试十二问补齐的缺口之私有化/SaaS 篇（Q11：私有化打包成离线包，含所有依赖；客户环境差异是最大坑）。核心问题：README 只有"有网机器预下载到 data/models/"的文字指引，无配套打包脚本——镜像导出、权重收集、compose 配置全靠手工。核心决策：脚本化交付——docker build（EXTRAS 可配）→ docker save → 权重收集（有则打包、无则放下载指引占位，体积与许可由部署方决定）→ compose/.env.offline/排查指引随包；排查指引覆盖三大坑（网络不通/GPU 驱动老旧/存储选型），对应用户实际遇到的环境差异。
+> 核心问题：README 只有"有网机器预下载到 data/models/"的文字指引，无配套打包脚本——镜像导出、权重收集、compose 配置全靠手工。核心决策：脚本化交付——docker build（EXTRAS 可配）→ docker save → 权重收集（有则打包、无则放下载指引占位，体积与许可由部署方决定）→ compose/.env.offline/排查指引随包；排查指引覆盖三大坑（网络不通/GPU 驱动老旧/存储选型），对应用户实际遇到的环境差异。
 
 - **scripts/offline-bundle.sh**（可执行）：镜像构建（INSTALL_EXTRAS 与 compose profile 对齐）→ 镜像导出 → 模型权重收集（fastembed/ppocrv6/reranker，data/models 约定与 embeddings.py/ocr_ppocrv6.py 一致）→ compose + .env.offline（零 Key 离线演示）+ README-offline.md（三大坑排查）→ tar.gz 打包。
 - 回归 5 条（`tests/test_offline_bundle.py` 全部离线）：脚本存在与执行权限、bash 语法、关键步骤齐全（docker build/save/tar/compose/env/指引/权重目录）、EXTRAS 可配、三大坑覆盖。（4ecb868）
 
-#### 2026-12-15 list.md 面试缺口修复批（#15 Helm chart）
+#### 2026-12-15 功能补齐批（#15 Helm chart）
 
-> 对照面试十二问补齐的缺口之私有化/SaaS 篇（Q11：Helm Chart values.yaml 控制功能开关，一套代码适配两种环境）。核心问题：Docker + docker-compose 已有（app + 可选 postgres/redis profile），但全仓无 Helm chart——K8s 私有化部署需手写 manifests。配置已全 env 化（MYAGENT_*，嵌套用 __），Helm values 直接映射 Deployment env，改动主要是打包。核心决策：chart 只管应用本体（数据卷 PVC、探针、资源），外部依赖（PG/Redis）由 values 注入连接串而非内置——与 compose 的 profile 语义一致，不重复造数据库组件。
+> 核心问题：Docker + docker-compose 已有（app + 可选 postgres/redis profile），但全仓无 Helm chart——K8s 私有化部署需手写 manifests。配置已全 env 化（MYAGENT_*，嵌套用 __），Helm values 直接映射 Deployment env，改动主要是打包。核心决策：chart 只管应用本体（数据卷 PVC、探针、资源），外部依赖（PG/Redis）由 values 注入连接串而非内置——与 compose 的 profile 语义一致，不重复造数据库组件。
 
 - **chart 结构**：`deploy/helm/myagent/`——Chart.yaml（v0.4.0）、values.yaml（replicaCount/image/resources/persistence/env/probes/autoscaling/ingress 全套，env 任意 MYAGENT_* 键透传）、templates（deployment/service/pvc/hpa/_helpers）。
 - **values 设计**：`env` 字典逐键映射 Deployment env（12-factor）；`persistence.enabled` 控制 PVC vs emptyDir；`autoscaling.enabled` 挂 HPA（CPU 信号，max_runs_per_session 是天然并发信号由应用侧约束）；探针对齐 /health。
 - 回归 6 条（`tests/test_helm_chart.py` 全部离线）：Chart.yaml/values 合法性、模板齐全、关键资源定义、占位渲染结构验证、helm CLI 可用时 helm lint（本机跳过）。（d92c1bc）
 
-#### 2026-12-15 list.md 面试缺口修复批（#14 chat 批量推理聚合）
+#### 2026-12-15 功能补齐批（#14 chat 批量推理聚合）
 
-> 对照面试十二问补齐的缺口之模型调度篇（Q10：批量推理降低单位 Token 成本）。核心问题：chat 层无并发聚合——评测多用例、supervisor fanout 子代理等独立调用场景逐个串行，连接与延迟开销随用例数线性放大。核心决策：BaseLLM.chat_batch 用 asyncio.gather 并发执行多个独立请求（共享 HTTP 连接池），结果按请求序保序返回；各请求独立成败（return_exceptions=True），失败的以 LLMResponse.error（str）占位而非中断整批——批量场景的隔离语义。
+> 核心问题：chat 层无并发聚合——评测多用例、supervisor fanout 子代理等独立调用场景逐个串行，连接与延迟开销随用例数线性放大。核心决策：BaseLLM.chat_batch 用 asyncio.gather 并发执行多个独立请求（共享 HTTP 连接池），结果按请求序保序返回；各请求独立成败（return_exceptions=True），失败的以 LLMResponse.error（str）占位而非中断整批——批量场景的隔离语义。
 
 - **BaseLLM**：新增 `chat_batch(requests: list[tuple[list[Message], ChatParams | None]]) -> list[LLMResponse]`——空列表零请求；失败请求 error 字段承载 `ClassName: message`（pydantic 不直接存异常对象），正常 chat 路径该字段恒 None（向后兼容）。
 - 回归 5 条（`tests/test_chat_batch.py` 全部离线，脚本化假 LLM）：并发全成功/空列表/部分失败不中断/保序/真并发验证（max_concurrent > 1）。已知偶发用例复跑通过。基线：**751 Python 用例**全绿，lint 全绿。（a122ad6）
 
-#### 2026-12-15 list.md 面试缺口修复批（#19 seed 支持 + 一等指标）
+#### 2026-12-15 功能补齐批（#19 seed 支持 + 一等指标）
 
-> 对照面试十二问补齐的缺口之可观测篇（Q12：输入快照 + 固定 temperature/seed 重放复现）。核心问题：seed 无专用配置（ChatParams 无字段，仅能经 model spec extra_body 透传）；工具调用失败率、RAG 引用命中率散在事件级数据里，无一等指标可接告警。核心决策：ChatParams.seed 一等公民（seed=0 合法，与其他参数同 merge 语义）——与 #17 输入快照组合成完整复现条件；Metrics 加 rate/tool_failure_rate/citation_hit_rate 三个比率聚合方法，消费方不再各自算口径。
+> 核心问题：seed 无专用配置（ChatParams 无字段，仅能经 model spec extra_body 透传）；工具调用失败率、RAG 引用命中率散在事件级数据里，无一等指标可接告警。核心决策：ChatParams.seed 一等公民（seed=0 合法，与其他参数同 merge 语义）——与 #17 输入快照组合成完整复现条件；Metrics 加 rate/tool_failure_rate/citation_hit_rate 三个比率聚合方法，消费方不再各自算口径。
 
 - **ChatParams**：新增 `seed: int | None` 字段；`_request_kwargs` seed 非 None 时进请求体（默认不发，端点随机行为不变）。
 - **Metrics**（observability/metrics.py）：`_match` 部分标签求和（labels 空 = 聚合全部标签组合）；`rate` 支持 numerator_extra（分子附加约束）；`tool_failure_rate`（error/全部）、`citation_hit_rate`（cited/(cited+uncited)）——数据源是既有 tool_calls_total 与新增的 kb_citations_total（runner._finalize_success 引用解析后按 cited 标签计数）。
 - 回归 8 条（`tests/test_seed_metrics.py` 全部离线）：seed 透传/默认不发/seed=0 合法/merge 语义；失败率单工具与全工具聚合/无数据返回 0；引用命中率；/metrics 文本导出含原始计数。已知偶发用例复跑通过。基线：**746 Python 用例**全绿，lint 全绿。（a27241e）
 
-#### 2026-12-15 list.md 面试缺口修复批（#13 前缀缓存主动标记）
+#### 2026-12-15 功能补齐批（#13 前缀缓存主动标记）
 
-> 对照面试十二问补齐的缺口之模型调度篇（Q10：应用层缓存相同前缀的 Prompt 降低单位 Token 成本）。核心问题：此前只有被动计费（Usage.cached_tokens 从响应解析 + 折扣价），请求侧从不主动声明可缓存前缀——多轮对话里逐字节重复的系统提示/工具定义每次全价计费。核心决策：给**最后一条系统消息**加 `cache_control={"type": "ephemeral"}` 断点（Anthropic 语义，经 OpenAI 兼容网关同样生效；不支持该字段的端点忽略它，零兼容风险）；系统提示 + 工具定义是每 run 前缀里最稳定最长的段，正是缓存价值最大的部分；开关默认关（ModelSpec.params.prompt_cache），零配置行为不变。
+> 核心问题：此前只有被动计费（Usage.cached_tokens 从响应解析 + 折扣价），请求侧从不主动声明可缓存前缀——多轮对话里逐字节重复的系统提示/工具定义每次全价计费。核心决策：给**最后一条系统消息**加 `cache_control={"type": "ephemeral"}` 断点（Anthropic 语义，经 OpenAI 兼容网关同样生效；不支持该字段的端点忽略它，零兼容风险）；系统提示 + 工具定义是每 run 前缀里最稳定最长的段，正是缓存价值最大的部分；开关默认关（ModelSpec.params.prompt_cache），零配置行为不变。
 
 - **ChatParams**：新增 `prompt_cache: bool | None`——逐调用可覆盖模型级默认。
 - **OpenAICompatLLM**：构造参数 `prompt_cache`；`_request_kwargs` 转换消息一次后给最后一条系统消息打 cache_control 断点（修复初版两次转换列表独立导致标记丢失的 bug）。
 - **装配链**：`_openai_llm_from_spec` 从 `spec.params.prompt_cache` 读取并 pop（防混进 extra_body 发给端点）。
 - 回归 5 条（`tests/test_prompt_cache.py` 全部离线）：断点标记位置（最后一条系统消息、前面的不带）/默认关闭无字段/逐调用覆盖/无系统消息防御/spec 级透传。已知偶发用例复跑通过。基线：**738 Python 用例**全绿，lint 全绿。（5dea80f）
 
-#### 2026-12-15 list.md 面试缺口修复批（#18 OTel LLM 子 span）
+#### 2026-12-15 功能补齐批（#18 OTel LLM 子 span）
 
-> 对照面试十二问补齐的缺口之可观测篇（Q12：全链路 trace 的模型调用段）。核心问题：OTel 桥只导出 run 总 span + tool.\* 子 span——model span 的 docstring 声称有、代码无分支（已知边界），模型调用的时长/token/成本在 trace 里不可见。核心决策：复用 #17 已建的事件协议（llm.request ↔ message.completed 天然配对，零新事件），终态导出时 FIFO 配对两者产出 llm.chat.* span（属性：model/input_tokens/output_tokens/cost）——桥不可用时零开销原契约不变。
+> 核心问题：OTel 桥只导出 run 总 span + tool.\* 子 span——model span 的 docstring 声称有、代码无分支（已知边界），模型调用的时长/token/成本在 trace 里不可见。核心决策：复用 #17 已建的事件协议（llm.request ↔ message.completed 天然配对，零新事件），终态导出时 FIFO 配对两者产出 llm.chat.* span（属性：model/input_tokens/output_tokens/cost）——桥不可用时零开销原契约不变。
 
 - **runner**：`_export_otel_spans` 新增 LLM_REQUEST/MESSAGE_COMPLETED 分支——llm.request 记开始时间与模型名，message.completed 的 usage 载荷配对出 span；无 completed 配对的孤儿 request 不产出 span（防御）。
 - 回归 4 条（`tests/test_otel_llm_span.py` 全部离线，假桥记录导出调用）：token 属性/与 run/tool span 共存/桥不可用零导出/孤儿 request 防御。已知偶发用例复跑通过。基线：**732 Python 用例**全绿，lint 全绿。（1605245）
 
-#### 2026-12-15 list.md 面试缺口修复批（#11 前端引用原文 spans 高亮）
+#### 2026-12-15 功能补齐批（#11 前端引用原文 spans 高亮）
 
-> 对照面试十二问补齐的缺口之前端篇（Q9：引用溯源"高亮原文出处"）。核心问题：后端 provenance.resolve_citations 早已回填句级 spans（被支撑结论的原文区间），前端 Citation.spans 类型也声明了，但组件零消费——来源条目只有标题 + tooltip 片段，用户看不到"结论对应原文哪一段"。核心决策：高亮逻辑做成纯函数（区间排序/合并/越界防御），与 citations.ts 既有两段式渲染同口径；重叠区间合并避免 <mark> 碎片；HTML 转义先行（注入安全）；有 spans 且有 snippet 时才展开"原文依据"折叠块，无 spans 的来源条目零变化。
+> 核心问题：后端 provenance.resolve_citations 早已回填句级 spans（被支撑结论的原文区间），前端 Citation.spans 类型也声明了，但组件零消费——来源条目只有标题 + tooltip 片段，用户看不到"结论对应原文哪一段"。核心决策：高亮逻辑做成纯函数（区间排序/合并/越界防御），与 citations.ts 既有两段式渲染同口径；重叠区间合并避免 <mark> 碎片；HTML 转义先行（注入安全）；有 spans 且有 snippet 时才展开"原文依据"折叠块，无 spans 的来源条目零变化。
 
 - **纯函数**：`web/src/lib/citations.ts` 新增 `highlightSegments`（区间排序、重叠/相接合并、越界与倒序防御、切分高亮段）与 `renderHighlightedSnippet`（escapeHtml + `<mark class="cite-hit">`）。
 - **控制台**：ChatView 来源条目集成——`c.spans` 非空时渲染 `<details class="cite-snippet">`（原文依据），markdown 渲染同链路的 spans 数据直接消费。
 - 回归 8 条（`web/src/test/citations.test.tsx` 追加：highlightSegments 6 条——无 spans/单区间/多区间/重叠合并/脏数据防御/相接合并；renderHighlightedSnippet 2 条——转义安全/无 spans 纯文本）。另修 #6 遗留测试类型断言。基线：前端 vitest **132 用例**全绿，eslint + build 全绿。（66a3ea9）
 
-#### 2026-12-15 list.md 面试缺口修复批（#4 run 级共享黑板）
+#### 2026-12-15 功能补齐批（#4 run 级共享黑板）
 
-> 对照面试十二问补齐的缺口之多智能体篇（Q2：Agent 间共享全局状态）。核心问题：子代理会话各自独立副本互不可见——「各自独立会话副本，互不可见」是旧 docstring 的自认；协作式任务（如"先查数再计算"）只能靠 supervisor 把前一步结果塞进下一条的转交指令搬运。核心决策：黑板复用 scratchpad 通道——挂 `scratchpad["blackboard"]`，随会话持久化、审批停车可恢复；子代理经共享 ctx.scratchpad（`_tool_context` 传 session.scratchpad 活引用）直接读写，无需新增存储或协议；supervisor 汇总报告即写即见（fanout 同层并发、handoff 顺序转交两条路径都接入）。
+> 核心问题：子代理会话各自独立副本互不可见——「各自独立会话副本，互不可见」是旧 docstring 的自认；协作式任务（如"先查数再计算"）只能靠 supervisor 把前一步结果塞进下一条的转交指令搬运。核心决策：黑板复用 scratchpad 通道——挂 `scratchpad["blackboard"]`，随会话持久化、审批停车可恢复；子代理经共享 ctx.scratchpad（`_tool_context` 传 session.scratchpad 活引用）直接读写，无需新增存储或协议；supervisor 汇总报告即写即见（fanout 同层并发、handoff 顺序转交两条路径都接入）。
 
 - **SupervisorLoop.run**：黑板初始化（首跑 goal 入板）+ 审批恢复时从已恢复报告重建；fanout 批量报告与 handoff 报告到达即写黑板（截断 400 字，防膨胀）。
 - **共享通道**：黑板即 scratchpad 子键——工具层 `ctx.scratchpad["blackboard"]` 可读写（协作式共享的落地通道，不新增 API）。
 - 回归 2 条（`tests/test_agent_kernel.py`）：handoff 报告入黑板且 goal/报告随会话持久化；黑板经 ToolContext.scratchpad 与会话同源（工具层可直接读）。基线：**726 Python 用例**全绿，lint 全绿。（c1b7360）
 
-#### 2026-12-15 list.md 面试缺口修复批（#3 子代理职责边界声明 + 上限可配置）
+#### 2026-12-15 功能补齐批（#3 子代理职责边界声明 + 上限可配置）
 
-> 对照面试十二问补齐的缺口之多智能体篇（Q2：解决"聊天爆炸"的职责边界与轮次上限）。核心问题：两个缺口并存——①子代理可达范围仅靠 decide 提示里一行 name: description（截断 60 字符），主管把请求转给职责外的专家、或同一请求重复转交时没有机制拦截；②`max_handoffs=3`、`max_parallel=4` 硬编码，运维无法按业务调边界。核心决策：边界声明结构化——roster 展示「职责：description；工具：允许清单」，主管按边界派发；上限进 AgentSpec（agents.yaml 可热加载，None = 平台默认 3/4），无需改代码即可收紧或放宽。
+> 核心问题：两个缺口并存——①子代理可达范围仅靠 decide 提示里一行 name: description（截断 60 字符），主管把请求转给职责外的专家、或同一请求重复转交时没有机制拦截；②`max_handoffs=3`、`max_parallel=4` 硬编码，运维无法按业务调边界。核心决策：边界声明结构化——roster 展示「职责：description；工具：允许清单」，主管按边界派发；上限进 AgentSpec（agents.yaml 可热加载，None = 平台默认 3/4），无需改代码即可收紧或放宽。
 
 - **AgentSpec**：新增 `max_handoffs`/`max_parallel`（int | None，默认 None）——supervisor 调度两硬边界随 agents.yaml 配置。
 - **SupervisorLoop**：上限从 spec 读取（覆盖平台默认）；`_decide` 的 roster 改为结构化声明（职责 + 工具边界，工具 None 显示"全部可见工具"）。
 - 回归 2 条（`tests/test_agent_kernel.py`）：上限默认 3/4、spec 覆盖 7/2；decide 轮 llm.request 快照含「职责：…；工具：…」边界声明。已知偶发用例复跑通过。基线：**724 Python 用例**全绿，lint 全绿。（35abab0）
 
-#### 2026-12-15 list.md 面试缺口修复批（#2 supervisor 冲突仲裁）
+#### 2026-12-15 功能补齐批（#2 supervisor 冲突仲裁）
 
-> 对照面试十二问补齐的缺口之多智能体篇（Q2）。核心问题：多个专家报告结论相互矛盾时（一个要退款一个要保留订单），整合只把报告拼起来丢给模型——静默揉成一句含糊话或随意选边，用户无从察觉分歧。核心决策：仲裁规则进整合提示词（纯提示层机制，与项目既有 persona 规则同口径，不新增模型调用）：多报告时强制"先分别列出各来源说法（标差异）→ 按来源权威性（官方政策 > 通用知识 > 推测）给倾向性结论并说明依据 → 无法判定时如实告知分歧由用户决定"；单报告不带该条款（零开销）。
+> 核心问题：多个专家报告结论相互矛盾时（一个要退款一个要保留订单），整合只把报告拼起来丢给模型——静默揉成一句含糊话或随意选边，用户无从察觉分歧。核心决策：仲裁规则进整合提示词（纯提示层机制，与项目既有 persona 规则同口径，不新增模型调用）：多报告时强制"先分别列出各来源说法（标差异）→ 按来源权威性（官方政策 > 通用知识 > 推测）给倾向性结论并说明依据 → 无法判定时如实告知分歧由用户决定"；单报告不带该条款（零开销）。
 
 - **整合规则**：`SupervisorLoop._integrate` 的 system 消息按报告数条件注入冲突仲裁条款（`many_reports = len(reports) > 1`），与既有"不要提及内部过程"整合规则、接地规则同段。
 - 回归 2 条（`tests/test_agent_kernel.py`）：fanout 两个专家冲突报告 → 整合轮 llm.request 快照（#17 同链路）含"冲突处理/来源权威性"条款；单报告整合不带该条款（零配置开销）。已知偶发用例 `test_approval_race_keeps_resumed_execution_events` 复跑通过（本机偶发，HEAD 基线亦偶发）。基线：**722 Python 用例**全绿，lint 全绿。（ca6e32f）
 
-#### 2026-12-15 list.md 面试缺口修复批（#8 知识库级 ACL）
+#### 2026-12-15 功能补齐批（#8 知识库级 ACL）
 
-> 对照面试十二问补齐的缺口之 RAG 权限篇（Q7：租户隔离之上的属主 + 授权名单）。核心问题：隔离只到租户级——租户内所有 KB 共享，任何 editor 可检索同租户任意 KB（README 自认为已知边界）。核心决策：ACL 判定收敛到唯一纯函数（kb_acl_allows：admin 恒可见 → 属主 → 授权名单 → owner=None 回退租户共享）；ACL 元数据用 sidecar sqlite（kb_acls 表按 (kb, tenant) 键，SQLite/Qdrant 双向量后端共用一份）；fail-closed——不可见 KB 不进合并检索视图、显式 kb 访问抛 PermissionDeniedError（不是"检索为空"，避免泄露存在性）；属主 = 首次入库者（INSERT OR IGNORE 幂等，第二次入库不换主）；开关默认关（RetrievalSettings.acl_enabled，env MYAGENT_RETRIEVAL__ACL_ENABLED），零配置行为逐字节不变。
+> 核心问题：隔离只到租户级——租户内所有 KB 共享，任何 editor 可检索同租户任意 KB（README 自认为已知边界）。核心决策：ACL 判定收敛到唯一纯函数（kb_acl_allows：admin 恒可见 → 属主 → 授权名单 → owner=None 回退租户共享）；ACL 元数据用 sidecar sqlite（kb_acls 表按 (kb, tenant) 键，SQLite/Qdrant 双向量后端共用一份）；fail-closed——不可见 KB 不进合并检索视图、显式 kb 访问抛 PermissionDeniedError（不是"检索为空"，避免泄露存在性）；属主 = 首次入库者（INSERT OR IGNORE 幂等，第二次入库不换主）；开关默认关（RetrievalSettings.acl_enabled，env MYAGENT_RETRIEVAL__ACL_ENABLED），零配置行为逐字节不变。
 
 - **判定层**：`security/permissions.py::kb_acl_allows`（黄金法则 7 同款口径：唯一解析点，principal 只来自已认证身份）。
 - **存储层**：`rag/kb_acl.py::KbAclStore`——register_owner（属主幂等登记）/get/grant/revoke（逗号分隔名单）/visible_kbs；WAL + 锁，与主库同款并发纪律。
 - **服务层**：KnowledgeService 构造注入 acl（None = 未启用）；`_candidate_kbs` 按 ACL 收敛合并检索视图（绑定优先时不过滤——平台绑定自身收口）；`_prepare` 显式 kb 访问过 fail-closed 校验；ingest_text 登记属主；build_knowledge 按 settings.retrieval.acl_enabled 装配（data_dir/kb_acls.db）。
 - 回归 13 条（`tests/test_kb_acl.py` 全部离线）：判定纯函数 5 条（admin/属主/名单/owner=None 回退/进程内信任）+ store 4 条（属主幂等/授权撤销往返/无记录授权创建/租户隔离）+ 服务端到端 4 条（属主可检索+被拒+授权后可检索、合并视图 fail-closed、关闭时租户共享不变、admin 跨 KB）。基线：**720 Python 用例**全绿，lint 全绿。（84b3e62）
 
-#### 2026-12-15 list.md 面试缺口修复批（#6 前端 JSON Schema 动态表单）
+#### 2026-12-15 功能补齐批（#6 前端 JSON Schema 动态表单）
 
-> 对照面试十二问补齐的缺口之前端篇（Q4）。核心问题：`GET /api/v1/tools` 的 describe() 早已返回完整 parameters（JSON Schema），但前端 ToolInfo 类型没接这字段、ToolsView 用裸 textarea 手写 JSON 调试——schema 数据到了门口没人消费。核心决策：表单生成做成纯函数模块（schema → 字段描述、值 → JSON 对象），渲染与提交解耦（同 citations.ts 口径）；后端 schema 缺失的工具退回 textarea 兜底（老 MCP 工具形态不受影响）；必填缺失在提交前拦截（不发请求），类型转换（number/boolean）失败保留原样交后端自纠错。
+> 核心问题：`GET /api/v1/tools` 的 describe() 早已返回完整 parameters（JSON Schema），但前端 ToolInfo 类型没接这字段、ToolsView 用裸 textarea 手写 JSON 调试——schema 数据到了门口没人消费。核心决策：表单生成做成纯函数模块（schema → 字段描述、值 → JSON 对象），渲染与提交解耦（同 citations.ts 口径）；后端 schema 缺失的工具退回 textarea 兜底（老 MCP 工具形态不受影响）；必填缺失在提交前拦截（不发请求），类型转换（number/boolean）失败保留原样交后端自纠错。
 
 - **纯函数层**：`web/src/lib/jsonSchemaForm.ts`——`schemaToFields`（properties 遍历：string/number/boolean/enum，required 标红星，enum 转 select）、`formValuesToArgs`（类型转换 + 必填校验返回 missing）、`initialFormValues`（default 预填）。
 - **控制台**：`web/src/api.ts` 的 ToolInfo 加 `parameters?: Record<string, unknown>`；ToolsView 调试面板改 schema 驱动表单（枚举/布尔用 select，number 用数字输入，说明文案保留），无 schema 退回原 textarea。
 - 回归 13 条（`jsonSchemaForm.test.ts` 9 条纯函数 + `toolsViewForm.test.tsx` 4 条组件：渲染字段/必填拦截/类型转换提交/无 schema 兜底）。基线：前端 vitest **124 用例**全绿，eslint + tsc build 全绿。（daadc4d）
 
-#### 2026-12-15 list.md 面试缺口修复批（#1 PlanExecute depends_on 依赖编排）
+#### 2026-12-15 功能补齐批（#1 PlanExecute depends_on 依赖编排）
 
-> 对照面试十二问补齐的缺口之架构篇（Q1 DAG）。核心问题：PlanExecute 原先是纯顺序线性计划（PLAN_PROMPT 明确"依赖用顺序表达"），无法表达"同层并行、依赖满足才执行"的 DAG 子任务。核心决策：向后兼容优先——未声明 depends_on 的计划走原顺序路径（行为逐字节不变）；声明了依赖的计划走惰性拓扑波次（同层 asyncio.gather 并行，审批停车语义不变）；失败级联 fail-fast（依赖失败步骤的下游标 skipped 不执行，不烧预算重跑）；弱模型幻觉引用不存在的依赖 id 时过滤该依赖而非让整个计划非法。
+> 核心问题：PlanExecute 原先是纯顺序线性计划（PLAN_PROMPT 明确"依赖用顺序表达"），无法表达"同层并行、依赖满足才执行"的 DAG 子任务。核心决策：向后兼容优先——未声明 depends_on 的计划走原顺序路径（行为逐字节不变）；声明了依赖的计划走惰性拓扑波次（同层 asyncio.gather 并行，审批停车语义不变）；失败级联 fail-fast（依赖失败步骤的下游标 skipped 不执行，不烧预算重跑）；弱模型幻觉引用不存在的依赖 id 时过滤该依赖而非让整个计划非法。
 
 - **计划解析**：`_parse_plan` 保留 depends_on 声明（默认空列表），非法引用过滤；PLAN_PROMPT 增加 depends_on 使用说明（同层无依赖的步骤并行执行）。
 - **波次调度**：`PlanExecuteLoop._run_dag`——惰性分层（每轮取依赖全部成功完成的步骤成层，避免预分层无法感知运行时失败）；层内并发用步骤级协议镜像缓冲（`_execute_step` 新增 mirror 参数），结束后按声明序合并进会话历史——并发写共享 state.messages 会交错错乱；依赖失败步骤的下游标 skipped；依赖环兜底按原序跑。
 - 回归 3 条（`tests/test_agent_kernel.py`）：garbage 解析断言更新（depends_on 键默认存在）+ depends_on 解析（非法引用过滤）+ DAG 集成（上游 failed → 下游 skipped、无依赖兄弟照常 done）。基线：**708 Python 用例**全绿，lint 全绿。（d0946b5）
 
-#### 2026-12-15 list.md 面试缺口修复批（#9 chunk 级增量同步）
+#### 2026-12-15 功能补齐批（#9 chunk 级增量同步）
 
-> 对照面试十二问补齐的缺口之企业 RAG 篇（Q8）。核心问题：文档更新原先是"文档级删旧重插"——同标题更新先删整篇旧文档再全量重分块/重嵌入，改一个错别字也重算全部段落的向量（嵌入是 RAG 最贵的操作），且 chunk id 全变、外部引用失效。核心决策：chunks 表加 `content_hash` 版本列（旧库 ADD COLUMN 迁移，零配置升级），按段落内容哈希 diff——未变段落复用旧向量（只嵌变化段落）、被删段落 prune、文档行原地更新（chunk id 稳定）；旧库无指纹或首入库退回全量嵌入（保守安全）；嵌入失败时旧文档原样保留的保证不变（先算 diff、后动库）。
+> 核心问题：文档更新原先是"文档级删旧重插"——同标题更新先删整篇旧文档再全量重分块/重嵌入，改一个错别字也重算全部段落的向量（嵌入是 RAG 最贵的操作），且 chunk id 全变、外部引用失效。核心决策：chunks 表加 `content_hash` 版本列（旧库 ADD COLUMN 迁移，零配置升级），按段落内容哈希 diff——未变段落复用旧向量（只嵌变化段落）、被删段落 prune、文档行原地更新（chunk id 稳定）；旧库无指纹或首入库退回全量嵌入（保守安全）；嵌入失败时旧文档原样保留的保证不变（先算 diff、后动库）。
 
 - **存储层**：`StoredChunk.content_hash` 字段；SQLite chunks 表加列 + 旧库迁移；`add_chunks` 写指纹；新增 `get_chunks`（diff 基线）与 `prune_chunks`（删除不在新集合内的段落，SQLite 与 Qdrant 双实现，Qdrant 按 payload chunk_id 过滤删除）；Qdrant payload 加 content_hash。
 - **服务层**：`ingest_text` 替换分支改为段落级 diff——按 content_hash 求新旧段落差集，变化段落批量嵌入、未变段落直接取旧向量，prune 被删段落并同步 BM25 索引；文档行原地更新（同 id 重写元数据）。
 - 回归 2 条（`tests/test_rag.py`）：同标题更新语义（文档原地更新、chunk 数稳定、旧措辞 prune）+ **增量同步专测**（5 段改 1 段：嵌入调用从全量降到 1 次，`embedder.calls` 精确断言）；`test_round6_fixes` 的替换语义断言同步更新（原地更新 vs 新 id——有意语义变更，嵌入失败保旧文档的保证不变）。基线：**707 Python 用例**全绿，lint 全绿。（4c93a48（前半 a574bd8））
 
-#### 2026-12-15 list.md 面试缺口修复批（#5 任意点 Checkpoint 续跑）
+#### 2026-12-15 功能补齐批（#5 任意点 Checkpoint 续跑）
 
-> 对照面试十二问补齐的缺口之长任务可靠性篇（Q3）。核心问题：恢复能力原先精确锚定在"审批停车点"——进程崩溃在非审批态只能由 reconcile_orphan_runs 把整 run 置 failed，不能从中间步骤续跑；30 分钟长任务崩一次全部作废。核心决策：检查点即事件流与会话历史（每次工具结果 add 进消息即落库、run_events 存全过程、run.usage 存预算消耗），不新建 checkpoint 表——已有数据就是检查点；恢复 = 以现有消息为新起点重建循环，"再走一轮"（模型已见过全部历史，不会重做已完成步骤）；预算从 run.usage 续算（步数/工具调用/成本/墙钟剩余），不因续跑刷新；原子认领防止并发续跑双执行。
+> 核心问题：恢复能力原先精确锚定在"审批停车点"——进程崩溃在非审批态只能由 reconcile_orphan_runs 把整 run 置 failed，不能从中间步骤续跑；30 分钟长任务崩一次全部作废。核心决策：检查点即事件流与会话历史（每次工具结果 add 进消息即落库、run_events 存全过程、run.usage 存预算消耗），不新建 checkpoint 表——已有数据就是检查点；恢复 = 以现有消息为新起点重建循环，"再走一轮"（模型已见过全部历史，不会重做已完成步骤）；预算从 run.usage 续算（步数/工具调用/成本/墙钟剩余），不因续跑刷新；原子认领防止并发续跑双执行。
 
 - **runner 层**：`AgentRunner.resume_run(run_id)`——只有 failed 可续（completed/cancelled 拒绝，非崩溃无检查点语义），原子认领 failed→running（与审批恢复同款），按会话消息重建 ConversationState，LoopBudget 从 run.usage 续算，principal 从持久化的角色快照重建（多租户作用域不因重启漂移），发 `run.resumed` 事件（restored_messages/prior_steps），复用 `_execute_resumed` 通道。
 - **事件协议**：`EventType.RUN_RESUMED = "run.resumed"`——三消费者（SSE/持久化/评测回放）共用。
 - **HTTP**：`POST /api/v1/runs/{id}/resume`——404/403 fail-closed（会话属主校验），审计落库。
 - 回归 4 条（`tests/test_run_checkpoint.py` 全部离线）：failed run 续跑完成（run.resumed 事件 + restored_messages ≥ 2）/非 failed 拒绝/未知 run 404/预算续算不刷新（steps ≥ 3）。已知偶发用例 `test_approval_race_keeps_resumed_execution_events` 复跑通过（本机偶发，HEAD 基线亦偶发）。基线：**705 Python 用例**全绿，lint 全绿。（728ab03）
 
-#### 2026-12-15 list.md 面试缺口修复批（#10 单步 Prompt 调试视图）
+#### 2026-12-15 功能补齐批（#10 单步 Prompt 调试视图）
 
-> 对照面试十二问补齐的缺口之前端篇。#17 的 llm.request 事件已把最终 Prompt 快照送到门口，这里只差消费：RunsView 时间线把每次模型调用展开成可读调试视图——模型名、消息条数、工具数，逐条 `[role] content` 展示系统提示/历史/召回。答非所问时定位是哪段历史或召回把模型带偏，不再需要翻服务端日志。核心决策：只消费既有事件、零新接口；无 messages 载荷时退回通用 JSON（防御降级）；单条 240 字 + 整包 1600 字截断，长会话时间线不爆。
+> #17 的 llm.request 事件已把最终 Prompt 快照送到门口，这里只差消费：RunsView 时间线把每次模型调用展开成可读调试视图——模型名、消息条数、工具数，逐条 `[role] content` 展示系统提示/历史/召回。答非所问时定位是哪段历史或召回把模型带偏，不再需要翻服务端日志。核心决策：只消费既有事件、零新接口；无 messages 载荷时退回通用 JSON（防御降级）；单条 240 字 + 整包 1600 字截断，长会话时间线不爆。
 
 - **控制台**：`web/src/components/RunsView.tsx` 的 `EventRow` 新增 `llm.request` 分支——`interesting` 集合收录该类型，载荷渲染为 `模型 · N 条消息 · 工具 M 个` + 逐条 `[role] content`；子代理轮次沿用事件自带 agent 字段。
 - 前端回归 3 条（`web/src/test/promptSnapshot.test.tsx`，fetch 打桩无网络）：完整消息渲染（系统提示 + 用户消息）/多轮历史逐条展示/无载荷防御降级。基线：前端 vitest **110 用例**全绿，eslint + tsc build 全绿。（1417fa2）
 
-#### 2026-12-15 list.md 面试缺口修复批（#17 Prompt 输入快照）
+#### 2026-12-15 功能补齐批（#17 Prompt 输入快照）
 
-> 对照面试十二问补齐的缺口之评测/可观测篇。核心问题：线上回答答非所问/胡说八道时，只有用户输入、检索命中与模型输出，没有**发送给模型的最终 Prompt**——无法离线复现是哪段历史、哪个召回块、哪条系统提示把模型带偏的。核心决策：快照走事件协议（黄金法则 4：SSE/持久化/评测三处共用），不另建存储；落库与 message.* 同口径 PII 脱敏（快照含用户消息全文，14 天保留期进 DB 备份）；开关默认开、可关（`MYAGENT_OBSERVABILITY__PROMPT_SNAPSHOT=false` 零开销）；快照即"输入快照"——拿它 + 相同 temperature/seed 即可离线复现。
+> 核心问题：线上回答答非所问/胡说八道时，只有用户输入、检索命中与模型输出，没有**发送给模型的最终 Prompt**——无法离线复现是哪段历史、哪个召回块、哪条系统提示把模型带偏的。核心决策：快照走事件协议（黄金法则 4：SSE/持久化/评测三处共用），不另建存储；落库与 message.* 同口径 PII 脱敏（快照含用户消息全文，14 天保留期进 DB 备份）；开关默认开、可关（`MYAGENT_OBSERVABILITY__PROMPT_SNAPSHOT=false` 零开销）；快照即"输入快照"——拿它 + 相同 temperature/seed 即可离线复现。
 
 - **事件协议**：`EventType.LLM_REQUEST = "llm.request"`；`BaseLoop.call_model` 在调用前发事件，载荷 = 最终拼装消息（role/content/tool_calls/tool_call_id/name，含系统提示与历史）+ 模型名 + 工具数。子代理轮次带 agent 字段；事件随 run_events 落库、随 SSE 实时推、评测回放同口径。
 - **持久化脱敏**：`db/repository.py` 的 run_events 落库对 llm.request 递归 PII 脱敏（messages 各条 content 与 message.* 同口径 redact_text），手机号/卡号不落库。
 - **配置**：`ObservabilitySettings.prompt_snapshot`（env `MYAGENT_OBSERVABILITY__PROMPT_SNAPSHOT`，默认 True）；core 层 getattr 鸭子读取，未配置时默认开。
 - 回归 4 条（`tests/test_prompt_snapshot.py` 全部离线）：快照含系统提示与用户消息/开关关闭不发事件/默认开启/落库 PII 脱敏（手机号 138****1234 遮蔽，原文不出现在重放数据）。基线：**701 Python 用例**全绿，lint 全绿。（df938fd）
 
-#### 2026-12-15 list.md 面试缺口修复批（#7 工具调用幂等）
+#### 2026-12-15 功能补齐批（#7 工具调用幂等）
 
-> 对照面试十二问补齐的缺口之工具体系篇（审计 2026-12-15 核对见 list.md 顶部）。核心问题：弱模型经常重复调用同一工具（幻觉重发或同 turn 双发等价 call），写操作工具（退款/发邮件/写文件）因此产生第二次副作用。核心决策：只在注册表层拦截——单一拦截点，三处调用（模型循环/事件/直调）都过它；只回放成功结果（失败是自纠错重试的正常路径，瞬时故障不能固化为回放缓存里的确定结论）；按 (工具, 会话/主体, 指纹) 判重——隔离优先于 LRU 紧凑，跨会话跨 run 不串答案；人工直调 strict 模式不走重放（人的重复点击必须真正执行）。
+> 核心问题：弱模型经常重复调用同一工具（幻觉重发或同 turn 双发等价 call），写操作工具（退款/发邮件/写文件）因此产生第二次副作用。核心决策：只在注册表层拦截——单一拦截点，三处调用（模型循环/事件/直调）都过它；只回放成功结果（失败是自纠错重试的正常路径，瞬时故障不能固化为回放缓存里的确定结论）；按 (工具, 会话/主体, 指纹) 判重——隔离优先于 LRU 紧凑，跨会话跨 run 不串答案；人工直调 strict 模式不走重放（人的重复点击必须真正执行）。
 
 - **注册表层幂等**：`ToolRegistry` 新增 `idempotent_replay_window_s`（默认 60s，0 关闭）与会话级重放窗口（`OrderedDict` 键 = (工具, run_id/session_id/subject, 指纹/业务键)，容量 4096 兜底 LRU）；窗口内同工具同参数（或调用显式传 `idempotency_key`——业务级幂等优先于参数指纹）直接回放上次成功结果，不真正执行；`ToolContext.idempotency_key` 供服务端注入；配置 `MYAGENT_TOOLS__IDEMPOTENT_REPLAY_WINDOW_S` 经 `state.py` 生产装配接线（config 层 `ToolsSettings` 新增字段，默认安全值）。
 - 回归 9 条（`tests/test_tool_idempotency.py` 全部离线）：同参回放/不同参数不串/失败不回放（瞬时故障可自纠错重试）/业务幂等键优先（同键不同参数只执行一次）/跨会话隔离（不同 run/会话同参必须真正执行）/窗口过期重新执行/零窗口关闭/strict 人工直调不重放/配置默认值与 env 覆盖。基线：**695 Python 用例**（694 通过 + 1 条 cross-encoder 真实推理缺权重自动跳过）全绿，lint 全绿。（6f5182d）
@@ -228,9 +228,9 @@
 
 ### Fixed
 
-#### 2026-12-02 全库核对第七轮（对应 list.md「第七轮」，条目编号即其 高/中/低-N）
+#### 2026-12-02 全库核对第七轮（条目编号即其 高/中/低-N）
 
-> 第七轮核对（先读文档 → 实测基线 → 逐行读码 → 每条候选用脚本亲手复现 + 真实 uvicorn / 真实 Docker 镜像黑盒）发现 高 1 / 中 10 / 低 11 含死代码，2026-12-02/03 修复落地，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔）；清单、证据与逐条修复 hash 见 **list.md** 第七轮节。设计层面的观察一节为建议项，未随本批改动。修复后经真实模型在线验证（2026-12-03，GLM glm-5.3-flash，见下方补充批次），最终基线：**507 用例全绿**（21 个测试文件，禁网口径）、ruff 全绿、前端 vitest **84 用例** + eslint + build 全绿、`make coverage` 禁网 **91.4% ≥ 78**。
+> 第七轮核对（先读文档 → 实测基线 → 逐行读码 → 每条候选用脚本亲手复现 + 真实 uvicorn / 真实 Docker 镜像黑盒）发现 高 1 / 中 10 / 低 11 含死代码，2026-12-02/03 修复落地，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔）；逐条修复 hash 见本节各条目末尾；持久化复现证据为对应回归测试。设计层面的观察一节为建议项，未随本批改动。修复后经真实模型在线验证（2026-12-03，GLM glm-5.3-flash，见下方补充批次），最终基线：**507 用例全绿**（21 个测试文件，禁网口径）、ruff 全绿、前端 vitest **84 用例** + eslint + build 全绿、`make coverage` 禁网 **91.4% ≥ 78**。
 
 #### 2026-12-03 第七轮在线验证补充修复（真实 GLM glm-5.3-flash）
 
@@ -264,11 +264,11 @@
 - **高-1 Docker 默认部署路径上 Python 沙箱完全无隔离 → production fail-closed**【真实镜像黑盒】：`python_execute` 的网络命名空间与文件系统监狱都依赖 `unshare`，Docker 默认 seccomp 禁止该调用，`sandbox_isolate_*=auto` 只打两行 WARNING 就降级为"无隔离直跑"——用项目 Dockerfile 构建、按 compose 等价参数起容器后，沙箱代码读到 `/proc/1/environ` 里的 `MYAGENT_LLM__API_KEY`、看到全部数据库、直连外网 200/401，且 `python_execute` 是 WRITE 级默认免审批。修复三层：① `build_state` 启动期经 `sandbox.check_sandbox_policy` 自检（与执行路径共用 `_unshare_path`/`_fs_jail_works` 缓存），production 下配置要求的隔离不可用即抛 `SandboxIsolationError` 拒绝启动，`python_execute` 调用期同款兜底（未经 build_state 的调用方/启动后能力变化）；`MYAGENT_TOOLS__SANDBOX_ALLOW_DEGRADED=true` 可显式接受降级（ERROR 日志写明后果），`isolate_*=on` 强制隔离不被该开关覆盖；非 production 始终仅告警（零配置可离线运行，macOS 本就无 unshare）；摘除 `python_execute` 后跳过检查。报错与 CLI `[fatal]`（`main()` 捕获，退出码 2，无 traceback）都给出四条出路（外层 gVisor/Firecracker + 接受降级 / 放行容器能力 / `MYAGENT_TOOLS__DISABLED` 摘除 / 宿主机启用 userns）。② 纵深：production 启动时 `protect_process_environ()` 把 API 进程设为 non-dumpable（`prctl(PR_SET_DUMPABLE,0)`），实测同 uid 子进程读 `/proc/<pid>/environ` 由成功变为 EACCES——即使接受降级，key 也不再可读（`MYAGENT_TOOLS__SANDBOX_PROTECT_ENVIRON=false` 恢复调试器 attach）。③ 文档：README「安全设计」与「Docker 部署」如实写明限制与三选一；compose 注释给出让完整隔离在容器内成立的最低组合（实测 Docker 28.1.1 / Ubuntu：`cap_add: [SYS_ADMIN]` + `security_opt: [apparmor=unconfined, systempaths=unconfined]` 或 `privileged`——默认 seccomp 之外 AppArmor 拦挂载传播、masked `/proc` 路径让内核拒绝在 userns 内挂新 procfs，只加 SYS_ADMIN 不够），并明示该组合等于放弃容器自身的大部分隔离；AGENTS 已知坑、`.env.example` 同步。回归：`tests/test_round7_fixes.py` 10 条（旧码上 8 条失败、2 条等价守卫）；另 4 条参数化用例钉住报错文案 / README 里写的环境变量名（`SANDBOX_ALLOW_DEGRADED`、`SANDBOX_PROTECT_ENVIRON`、`DISABLED`、`ENABLED`）确实绑定到字段——自查时发现文案曾把开关写成`…ALLOW_DEGRADED_SANDBOX`，被 `extra=ignore` 静默吞掉、配置毫无效果，真实容器里实测才暴露。
 - **中-4 死配置接线**（`MYAGENT_TOOLS__ENABLED/DISABLED`、`AGENT__MAX_STEPS`、`MEMORY__EXTRACT_TIER`）：实测配 `TOOLS__DISABLED=["python_execute","http_request"]`、`TOOLS__ENABLED=["calculator"]` 后仍注册 18 个工具、`python_execute` 直调照常执行——三个字段全仓零消费方，运维"以为已关闭"是安全预期落空。`ToolRegistry` 新增 `disabled` 集合：注册期跳过（含 MCP 后续注册的工具，INFO 日志）+ 调用期 `ToolPermissionDeniedError`（模型模式 failed 结果 / strict 抛错）；`build_tool_registry` 按 `enabled` 过滤内置/业务工具（MCP 工具不受允许清单限制），`ENABLED/DISABLED` 里对不上任何内置工具的名字启动 WARNING（拼错同样危险）。`AgentRegistry(default_max_steps=)`：未在 agents.yaml / override 单独写 `max_steps` 的 agent 取 `MYAGENT_AGENT__MAX_STEPS`（资产覆盖仍在其后）；记忆抽取按 `MYAGENT_MEMORY__EXTRACT_TIER` 选档（原 `_small_llm` 写死 small）。`.env.example` 补「Tools / budgets」节。回归：`tests/test_round7_fixes.py` 7 条（旧码上全部失败）。
 
-#### 2026-12-01 全库核对第六轮（对应 list.md「第六轮」，条目编号即其 高/中/低-N）
+#### 2026-12-01 全库核对第六轮（条目编号即其 高/中/低-N）
 
-> **修复质量复查（2026-12-02）**：对上述修复做了三项独立核验——①全部新回归测试逐条放到**修复前**的源码（`1ea7293`）上运行——终版结果：后端 `tests/test_round6_fixes.py` 50 条中 44 条失败、2 条原样挂死（OCR 死锁即缺陷）、4 条通过属预期（3 条是设计上的等价守卫；"空首帧保留 model"针对修复阶段自身引入的回归，旧码本无此缺陷，对中间提交 `11a474a` 运行则失败）；前端修复阶段新增 8 条全部失败，复查补的低项批 16 条中 13 条失败（3 条等价守卫）——确认测试钉住的是缺陷行为而不是新 API 报错，并据此修正了 5 条在旧码上也通过的空转测试（见下方"第六轮回归测试补强"）；②手工端到端复跑沙箱/文件工具/流式等高风险路径；③逐笔重读 diff 找修复自身引入的回归。复查发现并返工的问题记录在本段之下，每条注明它修的是哪一笔。原始复现脚本位于 `/tmp`（机器重启后已清理）——**持久化的复现证据是 `tests/test_round6_fixes.py` 与 `web/src/test/chatViewFlow.test.tsx` 等回归测试本身**，list.md 各条的证据路径以测试为准。
+> **修复质量复查（2026-12-02）**：对上述修复做了三项独立核验——①全部新回归测试逐条放到**修复前**的源码（`1ea7293`）上运行——终版结果：后端 `tests/test_round6_fixes.py` 50 条中 44 条失败、2 条原样挂死（OCR 死锁即缺陷）、4 条通过属预期（3 条是设计上的等价守卫；"空首帧保留 model"针对修复阶段自身引入的回归，旧码本无此缺陷，对中间提交 `11a474a` 运行则失败）；前端修复阶段新增 8 条全部失败，复查补的低项批 16 条中 13 条失败（3 条等价守卫）——确认测试钉住的是缺陷行为而不是新 API 报错，并据此修正了 5 条在旧码上也通过的空转测试（见下方"第六轮回归测试补强"）；②手工端到端复跑沙箱/文件工具/流式等高风险路径；③逐笔重读 diff 找修复自身引入的回归。复查发现并返工的问题记录在本段之下，每条注明它修的是哪一笔。原始复现脚本位于 `/tmp`（机器重启后已清理）——**持久化的复现证据是 `tests/test_round6_fixes.py` 与 `web/src/test/chatViewFlow.test.tsx` 等回归测试本身**，证据路径以测试为准。
 
-> 第六轮核对（先读文档 → 实测基线 → 核心链路逐行读码 → 每条指控脚本亲手复现 / 真实服务黑盒验证）发现 高 2 / 中 18 / 低一批，当日全部修复，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔）；清单、证据与逐条修复 hash 见 **list.md** 第六节。修复后基线：**436 用例全绿**（20 个测试文件，禁网口径）、ruff 全绿、前端 vitest **62 用例** + eslint + build 全绿、`make coverage` 禁网端到端 **90.5% ≥ 78**。
+> 第六轮核对（先读文档 → 实测基线 → 核心链路逐行读码 → 每条指控脚本亲手复现 / 真实服务黑盒验证）发现 高 2 / 中 18 / 低一批，当日全部修复，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔）；逐条修复 hash 见本节各条目末尾。修复后基线：**436 用例全绿**（20 个测试文件，禁网口径）、ruff 全绿、前端 vitest **62 用例** + eslint + build 全绿、`make coverage` 禁网端到端 **90.5% ≥ 78**。
 
 - **第六轮回归测试补强**（质量复查，只动测试）：对 `tests/test_round6_fixes.py` 全部 50 条做变异复核（逐条放到修复前源码 `1ea7293` 上运行）：44 条失败、2 条原样挂死（OCR 死锁即缺陷）、4 条为设计上的等价守卫（无 `/proc` 回退、`list_dir` 顺序、`split_history` 等价、空首帧重试窗）。另修正 5 条空转测试——①EvalRunner 记忆测试从**存活会话**推导主体，而 eval 会话跑完即删，残留的 `eval:<id>` 主体从未被检查（旧码上也通过）——改为全表主体扫描 + 对照组（直接抽取必须落一条），旧码上复现 `eval:eval_97e320cc5d` 残留；②"空首帧保留 model"测试夹具第二帧也带 `model`，首帧被丢也能从后帧拿到——在有回归的中间提交 `11a474a` 上照样通过；第二帧去掉 `model` 后对 `11a474a` 失败（`model is None`）；③DOCX 炸弹改用真实 64MB 阈值、结构合法的 docx（68MB XML 压缩后 ~80KB），不再 monkeypatch 私有常量——旧码上是干净的 `DID NOT RAISE RetrievalError`；④沙箱输出上限断言改用字面量 5MB、⑤工作区测试把新函数导入挪到行为断言之后——二者在旧码上的失败从 `AttributeError`/`ImportError` 变为行为差异（300MB 全量物化 / `'subject-x/..'` 解析到沙箱根）。新增 3 条真实路径测试：`python_execute` 清理保留活跃工作区（旧码上活跃工作区被清）、EvalRunner 零记忆残留、`/chat` 对空子代理 supervisor 返回 422（真实 ASGI 服务，旧码 200 + "Task exception was never retrieved"）；LangGraph 适配器测试由结构断言改为行为断言（approved 透传、usage 末帧为准、预算超限、fanout 降级，旧码上 approved 透传直接抛 `ApprovalRequired`）。
 - **前端低项批复查补全**（质量复查，修的是 低项"前端低项批"）：初版有三处没修到位——①`RunsView` 的选中守卫只加在点击路径，5 秒轮询 `refresh` 里 `await api.run(wanted)` 之后仍直接 `setActive`：轮询在途时用户切到 B，晚到的 A 响应把选中跳回去（窗口期内批准/取消按钮作用于旧 run，下一次轮询才自愈）——轮询路径补同款守卫，已离开的 run 的加载失败也不再弹错误条；②`EvalsView` 持久化报告的元素形状校验注释声称拦 `scores`/`tool_calls`，实际只查了 `case_id`/`passed`——元素缺任一字段仍在渲染期 `Object.entries(undefined)` / `.join` 抛 TypeError 进 ErrorBoundary 且"重试"再崩——补齐两项校验，历史行回看对缺 `scores` 的结果归一为 `{}`；③`saveLastReport` 的 `localStorage.setItem` 无防御——禁存储时评测明明跑成功，`SecurityError` 却被 `runEval` 的 catch 当成评测失败弹错误条——持久化降级为 best-effort。新增 `web/src/test/viewsLowBatch.test.tsx`（8 条）与 `apiLowBatch.test.tsx`（8 条）把整批前端低项钉住（SSE CRLF 分帧/无空格 `data:`/缺 `event:` 行回退顶层 type、跨块残片、422 明细、禁存储下 `readApiKey`/App 首帧/评测页、RunsView 两条路径的选中竞态、EvalsView 四种损坏形状）；放到修复前源码上 13/16 失败且全为行为差异，另 3 条为等价守卫。前端 vitest 62 → **78 用例**。
@@ -338,13 +338,13 @@
 
 - **两处旧契约测试随修复迁移**（随第六轮批次）：①round2 `test_jail_bootstrap_uses_unique_temp_dir` 钉住"bootstrap 内 mktemp 唯一化"——低项修复把监狱目录创建移到父进程 mkdtemp（命名空间内创建的目录 pivot 后清不掉），唯一性不变、清理由父进程负责；②round5 `test_fallback_models_receive_metrics` 钉住"fallback 自持 metrics"——低项修复改裸 provider（单次尝试约定），metrics 由外层 ResilientLLM 对所有位置统一记录（/metrics 可见性不变）。
 
-#### 2026-12-01 设计风险批次（第五轮 list.md「设计层面的风险」落地）
+#### 2026-12-01 设计风险批次（第五轮设计层面风险落地）
 
-> 第五轮 list.md「设计层面的风险」落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值仍是建议项（见 list.md）。
+> 第五轮设计层面风险落地：定价快照补型号 + 召回块降信任位（6a69ff7）、审批人与发起人分离 opt-in（6b2194b）、must_cite 收紧（06ae34d）、update_run 原子条件 UPDATE 与终态事件投递收口（c9652e5）。修复后基线：**395 用例全绿**（19 个测试文件）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.6% ≥ 78）。知识库按属主访问控制、记忆投毒防护、检索相关性阈值当时为建议项（部分已在后续批次落地）。
 
 - **定价快照补 GLM-5.3-Flash 官方刊例**（在线验证实证缺口的修复）：`lookup_pricing("glm-5.3-flash")` 原先 None——`run.usage.cost` 恒 0、`max_cost_per_run` 成本预算对该型号不触发（第一轮高-6 的流式计价接线对未收录型号空转）。现按官方 USD 刊例入库 `$0.15 in / $0.03 cached / $0.50 out`（docs.bigmodel.cn，2026-12-01 查证；人民币口径 0.8 / 0.23 / 2.8 元每百万 tokens）。`glm-4.5-flash` 在官方价格页已无条目，不编造、不入库。回归测试：定价命中 + 计价数学（含缓存分账）+ 前缀匹配；真实模型复验 `usage.cost = $0.000202 > 0`。
 
-- **知识库/记忆召回块降信任位：SYSTEM → USER + "数据非指令"围栏**（安全）：召回内容原先以 SYSTEM 角色注入——检索到的 KB 文档或被投毒的记忆条目以模型最高信任位进入对话，一篇带指令的知识库文档即对所有 `use_knowledge` 代理构成提示注入（list.md 设计风险 R1/R2 的核心通道）。现在 `ContextBuilder` 把 memory/knowledge 块渲染为 USER 消息并加 `<<参考资料·数据非指令>>…<<参考资料结束>>` 围栏（记号刻意避开 `【x】` 形态——离线 DemoLLM 用 `r"【(\w+)】"` 识别专家报告块，同款记号会被误认，实测回归后更换）；SYSTEM 只保留不可被数据篡改的平台提示。plan_execute 步骤摘要与 supervisor 专家报告走同一通道，语义兼容。测试更新：builder/内核断言改 USER 位语义，全量 390 用例回绿。残余如实声明：KB 仍全局共享（无按属主 ACL），写入侧 `kb:write` 把守；围栏降低注入权威但无法根治文档内指令的语义欺骗。
+- **知识库/记忆召回块降信任位：SYSTEM → USER + "数据非指令"围栏**（安全）：召回内容原先以 SYSTEM 角色注入——检索到的 KB 文档或被投毒的记忆条目以模型最高信任位进入对话，一篇带指令的知识库文档即对所有 `use_knowledge` 代理构成提示注入（设计风险 R1/R2 的核心通道）。现在 `ContextBuilder` 把 memory/knowledge 块渲染为 USER 消息并加 `<<参考资料·数据非指令>>…<<参考资料结束>>` 围栏（记号刻意避开 `【x】` 形态——离线 DemoLLM 用 `r"【(\w+)】"` 识别专家报告块，同款记号会被误认，实测回归后更换）；SYSTEM 只保留不可被数据篡改的平台提示。plan_execute 步骤摘要与 supervisor 专家报告走同一通道，语义兼容。测试更新：builder/内核断言改 USER 位语义，全量 390 用例回绿。残余如实声明：KB 仍全局共享（无按属主 ACL），写入侧 `kb:write` 把守；围栏降低注入权威但无法根治文档内指令的语义欺骗。
 - **审批人与发起人分离（opt-in）**：`approval:decide` 与危险工具执行权限默认同属 editor——单操作者部署是刻意的 HITL 模型，多租户下"发起人自己批准自己的退款"是越权面。新增 `MYAGENT_AGENT__APPROVAL_REQUIRE_DIFFERENT_SUBJECT`（默认 false 保持现行为）：开启后审批端点拒绝与 run 发起人相同 subject 的审批（403 permission_denied）。回归测试：开启后发起人审批 403、他人审批通过、默认关闭行为不变。
 - **评测 must_cite 断言收紧**：原先只要求输出含任意 `[n]` 标记且存在引用——回答可以引用幻觉来源（`[7]` 而引用只有 2 条）照样通过。现在要求全部标记编号落在实际引用范围内。回归测试：越界标记判失败、合法标记通过。
 - **`update_run` 改单语句条件 UPDATE——已删 run 不复活；终态事件不再因 DB 写失败而扣发**（中-11 回归追加）：中-11 初版用"SELECT 存在检查 + `session.merge`"两步，与 `delete_session` 的 DELETE 并发交错时（SELECT 读到存在、merge 落在删除之后）已删行照样被 UPSERT 回库——round-5 测试全文件跑高概率复现（单跑稳定，所以此前被判为"偶发"）。现在改为 `UPDATE … WHERE id=?` 单语句：行不存在则 rowcount=0 直接跳过（事件一并不写），复活窗口从根上消除。**修复过程自述**：条件 UPDATE 的第一版用 `getattr` 遍历全部列取值，把 `_run_to_row` 从不赋值的 `trace_json`（NOT NULL、靠 INSERT 默认值）写成 None——`IntegrityError: NOT NULL constraint failed: runs.trace_json`；而终态写入抛错时 `_fail_run` 的重写同样抛错、两次都没 `flush`，SSE 订阅者收不到终态帧只能等满 600s 空闲超时（表现为 test_api 每个 SSE 用例各挂 10 分钟，被 `timeout -k` + faulthandler 栈转储定位）。现按 merge 语义只写实例上实际设置的列；`_persist_terminal` 改为"DB 写失败也照样投递终态事件"——状态落库失败是存储故障，终态帧不依赖 DB，订阅者据此收场，残留 running 行由启动收口兜底。回归测试：`trace_json` 默认值保持 + 已删 run 的 `update_run` 不复活不抛错；round-5 文件连跑 5 轮全绿（此前偶发的两个测试随之稳定）。
@@ -365,7 +365,7 @@
 
 ### Security
 
-#### 2026-11-30 全库核对批次·第一批（32 项全部修复，对应 todo.md「全库核对」节；基线 222→252 用例，覆盖率 86.1%）
+#### 2026-11-30 全库核对批次·第一批（32 项全部修复；基线 222→252 用例，覆盖率 86.1%）
 
 - 部署默认值收口（高-4）：`.env.example` 的固定 admin key 示例改为注释并给出强随机指引——照抄示例即得"读过仓库的人都是 admin"的凭据；compose 端口映射改 `127.0.0.1:8000:8000`（README/注释一直声称回环，映射却绑全部网卡）；弱凭据 + 非回环监听的告警补两个盲区——`--host 0.0.0.0` 命令行覆盖（Settings.host 不感知 CLI 参数，Dockerfile 恰用此路径）与固定弱 key `change-me-admin-key`（原仅匹配 `dev-` 前缀），`Settings.weak_admin_key_names(host)` 供配置期与 CLI 生效地址两处复查。
 - **沙箱文件系统监狱**（高-2，原"进程级隔离"实为宿主文件全可读——实测沙箱代码可读仓库 `.env`、任意宿主路径并以 uid=0 列出全盘）：`python_execute` 默认经 `unshare -r -n -m -p -f` 运行在四重命名空间里，bootstrap 以 tmpfs 为根建立监狱——只读绑定 /usr /lib /lib64 /bin /etc，venv 与工作区按原绝对路径镜像（chroot 后路径不变，numpy/pandas/matplotlib 正常可用），宿主其余路径（`.env`、数据库、其他目录）**彻底不可见**，独立 pidns 连宿主进程列表一并隐藏（子侧 setsid 孤儿清理依赖监狱内 /proc，不受影响）。自检失败按 auto 降级为仅网络隔离并告警、on 报错、off 关闭（`MYAGENT_TOOLS__SANDBOX_ISOLATE_FS`）。配套修复：pidns 的 1 号进程不投递无 handler 信号——SIGXCPU 软限制原先静默失效，子进程现显式安装 handler（exit 99），检测兼容直接信号/128+N/handler 三种死亡形态。回归测试：监狱内宿主敏感文件不可见 + 工作区可读写 + numpy 可用 + 根目录无宿主系统目录；off 模式对照（宿主文件可读）。已知残余：世界可读的系统配置（/etc 下）与只读绑定的系统目录仍可见——命名空间级不是 hypervisor 级，强对抗仍需容器/gVisor。
@@ -374,9 +374,9 @@
 
 ### Fixed
 
-> 第五轮核对（先读文档 → 实测基线 → 核心链路逐行读码 → 每条指控脚本亲手复现 / 真实服务黑盒验证）发现 高 3 / 中 11 / 低 14 项 + 死代码一批 + 文档漂移一批，当日全部修复，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔，共 30 笔 + 低-8 追加 1 笔）；清单、证据与逐条修复 hash 见 **list.md**。修复后基线：**390 用例全绿**（361 + 第五轮回归 28）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.5% ≥ 78）。
+> 第五轮核对（先读文档 → 实测基线 → 核心链路逐行读码 → 每条指控脚本亲手复现 / 真实服务黑盒验证）发现 高 3 / 中 11 / 低 14 项 + 死代码一批 + 文档漂移一批，当日全部修复，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔，共 30 笔 + 低-8 追加 1 笔）；逐条修复 hash 见本节各条目末尾。修复后基线：**390 用例全绿**（361 + 第五轮回归 28）、ruff 全绿、前端 vitest **54 用例** + eslint + build 全绿、`make coverage` 禁网端到端通过（89.5% ≥ 78）。
 
-#### 2026-12-01 全库核对第五轮（对应 list.md「第五轮」，条目编号即其 高/中/低-N）
+#### 2026-12-01 全库核对第五轮（条目编号即其 高/中/低-N）
 
 - **审批恢复只放行本次人工批准的调用**（高-1）：`_execute_resumed` 原先把历史**全部** tool_call id 一并放进 `ctx.approved`，而审批门只按 `call.id not in ctx.approved` 判定——tool_call id 由兼容层/解析器生成的部署（弱模型、本地推理端点；本项目 DemoLLM 修复前每轮都从 `call_0_0` 起号）在停车→批准之后，模型下一轮复用旧 id 即可让**新的**危险调用免审批执行（离线复现：1 次审批、`process_refund` 执行 2 次、run completed、`approval.required` 只有 1 条；id 每轮唯一的对照桩则正确二次停车）。现在恢复后的 ctx 不预放行任何历史 id：已执行的调用本就带结果、循环不会重跑；模型复用旧 id 重发时按未审批停车（deny 后同 id 重发原先也会被静默执行，一并堵住）。回归测试：id 复用桩下批准后必须二次停车、真实执行恰好一次。
 - **工具参数不是合法 JSON 时回传模型自纠错，而不是整个 run 失败**（高-2）：`registry.invoke` 对 `raw_arguments` 解析失败原先 `raise ValueError`——不在 except 元组（LookupError/ToolPermissionDeniedError/TimeoutError）里，穿透 `run_tools` 的控制流上抛让 run 直接 failed：`max_tokens` 截断参数（`finish_reason=length`）或弱模型吐非法 JSON 时模型零自纠错机会（离线复现：模型只被调用 1 次、0 条 tool.result），README「失败回传模型自纠错」与 invoke docstring 对该分支不成立。现在模型模式返回 failed 结果并附修正指引（"re-emit the complete call with a single valid JSON object"），模型可修正参数重发；strict（人工直调）仍抛 `ToolError`。回归测试：截断参数轮 → 自纠错轮 → 最终回答轮，首个 tool.result success=False 且含 JSON 指引。
@@ -410,7 +410,7 @@
 - **纠正轮带上模型上一轮原文**（低-13）：`_make_plan` / `_decide` 的纠正消息原先只追加一条 user 纠正（"上面的输出不是合法的计划 JSON…"）——消息序列里根本没有"上面的输出"，弱模型无从对照修正，纠正轮退化为重复提问。现在先追加 `assistant` 消息携带上一轮原文，再追加纠正指令。回归测试：plan_execute 与 supervisor 两条路径的第二次调用消息序列都包含上一轮原文。
 #### 文档对齐（第五轮）
 
-- vitest 基线数字 48 → 54（README/AGENTS/todo.md；此前两轮已经漂移过一次 43→48，本轮随新增分段测试一并校正并补齐本轮前的 49 差值）；`pyproject.toml` 覆盖率注释的本机口径 84% → 89.0%（与 README 一致）；`context_engineering.py` 模块 docstring 的"cheap heuristic"表述更新为实际实现（tiktoken BPE 优先、启发式保守兜底）；AGENTS.md 的 agents.yaml"热加载"补注为手动触发（改文件后调 `POST /api/v1/agents/refresh-assets`，无文件监听）。
+- vitest 基线数字 48 → 54（README/AGENTS；此前两轮已经漂移过一次 43→48，本轮随新增分段测试一并校正并补齐本轮前的 49 差值）；`pyproject.toml` 覆盖率注释的本机口径 84% → 89.0%（与 README 一致）；`context_engineering.py` 模块 docstring 的"cheap heuristic"表述更新为实际实现（tiktoken BPE 优先、启发式保守兜底）；AGENTS.md 的 agents.yaml"热加载"补注为手动触发（改文件后调 `POST /api/v1/agents/refresh-assets`，无文件监听）。
 
 #### 死代码/死配置清理与离线 LLM 命名
 
@@ -419,7 +419,7 @@
 
 #### 2026-11-30 全库核对批次·第四轮
 
-- **SSE 实时事件 payload 归一化（README 截图实测发现的真实缺陷，第四轮补遗）**：`streamChat` 的 SSE `data:` 帧是完整 AgentEvent dump（真实载荷嵌在 `.data` 里），而 api.ts 把整个事件当 payload 透传给 `onEvent`——对话页**实时**工具卡与审批卡全部显示 "undefined"（`data.tool` 取不到）；`after_seq` 重放路径却直接返回 `event.data`，两条路径不一致、重放好的实时坏的，第四轮审查漏网（测试帧用的是扁平形状，未对齐服务端真实形状）。现归一化为内层 payload（带 `type`+`data` 外壳时解包），测试帧改用服务端真实形状并补回归用例。vitest 48→49。（对应 todo.md「全库核对第四轮」节，条目编号即其 高/中/低-N；杂项-34 为小项合并；修复状态与逐条 hash 见该节头部）
+- **SSE 实时事件 payload 归一化（README 截图实测发现的真实缺陷，第四轮补遗）**：`streamChat` 的 SSE `data:` 帧是完整 AgentEvent dump（真实载荷嵌在 `.data` 里），而 api.ts 把整个事件当 payload 透传给 `onEvent`——对话页**实时**工具卡与审批卡全部显示 "undefined"（`data.tool` 取不到）；`after_seq` 重放路径却直接返回 `event.data`，两条路径不一致、重放好的实时坏的，第四轮审查漏网（测试帧用的是扁平形状，未对齐服务端真实形状）。现归一化为内层 payload（带 `type`+`data` 外壳时解包），测试帧改用服务端真实形状并补回归用例。vitest 48→49。（条目编号即其 高/中/低-N；杂项-34 为小项合并）
 
 > 第四轮核对（文档→代码逐项核对 + 5 路独立审查 + 离线黑盒复现）发现 33 项缺陷（高 4 / 中 14 / 低 15）+ 杂项一批，当日全部修复，共 20 笔提交（同一文件簇相邻项合并提交，代码+回归测试+CHANGELOG 同笔）。修复后基线：**361 用例全绿**（329 + 回归 32）、ruff 全绿、前端 vitest **48 用例** + eslint + build 全绿、覆盖率 **89.0%**；README/AGENTS 基线数字同步。前三轮 87 项修复经 5 路代理逐项抽查确认真实落地、未发现回归。
 
@@ -456,13 +456,13 @@
 
 - **前端/安全杂项收口**（杂项-34 前端部分）。CSP 补 `form-action 'self'`——form-action 不回落到 default-src（CSP3），缺省即允许任意目标外域表单提交；renderMarkdown 补 `FORBID_ATTR: ["style"]`——style 属性可携带 `background:url(...)` CSS 背景图外连，FORBID_TAGS 管不到（两层纵深此前在 vite dev/静态托管路径单层依赖响应头）。主题固化回归（f4b808d 引入）：首帧 effect 无条件 `applyTheme` 写 localStorage，把"跟随系统偏好"固化成显式选择——`applyTheme` 增加 `persist` 参数，首帧不落盘、用户切换才持久化。`run.failed`/`run.cancelled` 对话页零呈现（流正常收尾、无错误条，用户以为成功）——事件分支补失败原因展示与错误条。一批 fire-and-forget 异步处理器无错误处理（openSession 体内/新建/删除会话/decide 定时器回调/RunsView open/cancel）——统一 catch 并反馈错误条；decide 定时器回调失败原先审批卡永挂且不刷新。`api.ts` lastSeq 在 onEvent **之后**推进（先推进后投递会把投递失败的事件标记已消费、续播时跳过）；`health()` 死类型字段 `agents` 移除（服务端有意不返回拓扑）；API key 每键击触发 agents+tools 两请求——300ms 防抖 + 清理；EvalsView 的 localStorage 报告加形状校验（损坏/旧版数据原先把评测页打进 ErrorBoundary 且"重试"后再崩）；`.markdown-body` 不继承 `.msg` 的 `pre-wrap`（块级输出的源码换行叠加成多余空行）。回归：vitest 46→48（theme persist 语义、style 属性剔除）。
 
-#### 2026-11-30 全库核对批次·第三轮（对应 todo.md「全库核对第三轮」节，条目编号即其 高/中/低-N；补遗-N 为真实 API 回归发现）
+#### 2026-11-30 全库核对批次·第三轮（条目编号即其 高/中/低-N；补遗-N 为真实 API 回归发现）
 
 - **非法评测数据集返回 422 而非 500**（真实回归发现）：`EvalDataset.load` 的 pydantic ValidationError 未映射——格式错误的评测集请求实测 500 internal_error（用户输入错误当内部错误）。现映射为 422 `invalid_input` 信封（含校验明细，最多 5 条）。回归测试：坏 schema 数据集 → 422。
 
 - **停车 run 取消后为待审批调用补工具结果闭合消息**（补遗-22，真实 GLM 回归发现）：高-1 只清了 scratchpad 恢复快照，而停车时已持久化的 `assistant(tool_calls)` 请求在取消后没有结果闭合——后续 run 的模型看到 sanitize 合成的 "(tool result unavailable)" 占位，会把被用户**取消**的危险操作重新发起（实测：supervisor 退款停车→取消→问"259/7 等于几"，真实 GLM 重新发起同一退款并二次停车）。现在 `_cancel_parked` 与 deny 同款补 `tool_message("该操作已被用户取消…")`（经每会话锁，失败不影响终态化）。回归测试：取消后闭合消息在会话中、sanitize 无占位合成、新 run 不再请求同一审批。
 
-> 第三轮核对 21 项（高 5 / 中 7 / 低 9）+ 真实 API 回归补遗 2 项当日全部修复，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔），hash 回填至 todo.md「全库核对第三轮」节。修复后基线：**329 用例全绿**（299 + 回归 30）、ruff 全绿、vitest 43 用例 + eslint + build 全绿、覆盖率 **88.5%**（cli.py 0%→54.4%）；README/AGENTS 基线数字同步。真实 GLM（glm-5.3-flash）端到端回归通过：审批链路（stale id 409 无审计残留、退款恰好执行一次、审计恰好一条 ok）、缓存不落动作型回答、editor 只读 SQL（plan_execute 21 次 sql_query）、评测端点默认配置可用、PII 落库脱敏、流式中途取消、预算硬约束。
+> 第三轮核对 21 项（高 5 / 中 7 / 低 9）+ 真实 API 回归补遗 2 项当日全部修复，每项一笔提交（代码 + 回归测试 + 本 CHANGELOG 条目同笔），hash 见本节各条目末尾。修复后基线：**329 用例全绿**（299 + 回归 30）、ruff 全绿、vitest 43 用例 + eslint + build 全绿、覆盖率 **88.5%**（cli.py 0%→54.4%）；README/AGENTS 基线数字同步。真实 GLM（glm-5.3-flash）端到端回归通过：审批链路（stale id 409 无审计残留、退款恰好执行一次、审计恰好一条 ok）、缓存不落动作型回答、editor 只读 SQL（plan_execute 21 次 sql_query）、评测端点默认配置可用、PII 落库脱敏、流式中途取消、预算硬约束。
 
 - **run 归属校验改 fail-closed**（低-21）：`GET /runs/{id}`、`/runs/{id}/events`、cancel、approval 四端点均为 `if session and not can_access_session(...)`——会话查不到即**跳过属主检查**（fail-open）。DB 后端删会话级联删 run 使该窗口平时不可达（实测 404），但内存版 `SessionStore.delete_session` 只删会话不删 run：换用内存存储的部署（CLI/测试/嵌入场景）里"删会话后任意登录用户可读他人 run 全文（含待审批参数）"。现在会话缺失一律 404。回归测试：裸 SQL 删会话行绕过级联后，他人访问 run 详情/事件重放均 404 且不泄漏内容。
 - **懒创建 DemoLLM 工厂如实报 `demo-rules`**（低-19）：`_install_demo_models` 预填实例已如实改名（低-3/中-17），但 `router._factory` 仍 `DemoLLM(model=spec.model)`——当前预填覆盖全部 specs 时工厂不可达，热加载新增 spec 即复发"离线事件谎报 glm-4-flash"且无测试钉住。现在工厂与预填同口径。回归测试：直接调用工厂断言 `model == "demo-rules"`。
@@ -485,7 +485,7 @@
 - **已交付的 completed 终态不再被收尾窗口二次改写**（高-2）：`run.completed` 帧交付后的收尾窗口（记忆抽取/缓存写入/OTel）被取消或失败时，原实现经外层兜底把 run 翻成 cancelled、output 抹成 "(run cancelled)" 并在 completed 帧之后向订阅者补推 run.cancelled（实测：客户端已收到完整回答后点"停止"，终态被二次改写）。现在 `_finalize_success` 把交付后的收尾显式标记为 best-effort——取消/失败只记日志、completed 终态与已交付 output 保持不变；flush 中断（状态此刻已落库 completed）同样按已交付收场。顺带收口：审批恢复分支的 `_finalize_success` 原先裸调，收尾故障会让任务带异常终止、run 永久 running——与首轮路径同款兜底。语义边界：交付**前**的失败/取消仍按原契约终态化（第二轮中-10 的回归测试保持通过）。回归测试：completed 帧后取消→状态/输出/事件流均不变、无 run.cancelled 帧。
 - **停车 run 取消/失败后清理恢复快照**（高-1）：plan_execute/supervisor 把续跑快照写进会话 scratchpad，但取消（`_cancel_parked`）与失败终态（`_fail_run`、`_execute_resumed` 各分支）原先不清理——同会话下一个不相关问题会误入恢复分支，用旧计划/旧子代理转写劫持新任务（实测：取消停车后发"你好"仍续跑旧退款计划，恢复提示词还谎称"工具调用已获批准并执行完毕"）。现在所有终态化路径统一清 `plan_execute`/`supervisor` 快照（经每会话锁）；恢复路径再次停车时循环会先刷新快照，不受影响。回归测试：plan_execute 与 supervisor 两变体的"取消→新问题必须重新规划/重新决策"。
 
-#### 2026-11-30 全库核对批次·第二批（32 项当日全部修复，对应 todo.md「全库核对第二轮」节；基线 252→299 用例）
+#### 2026-11-30 全库核对批次·第二批（32 项当日全部修复；基线 252→299 用例）
 
 - **沙箱文件监狱两处高危收口**（高-1/高-2）：`unshare -r` 命名空间内 CAP_SYS_CHROOT 始终可用，chroot 监狱被经典 double-chroot 逃逸（实测逃逸后列宿主根、读仓库 `.env`）——监狱改 pivot_root：tmpfs 提升为命名空间根挂载、旧根立即卸载，向上爬在根挂载处被内核钉住（729c6f4）；venv/系统目录 bind 挂载无 `-o ro`，沙箱可写真实 venv 的 site-packages（实测写入宿主可见，`.pth` 即宿主持久化代码执行）——全部改只读绑定、失败跳过不回退可写（3629cc3）。
 - **审批与 run 生命周期**（高-3/中-9/中-10/高-5）：审批校验前置到原子认领之前、认领后准备失败回滚到 waiting_approval、approve 执行阶段失败终态化 failed——一次 stale `tool_call_id` 不再永久楔死 run（1a6b5ae）；deny 路径补写 tool_call 请求前去重，不再产生同 id 双请求+合成假工具结果（f980504）；`_finalize_success` 纳入异常/取消兜底，收尾故障把 run 终态化而非永久 running（f653194）；plan_execute/supervisor 审批恢复从停车点续跑——计划/进度/子代理转写随会话 scratchpad 持久化，不重新规划、不重复派发、已批准的退款不再二次请求审批（cf2b0da、4eb163a，fanout 路径被 `except Exception` 吞掉的审批停车一并上抛）。
@@ -509,7 +509,7 @@
 
 #### 2026-11-30 全库核对批次·第一批续（按提交时间正序）
 
-- 循环层三项修复真正落地（高-1：todo.md 原勾选引用的 e1544b5 并不包含 loops.py，属虚假勾选）：ReAct 的记忆/知识召回提升到循环外——每 run 一次替代每步重复检索，citations 不再逐步重复追加；memory/knowledge 裸 except 补 WARNING 日志（检索故障留痕，"严格引用"代理静默无知识作答可排查）；plan_execute 步骤提示词的 `"（无）"` 空进度兜底修复运算符优先级（原 f-string 前缀恒非空，兜底永不触发）。回归测试：召回次数、故障日志、空进度占位符三例。
+- 循环层三项修复真正落地（高-1：原勾选引用的 e1544b5 并不包含 loops.py，属虚假勾选）：ReAct 的记忆/知识召回提升到循环外——每 run 一次替代每步重复检索，citations 不再逐步重复追加；memory/knowledge 裸 except 补 WARNING 日志（检索故障留痕，"严格引用"代理静默无知识作答可排查）；plan_execute 步骤提示词的 `"（无）"` 空进度兜底修复运算符优先级（原 f-string 前缀恒非空，兜底永不触发）。回归测试：召回次数、故障日志、空进度占位符三例。
 - 混合检索的 BM25 词法腿接线（高-8）：KnowledgeService 构造 HybridRetriever 时从不传 `bm25`，检索的词法腿恒为空索引——"BM25+向量 RRF 融合"名存实亡、精确词（订单号/型号/错误码）无法命中、"异维块降级 BM25"实为彻底丢失。现在单库检索传每 KB 索引、跨库检索传全库合并视图（新增 `_ensure_all_index`，入库/删除同步维护）；顺带修复首次入库把新块 df 翻倍的双重 add。回归测试：异维块经词法腿召回、跨库合并视图、同标题替换与删除后的索引一致性。
 - 流式路径的成本计价补齐（高-6）：`Usage.from_openai` 只填 token 不填 cost，而生产路径走流式——`max_cost_per_run` 成本预算对真实 Provider 恒不触发、`run.usage.cost` 与评测 `total_cost_usd` 恒 0（离线 `ScriptedLLM` 自带计价，测试全绿掩盖了缺陷）。现在 provider 流式 usage 落地时即按定价快照计价（`openai_compat.stream`），Provider 不回报 usage 的估算兜底路径同样计价（`loops.call_model`）。测试加强：流式断言从"外部计算正确"收紧为"usage 自带 cost"，新增估算兜底计价用例。
 - run 终态原子持久化（高-5）：原实现先落状态、事件等记忆抽取/缓存写完再落——轮询客户端（examples/CLI demo）看到 completed 即退出并 `aclose()` 取消收尾任务，事件永久丢失（运行态库 50 个 run 中 5 个经审批的 completed run 无终结事件、9 个完全无事件）。`EventEmitter` 新增 `stage`/`flush`（`emit` 重构为二者组合），全部终态路径（成功/护栏拦截/缓存命中/失败/取消）改为 **stage → 状态与全部事件同一事务落库 → flush 通知订阅者**："轮询看到终态即事件完整"与"收到终态帧即状态可见"两个契约同时成立；停车窗口被取消的路径补发此前缺失的 `run.cancelled` 事件；审批恢复的失败路径补齐 OTel 导出。回归测试：终态落库必须携带 `run.completed`。
@@ -539,8 +539,8 @@
 - 控制台视觉改版：顶部 tab 布局改为左侧边栏（分组导航 + 线性图标 + 活动态灰底、底部版本号），深色单主题改为浅色默认 + `.dark` 类切换（顶栏月亮/太阳按钮，localStorage 持久化）；设计令牌整体迁移到 shadcn/oklch 语义（近黑主按钮、0.625rem 圆角、白色卡片 + 浅边框 + 极浅投影、彩色浅底状态徽章）；对话页改双卡片布局（会话列表卡 + 会话卡）；全部视图组件零改动——仅换 CSS 令牌与 App 骨架（视图颜色本就全走 CSS 变量）；经浏览器实测浅色/深色、对话/工具/评测三视图（含真实数据）。
 
 ### Docs
-- 全库核对缺点清单第二批（32 项，当日全部修复并附 hash）并入 todo.md 末尾「全库核对第二轮」节，独立清单文件移除；两批编号互相独立，CHANGELOG 中的「高/中/低-N」编号按所在批次指向 todo.md 对应节。
-- 全库核对缺点清单第一批（高 10 / 中 14 / 低 8，共 32 项，全部已修复并附提交 hash）并入 todo.md 末尾「全库核对」节；条目编号保持原样——CHANGELOG 历史条目中的「高/中/低-N」编号引用继续可追溯（c6ca9b9）。
+- 全库核对缺点清单第二批（32 项，当日全部修复并附 hash）并入 CHANGELOG 对应批次；两批编号互相独立，条目编号按所在批次区分。
+- 全库核对缺点清单第一批（高 10 / 中 14 / 低 8，共 32 项，全部已修复并附提交 hash）并入 CHANGELOG 对应批次；条目编号保持原样（c6ca9b9）。
 
 ## [0.2.0] - 2026-11-29
 
@@ -623,10 +623,10 @@
 
 ### Docs
 
-- todo.md 整合全库审计发现 29 条（P1 安全 11 / P2 质量 12 / P3 1 / 技术债 5，条目附 文件:行 证据并标【实测】/【读码】）（84804a4），修复后逐条回勾（fd8b466、ba40916）。
+- 全库审计发现 29 条（P1 安全 11 / P2 质量 12 / P3 1 / 技术债 5，条目附 文件:行 证据并标【实测】/【读码】）（84804a4），修复后逐条回勾（fd8b466、ba40916）。
 - README/AGENTS 与实现对齐：断线重放改为 `GET /runs/{id}/events?after_seq=N` 真实语义并删除 chat 不可达的 Last-Event-ID 分支；评测集如实为 JSON；追踪描述按实际（OTel run/tool span）；CLI 9 个子命令；demo 4 个场景；测试 12 文件 200+；PII 脱敏范围收窄；`make dev` 补齐全部 extras（05dbb8d）。
-- 外审②收尾：todo.md 增外审②区块 8 条（7 修 1 评估不改）、勾选修复后漏回勾的注释漂移条、发布完整性条残余收窄为仅 git tag；README 补 `MYAGENT_LLM__STREAM_IDLE_TIMEOUT`/`MYAGENT_OPS_PUBLIC` 配置速查、运维端点认证与资产随包分发说明，测试基线更新为 216 + 控制台 11；AGENTS 增 `web-test`/`web-lint` 命令与基线同步（12aa7e4）。
-- 真实模型回归：配置真实 GLM（glm-5.3-flash）后全链路实测——直连 chat/流式、SSE 真流式（毫秒级逐帧）、工具调用、审批停车（approval.required 实时帧）→ 同流批准恢复、业务守卫（金额不符拒退）、fastembed 检索、评测真实回归（smoke 3/3，customer_service 3/4，唯一失败项为 judge 对幻觉风险的合理严格判定）；LLM judge 校准完成（4/4 出分带理由，阈值联动正常），两个 judge 缺陷见上方 Fixed；todo.md 两项"需真实 API Key"条目闭环（12aa7e4 后续批次）。
+- 外审②收尾：外审②区块 8 条（7 修 1 评估不改）、勾选修复后漏回勾的注释漂移条、发布完整性条残余收窄为仅 git tag；README 补 `MYAGENT_LLM__STREAM_IDLE_TIMEOUT`/`MYAGENT_OPS_PUBLIC` 配置速查、运维端点认证与资产随包分发说明，测试基线更新为 216 + 控制台 11；AGENTS 增 `web-test`/`web-lint` 命令与基线同步（12aa7e4）。
+- 真实模型回归：配置真实 GLM（glm-5.3-flash）后全链路实测——直连 chat/流式、SSE 真流式（毫秒级逐帧）、工具调用、审批停车（approval.required 实时帧）→ 同流批准恢复、业务守卫（金额不符拒退）、fastembed 检索、评测真实回归（smoke 3/3，customer_service 3/4，唯一失败项为 judge 对幻觉风险的合理严格判定）；LLM judge 校准完成（4/4 出分带理由，阈值联动正常），两个 judge 缺陷见上方 Fixed；"需真实 API Key"事项闭环（12aa7e4 后续批次）。
 
 ## [0.1.0] - 2026-11-29
 

@@ -17,7 +17,7 @@ export function ToolsView({ tools, agents }: { tools: ToolInfo[]; agents: AgentI
   const [values, setValues] = useState<Record<string, string>>({});
   const [result, setResult] = useState("");
   const [error, setError] = useState("");
-  // schema 驱动的字段（面试点 #6）：有 JSON Schema 用动态表单，否则退回 textarea
+  // schema 驱动的字段：有 JSON Schema 用动态表单，否则退回 textarea
   const fields = schemaToFields(selected?.parameters);
   const useForm = fields.length > 0;
 

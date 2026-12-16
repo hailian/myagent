@@ -1,4 +1,4 @@
-# MyAgent Helm Chart values——一套配置适配 SaaS 与私有化（面试缺口 #15）。
+# MyAgent Helm Chart values——一套配置适配 SaaS 与私有化。
 # 全部环境变量走 MYAGENT_*（12-factor），Helm values 直接映射 Deployment env。
 
 # 基础配置

@@ -54,10 +54,10 @@ class ChatParams(BaseModel):
     tool_choice: str | dict[str, Any] | None = None
     response_format: dict[str, Any] | None = None
     extra_body: dict[str, Any] = Field(default_factory=dict)
-    # 前缀缓存（面试缺口 #13）：True 时给系统提示/工具定义加 cache_control 断点
+    # 前缀缓存：True 时给系统提示/工具定义加 cache_control 断点
     # （Anthropic 风格）——同前缀的重复调用命中 KV 缓存降本。None = 跟随模型级默认。
     prompt_cache: bool | None = None
-    # 随机种子（面试缺口 #19）：固定 seed 后同输入同参数可复现（#17 输入快照 +
+    # 随机种子：固定 seed 后同输入同参数可复现（#17 输入快照 +
     # seed = 完整复现条件）。None = 端点默认随机。
     seed: int | None = None
 
@@ -86,7 +86,7 @@ class LLMResponse(BaseModel):
     provider: str | None = None
     latency_ms: float = 0.0
     ttft_ms: float | None = None
-    # 批量推理（面试缺口 #14）：chat_batch 中的失败请求以此承载——
+    # 批量推理：chat_batch 中的失败请求以此承载——
     # 正常 chat 路径恒为 None（pydantic 不能直接存异常对象，存 str）
     error: str | None = None
 
@@ -350,7 +350,7 @@ class BaseLLM(ABC):
         return response
 
     async def chat_batch(self, requests: list[tuple[list[Message], ChatParams | None]]) -> list[LLMResponse]:
-        """批量推理（面试缺口 #14）：并发执行多个独立 chat 请求。
+        """批量推理：并发执行多个独立 chat 请求。
 
         用 asyncio.gather 并发——多个独立调用（评测多用例、supervisor fanout
         子代理）共享同一 HTTP 连接池，降低单位请求延迟与连接开销。各请求

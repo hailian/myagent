@@ -1,6 +1,6 @@
 # AGENTS.md — AI 编码代理工作指南
 
-面向在此仓库工作的 AI 编码代理。读完本页即可安全地修改代码；更完整的功能描述见 [README.md](README.md)，进行中的工作见 [todo.md](todo.md)。
+面向在此仓库工作的 AI 编码代理。读完本页即可安全地修改代码；更完整的功能描述见 [README.md](README.md)，变更历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 项目是什么
 
@@ -78,7 +78,7 @@ data/                    # 运行时状态（数据库/模型权重/上传文件
 ## 完成事项与提交
 
 - 提交信息：`feat|fix|docs|style: 中文摘要`，按模块拆分提交（一次提交一个关注点）。
-- 完成 todo.md 条目时：勾选 `[x]` 并附一行 `—— 已完成：<做法要点>（<短 hash>）`；若属于新能力，同步 README「功能地图」。
+- 新增能力时同步 README「功能地图」与 CHANGELOG `[Unreleased]`（条目附提交 hash，按模块归类）。
 - 不主动 push；不添加 AI 署名脚注；`data/`、`web/dist/`、`.venv/` 不入库。
 
 ## 已知坑

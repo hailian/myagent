@@ -33,7 +33,7 @@ class ChatRequest(BaseModel):
 
 
 class WorkflowStepRequest(BaseModel):
-    """编排画布上的一个步骤：depends_on 列出必须先完成的步骤 id（面试缺口 #12）。"""
+    """编排画布上的一个步骤：depends_on 列出必须先完成的步骤 id。"""
 
     id: int = Field(gt=0)
     title: str = Field(min_length=1, max_length=200)
@@ -339,7 +339,7 @@ async def chat(body: ChatRequest, state: StateDep, principal: PrincipalDep):
 
 @chat_router.post("/workflows/run")
 async def run_workflow(body: WorkflowRunRequest, state: StateDep, principal: PrincipalDep):
-    """执行用户在编排画布上画好的 DAG 计划（面试缺口 #12）。
+    """执行用户在编排画布上画好的 DAG 计划。
 
     与 /chat 的差别：计划由请求体显式给出，不调用规划 LLM；经 runner 注入
     scratchpad 后复用 PlanExecuteLoop 的 depends_on 波次调度（同层并行、
@@ -465,7 +465,7 @@ async def cancel_run(run_id: str, state: StateDep, principal: PrincipalDep):
 
 @runs_router.post("/runs/{run_id}/resume")
 async def resume_run(run_id: str, state: StateDep, principal: PrincipalDep):
-    """崩溃/中断续跑（list.md 面试缺口 #5）：failed run 从持久化检查点（会话消息
+    """崩溃/中断续跑：failed run 从持久化检查点（会话消息
     + run_events + run.usage）重建循环状态继续执行，不重头再来。"""
     run = await state.runner.get_run(run_id)
     if run is None:

@@ -1,4 +1,4 @@
-"""知识库级 ACL（list.md 面试缺口 #8）：属主 + 授权名单（租户隔离之上的收窄）。
+"""知识库级 ACL：属主 + 授权名单（租户隔离之上的收窄）。
 
 判定口径（security.permissions.kb_acl_allows）：admin 恒可见 → 属主可见 →
 授权名单命中 → owner=None（未启用 ACL 的 KB）回退租户共享。零配置兼容：

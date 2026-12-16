@@ -1,4 +1,4 @@
-"""第六轮全库核对回归测试（条目编号对应 list.md「第六轮」，2026-12-01）。
+"""第六轮全库核对回归测试（第六轮全库核对，2026-12-01）。
 
 每条对应第六轮清单一个编号；复现口径与该轮审查脚本一致（/tmp/audit6/），全部离线。
 """
@@ -327,7 +327,7 @@ async def test_replace_existing_keeps_old_document_when_embed_fails(tmp_path):
     docs = await svc.list_documents("default")
     assert len(docs) == 1 and docs[0].id == old.id, "嵌入失败不得删除旧文档"
 
-    # 成功路径仍是"同标题替换"语义（面试点 #9 增量同步：文档行原地更新、chunk id
+    # 成功路径仍是"同标题替换"语义（增量同步：文档行原地更新、chunk id
     # 稳定——未变段落复用旧向量；嵌入失败时旧文档原样保留的保证不变）
     svc.embedder = FakeEmbedder()
     new = await svc.ingest_text("保修政策：整机保修 36 个月。", title="保修政策", kb="default")

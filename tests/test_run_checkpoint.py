@@ -1,4 +1,4 @@
-"""任意点 Checkpoint 续跑（list.md 面试缺口 #5）：failed run 从持久化检查点续跑。"""
+"""任意点 Checkpoint 续跑：failed run 从持久化检查点续跑。"""
 
 from __future__ import annotations
 

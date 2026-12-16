@@ -1,4 +1,4 @@
-"""前缀缓存主动标记（list.md 面试缺口 #13）：系统前缀加 cache_control 断点。
+"""前缀缓存主动标记：系统前缀加 cache_control 断点。
 
 OpenAICompatLLM._request_kwargs 在 prompt_cache 开启时给最后一条系统消息
 加 cache_control={"type": "ephemeral"}——系统提示/工具定义是每轮最稳定的

@@ -53,7 +53,7 @@ describe("restoreCitationTokens", () => {
 });
 
 /**
- * 原文 spans 高亮（面试缺口 #11）：highlightSegments / renderHighlightedSnippet
+ * 原文 spans 高亮：highlightSegments / renderHighlightedSnippet
  * 纯函数——后端 provenance 回填的原文区间在来源条目里高亮展示。
  */
 describe("highlightSegments", () => {

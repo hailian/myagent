@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# 离线交付包（list.md 面试缺口 #16）：docker save 镜像 + 预下载模型权重 +
+# 离线交付包：docker save 镜像 + 预下载模型权重 +
 # compose 打包成 tar——客户环境（无外网/GPU 驱动老旧/存储选型奇怪）一键交付。
 #
 # 用法（有网机器上执行）：
@@ -51,7 +51,7 @@ for target in "${WEIGHTS[@]}"; do
     cp -r "$target"/. "$STAGE/data/models/$name/"
     echo "  ✓ $name（$(du -sh "$target" | cut -f1)）"
   else
-    echo "  · $name 未预置——客户环境启用对应功能时按 README 指引下载（ hf-mirror.com）"
+    echo "  · $name 未预置——客户环境启用对应功能时按 README 指引下载（hf-mirror.com）"
     mkdir -p "$STAGE/data/models/$name"
     printf '该功能权重未随包预置。启用时在联网机器执行：\n  myagent kb-reembed / pip install -e ".[ocr]"\n权重落 data/models/%s/ 后重打包。\n' "$name" > "$STAGE/data/models/$name/README.txt"
   fi

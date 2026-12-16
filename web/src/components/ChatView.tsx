@@ -632,7 +632,7 @@ function MessageBubble(props: {
       )}
       {c.page ? ` · 第 ${c.page} 页` : ""}
       {c.source && c.kind !== "web" ? ` (${c.source})` : ""}
-      {/* 原文高亮（面试缺口 #11）：spans 命中时展示被支撑结论的原文区间 */}
+      {/* 原文高亮：spans 命中时展示被支撑结论的原文区间 */}
       {c.spans && c.spans.length > 0 && c.snippet ? (
         <details className="cite-snippet">
           <summary>原文依据</summary>

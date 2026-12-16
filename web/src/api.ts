@@ -77,7 +77,7 @@ export interface Citation {
 export interface ToolInfo {
   name: string;
   description: string;
-  parameters?: Record<string, unknown>; // JSON Schema（面试点 #6：后端已返回，前端动态表单消费）
+  parameters?: Record<string, unknown>; // JSON Schema（后端已返回，前端动态表单消费）
   risk_level: string;
   source: string;
   requires_approval: boolean;
@@ -455,7 +455,7 @@ export async function streamChat(
 }
 
 /**
- * 执行编排画布画好的 DAG 计划（面试缺口 #12）：POST /api/v1/workflows/run。
+ * 执行编排画布画好的 DAG 计划：POST /api/v1/workflows/run。
  * 计划由请求体显式给出（服务端不调规划 LLM），SSE 帧形态与 /chat 完全一致，
  * 断线续播语义同款。
  */

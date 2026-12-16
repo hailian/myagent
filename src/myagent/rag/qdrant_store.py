@@ -313,7 +313,7 @@ class QdrantVectorStore:
         )
 
     def get_chunks(self, document_id: str, *, scope: KbScope | None = None) -> list[StoredChunk]:
-        """按文档取全部 chunk（增量同步的 diff 基线，面试点 #9）。"""
+        """按文档取全部 chunk（增量同步的 diff 基线，）。"""
         from qdrant_client.models import FieldCondition, Filter, MatchValue
 
         if not self._chunks_collection_ready():

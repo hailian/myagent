@@ -74,7 +74,7 @@ class StoredChunk:
     heading: str = ""
     index: int = 0
     tenant: str = ""  # 与文档同租户（检索层行过滤的键）
-    content_hash: str = ""  # 段落内容哈希——增量同步的版本指纹（面试点 #9）
+    content_hash: str = ""  # 段落内容哈希——增量同步的版本指纹
 
 
 class VectorStore:
@@ -116,7 +116,7 @@ class VectorStore:
         )
         # 旧库升级（knowledge.db 是裸 sqlite3，没有主库的轻量列迁移）：缺租户列
         # 以 ADD COLUMN 补齐——旧行 tenant='' 即默认租户，零配置升级后可见性不变。
-        # content_hash 同款迁移（面试点 #9 增量同步）：旧行空串表示无版本指纹，
+        # content_hash 同款迁移（增量同步）：旧行空串表示无版本指纹，
         # 下次同标题更新时按内容哈希 diff（旧行为全量重建，语义上保守安全）。
         for table in ("documents", "chunks"):
             columns = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
@@ -165,7 +165,7 @@ class VectorStore:
         return self._doc_from_row(row) if row else None
 
     def get_chunks(self, document_id: str, *, scope: KbScope | None = None) -> list[StoredChunk]:
-        """按文档取全部 chunk（增量同步的 diff 基线，面试点 #9）。"""
+        """按文档取全部 chunk（增量同步的 diff 基线，）。"""
         tenant_sql, tenant_params = _tenant_clause(scope)
         suffix = f" AND {tenant_sql}" if tenant_sql else ""
         rows = self._conn.execute(

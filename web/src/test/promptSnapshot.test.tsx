@@ -1,5 +1,5 @@
 /**
- * 单步 Prompt 调试视图（面试缺口 #10）：RunsView 的 llm.request 事件渲染
+ * 单步 Prompt 调试视图：RunsView 的 llm.request 事件渲染
  * 发送给模型的完整消息快照（系统提示/历史/召回）。fetch 全部打桩，无网络。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";

@@ -1,4 +1,4 @@
-"""llm.request 输入快照（list.md 面试缺口 #17）：最终 Prompt 快照事件化。"""
+"""llm.request 输入快照：最终 Prompt 快照事件化。"""
 
 from __future__ import annotations
 

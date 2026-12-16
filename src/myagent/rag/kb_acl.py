@@ -1,4 +1,4 @@
-"""知识库级 ACL 存储（list.md 面试缺口 #8）：属主 + 授权名单。
+"""知识库级 ACL 存储：属主 + 授权名单。
 
 独立于向量库（SQLite/Qdrant 双后端共用同一份元数据）：按 (tenant, kb) 存
 owner（首次入库者，幂等）与 granted（按 subject 的逗号分隔名单）。判定走

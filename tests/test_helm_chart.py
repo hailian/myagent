@@ -1,4 +1,4 @@
-"""Helm chart 结构验证（list.md 面试缺口 #15）：Chart.yaml/values/模板完整性。
+"""Helm chart 结构验证：Chart.yaml/values/模板完整性。
 
 helm CLI 在本机不可用时用结构断言代替渲染验证：Chart.yaml 合法且版本匹配，
 values.yaml 合法且包含必需键（env 透传、persistence、probes），所有模板文件

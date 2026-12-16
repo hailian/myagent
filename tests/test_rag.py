@@ -1008,7 +1008,7 @@ async def test_permissions_gate_ingest_and_search(kb: KnowledgeService, tmp_path
 
 async def test_ingest_same_title_replaces_existing(kb: KnowledgeService):
     """同 kb+title 二次入库视为更新（去重）：文档行原地更新、chunk 段落级 diff——
-    未变段落复用旧向量，被删段落 prune，检索只命中新内容（面试点 #9 增量同步）。"""
+    未变段落复用旧向量，被删段落 prune，检索只命中新内容（增量同步）。"""
     first = await kb.ingest_text("旧版本内容：一年保修", title="产品手册", kb="docs")
     assert (await kb.stats("docs"))["documents"] == 1
     second = await kb.ingest_text("新版本内容：两年保修", title="产品手册", kb="docs")
@@ -1628,7 +1628,7 @@ async def test_candidate_pool_decouples_from_top_k(tmp_path: Path, embedder: Fak
 
 
 async def test_incremental_sync_reuses_vectors_for_unchanged_chunks(kb: KnowledgeService):
-    """面试点 #9：同标题更新只对变化段落重新嵌入——未变段落复用旧向量。
+    """同标题更新只对变化段落重新嵌入——未变段落复用旧向量。
     5 段中只改 1 段：嵌入调用从 5 次降到 1 次（calls 计的是 embed 批量调用数）。"""
 
     embedder = kb.embedder

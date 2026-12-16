@@ -1,4 +1,4 @@
-"""chat 批量推理聚合（list.md 面试缺口 #14）：chat_batch 并发执行多请求。
+"""chat 批量推理聚合：chat_batch 并发执行多请求。
 
 BaseLLM.chat_batch 用 asyncio.gather 并发——多个独立调用（评测多用例、
 supervisor fanout）共享连接池降低单位延迟。各请求独立成败（return_exceptions

@@ -162,7 +162,7 @@ function EventRow({ event }: { event: RunEvent }) {
   if (!interesting.has(event.type) && !TERMINAL.has(event.type)) return null;
   let payload = "";
   if (event.type === "llm.request") {
-    // 单步 Prompt 调试视图（面试缺口 #10/#17）：展示发送给模型的完整消息快照
+    // 单步 Prompt 调试视图（/#17）：展示发送给模型的完整消息快照
     const messages = (event.data.messages as { role: string; content: string }[] | undefined) ?? [];
     const parts = messages.map((m) => `[${m.role}] ${String(m.content).slice(0, 240)}`);
     payload = `${event.data.model ?? "?"} · ${messages.length} 条消息 · 工具 ${event.data.tools_count ?? 0} 个

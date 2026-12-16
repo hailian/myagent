@@ -201,7 +201,7 @@ class RetrievalSettings(BaseModel):
     min_score: float = Field(default=0.0, ge=0)
     # 查询改写（自动召回多通道检索）：默认全关，见 RewriteSettings
     rewrite: RewriteSettings = Field(default_factory=RewriteSettings)
-    # 知识库级 ACL（面试点 #8）：首次入库者成为属主 + 授权名单（租户隔离之上
+    # 知识库级 ACL：首次入库者成为属主 + 授权名单（租户隔离之上
     # 的收窄，fail-closed——不可见 KB 不进合并检索视图）。False = 租户共享语义
     # （零配置行为不变）。
     acl_enabled: bool = False
@@ -301,7 +301,7 @@ class ToolsSettings(BaseModel):
     # 全局禁用名单（含 MCP 后续注册的工具）：注册期跳过 + 调用期拒绝；
     # MYAGENT_TOOLS__ENABLED/DISABLED 里对不上任何内置工具的名字启动时告警
     disabled: list[str] = Field(default_factory=list)
-    # 工具调用幂等重放窗口（list.md 面试缺口 #7）：窗口内同工具同参数（或调用
+    # 工具调用幂等重放窗口：窗口内同工具同参数（或调用
     # 显式传幂等键）调用直接回放上次成功结果——弱模型重复调用不再产生第二次写
     # 操作副作用；0 关闭。仅回放成功结果，失败可自纠错重试不受影响。
     idempotent_replay_window_s: float = 60.0
@@ -422,7 +422,7 @@ class ObservabilitySettings(BaseModel):
     metrics_enabled: bool = True
     service_name: str = "myagent"
     otlp_endpoint: str | None = None  # enables the OpenTelemetry bridge
-    # 输入快照（list.md 面试缺口 #17）：每次模型调用把最终拼装的消息快照发
+    # 输入快照：每次模型调用把最终拼装的消息快照发
     # llm.request 事件（SSE/落库/评测三处共用）——线上答非所问时拿快照 +
     # 相同 temperature/seed 即可离线复现。事件含用户消息文本，落库按 message.*
     # 同口径 PII 脱敏；关掉则零开销（流式 delta 事件不受影响）。

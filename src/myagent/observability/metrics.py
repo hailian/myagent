@@ -74,7 +74,7 @@ class Metrics:
             self._histograms[key] = histogram
         histogram.observe(value)
 
-    # ─────────────────── 一等指标（面试缺口 #19） ───────────────────
+    # ─────────────────── 一等指标 ───────────────────
     # 从事件级数据聚合出可直接告警的运营指标：工具调用失败率、RAG 引用命中率。
     # 计数走既有 incr（tool_calls_total / kb_citations_total），本模块提供
     # 比率聚合——避免消费方各自算口径。
@@ -152,7 +152,7 @@ class Metrics:
             lines.append(f"{base}_bucket{_labels(labels, {'le': '+Inf'})} {histogram.count}")
             lines.append(f"{base}_sum{_labels(labels)} {histogram.sum_value}")
             lines.append(f"{base}_count{_labels(labels)} {histogram.count}")
-        # 一等比率指标（面试缺口 #19）：从计数器聚合出可直接告警的比率——此前
+        # 一等比率指标：从计数器聚合出可直接告警的比率——此前
         # tool_failure_rate/citation_hit_rate 只有 Python 方法、render 不导出，
         # Prometheus 抓不到、告警规则永远不触发。分母为 0 时 rate 返回 0（空转不告警）。
         lines.append(f"{_metric(self.namespace, 'tool_failure_rate')} {self.tool_failure_rate()}")

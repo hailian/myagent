@@ -40,7 +40,7 @@ def build_tool_registry(settings: Settings, metrics: Any | None = None) -> ToolR
         approval_policy=settings.agent.approval_policy,
         metrics=metrics,
         disabled=disabled,
-        # 工具调用幂等重放窗口（list.md 面试缺口 #7）：MYAGENT_TOOLS__IDEMPOTENT_REPLAY_WINDOW_S
+        # 工具调用幂等重放窗口：MYAGENT_TOOLS__IDEMPOTENT_REPLAY_WINDOW_S
         idempotent_replay_window_s=getattr(settings.tools, "idempotent_replay_window_s", 60.0),
     )
     web_search = builtin.web_search_tool(_search_backend(settings))

@@ -1,5 +1,5 @@
 /**
- * JSON Schema 表单生成（面试缺口 #6）：schemaToFields / formValuesToArgs /
+ * JSON Schema 表单生成：schemaToFields / formValuesToArgs /
  * initialFormValues 纯函数行为。fetch 打桩无网络（组件级测试见 toolsViewForm）。
  */
 import { describe, expect, it } from "vitest";

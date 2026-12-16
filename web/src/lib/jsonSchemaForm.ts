@@ -1,5 +1,5 @@
 /**
- * JSON Schema → 表单生成（面试缺口 #6）：工具调试面板的动态表单。
+ * JSON Schema → 表单生成：工具调试面板的动态表单。
  *
  * core 层把 FunctionTool 的 Pydantic 模型转成 JSON Schema 放进 tools 字段，
  * 后端 describe() 已随 GET /api/v1/tools 返回前端。本模块消费该 schema：

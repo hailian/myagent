@@ -1,5 +1,5 @@
 /**
- * WorkflowView 组件级回归（面试缺口 #12）：编排画布交互与显式计划执行。
+ * WorkflowView 组件级回归：编排画布交互与显式计划执行。
  * fetch 全部打桩（jsdom + ReadableStream 推 SSE 帧），无网络。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";

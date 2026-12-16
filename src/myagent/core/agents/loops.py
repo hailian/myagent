@@ -175,7 +175,7 @@ class BaseLoop:
             merged = merged.merge(ChatParams(tools=tool_schemas, tool_choice="auto"))
         await self.events.emit(EventType.AGENT_STARTED, {"model": model}, agent=agent_name or self.spec.name)
         if self._prompt_snapshot_enabled():
-            # 输入快照（list.md 面试缺口 #17）：最终拼装的消息（含系统提示、历史、
+            # 输入快照：最终拼装的消息（含系统提示、历史、
             # 检索召回）整包快照发 llm.request 事件——评测/复现/调试三处共用同一份
             # 快照（黄金法则 4：事件协议是唯一出口）。落库按 message.* 同口径 PII 脱敏。
             await self.events.emit(
@@ -320,7 +320,7 @@ class BaseLoop:
         return result, (time.monotonic() - started) * 1000
 
     def _prompt_snapshot_enabled(self) -> bool:
-        """输入快照开关（list.md 面试缺口 #17）：MYAGENT_OBSERVABILITY__PROMPT_SNAPSHOT。
+        """输入快照开关：MYAGENT_OBSERVABILITY__PROMPT_SNAPSHOT。
 
         getattr 鸭子读取（AGENTS 约定）——core 层不硬依赖 Settings 字段。
         """
@@ -529,7 +529,7 @@ TOOL_RULES = (
 
 
 def normalize_explicit_plan(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """校验并规范化用户在编排界面提交的显式 DAG 计划（面试缺口 #12）。
+    """校验并规范化用户在编排界面提交的显式 DAG 计划。
 
     与弱模型产出的 :meth:`PlanExecuteLoop._parse_plan` 不同：这里是用户输入，
     必须严格——重复 id、自依赖、引用不存在步骤、依赖环一律 422 而不是静默
@@ -622,7 +622,7 @@ class PlanExecuteLoop(BaseLoop):
         # 恢复时从停车点续跑——原实现恢复即整体重跑：重新规划、已完成步骤重复执行、
         # 已批准的退款以新 call id 再次要求审批（二次停车）。
         saved = state.scratchpad.get("plan_execute") if isinstance(state.scratchpad, dict) else None
-        # 显式编排（面试缺口 #12）：runner 预置的用户 DAG 也是快照形态，但不是
+        # 显式编排：runner 预置的用户 DAG 也是快照形态，但不是
         # 审批恢复——不能走 resumed 分支的"之前的工具调用已获批准并执行完毕"
         # 话术（用户画的无依赖步骤会被误导成恢复现场）。
         explicit = isinstance(saved, dict) and bool(saved.get("explicit"))
@@ -653,7 +653,7 @@ class PlanExecuteLoop(BaseLoop):
             await self.events.emit(EventType.PLAN_CREATED, {"goal": truncate_text(goal, 200), "steps": plan})
             replanned = False
             index = 0
-        # DAG 分支（面试点 #1）：计划声明 depends_on 时走波次调度（同层并行、
+        # DAG 分支：计划声明 depends_on 时走波次调度（同层并行、
         # 依赖满足才执行、依赖失败级联跳过）；未声明依赖的计划保持原顺序路径，
         # 行为与旧实现逐字节一致。
         if any(step.get("depends_on") for step in plan):
@@ -753,7 +753,7 @@ class PlanExecuteLoop(BaseLoop):
         subject: str,
         handoffs: list[dict[str, Any]],
     ) -> LoopResult:
-        """DAG 波次调度（面试缺口 #1）：依赖声明的计划按拓扑层执行。
+        """DAG 波次调度：依赖声明的计划按拓扑层执行。
 
         与顺序路径的差别：同层无依赖的步骤并发执行（asyncio.gather，审批停车
         语义不变——任一步停车即取消兄弟并上抛 ApprovalRequired）；层内全部
@@ -986,7 +986,7 @@ class PlanExecuteLoop(BaseLoop):
                     "depends_on": step.get("depends_on") or [],
                 }
             )
-        # 依赖声明（面试点 #1 DAG 编排）：只保留指向计划内步骤的依赖（弱模型引用
+        # 依赖声明（DAG 编排）：只保留指向计划内步骤的依赖（弱模型引用
         # 了不存在的 id 时丢弃该依赖而不是让整个计划非法）
         valid_ids = {s["id"] for s in parsed}
         for step in parsed:
@@ -1143,7 +1143,7 @@ class SupervisorLoop(BaseLoop):
         if not subagents:
             raise ValueError("supervisor mode needs at least one sub-agent")
         self.subagents = subagents
-        # 调度上限可配置（面试点 #3）：agents.yaml max_handoffs/max_parallel 覆盖
+        # 调度上限可配置：agents.yaml max_handoffs/max_parallel 覆盖
         # 平台默认（3 轮 handoff / 4 并发）——防"聊天爆炸"的两个硬边界随部署可调
         self.max_handoffs = spec.max_handoffs if spec.max_handoffs is not None else 3
         self.max_parallel = spec.max_parallel if spec.max_parallel is not None else 4
@@ -1156,7 +1156,7 @@ class SupervisorLoop(BaseLoop):
         reports: list[dict[str, Any]] = []
         handoffs: list[dict[str, Any]] = []
         start_round = 0
-        # run 级共享黑板（面试点 #4）：挂在 scratchpad["blackboard"]——随会话持久化、
+        # run 级共享黑板：挂在 scratchpad["blackboard"]——随会话持久化、
         # 工具层经 ctx.scratchpad 共享（参考：_tool_context 传的就是 session.scratchpad
         # 活引用），supervisor 汇总写入、子代理可读（协作式任务里互见进展，不靠
         # 转交指令搬运上下文）。
@@ -1220,7 +1220,7 @@ class SupervisorLoop(BaseLoop):
                 )
                 reports.extend(batch_reports)
                 handoffs.extend(batch_handoffs)
-                # 黑板同步（面试点 #4）：fanout 报告即写即见——同层并发的兄弟
+                # 黑板同步：fanout 报告即写即见——同层并发的兄弟
                 # 子代理（工具层经共享 ctx.scratchpad）立即可见彼此进展
                 for report in batch_reports:
                     if isinstance(report, dict) and report.get("agent"):
@@ -1257,7 +1257,7 @@ class SupervisorLoop(BaseLoop):
                 )
                 raise
             reports.append({"agent": name, "report": sub_result.final.content, "citations": sub_result.citations})
-            # 黑板同步（面试点 #4）：顺序 handoff 的报告同样入黑板
+            # 黑板同步：顺序 handoff 的报告同样入黑板
             board[name] = truncate_text(sub_result.final.content, 400)
             state.rolling_summary = sub_state.rolling_summary or state.rolling_summary
             self._save_supervisor_state(state, reports=reports, handoffs=handoffs, inflight=None, next_round=round_no + 1)
@@ -1476,7 +1476,7 @@ class SupervisorLoop(BaseLoop):
         return out
 
     async def _decide(self, goal: str, reports: list[dict[str, Any]], budget: LoopBudget) -> dict[str, Any]:
-        # 职责边界声明（面试点 #3）：roster 展示每个子代理的边界——description
+        # 职责边界声明：roster 展示每个子代理的边界——description
         # （职责）+ tools（允许清单，None = 全部可见工具）——主管按边界派发，
         # 不把请求转给职责外的专家（防聊天爆炸的第一道闸：边界清晰才不重复转交）
         roster = "\n".join(
@@ -1554,7 +1554,7 @@ class SupervisorLoop(BaseLoop):
         digest = "\n\n".join(f"【{r['agent']}】{r['report']}" for r in reports)
         from ..grounding import KEEP_INDEX_RULE
 
-        # 冲突仲裁（面试点 #2）：多个专家报告结论冲突时——先显式指出差异
+        # 冲突仲裁：多个专家报告结论冲突时——先显式指出差异
         # （"资料 A 说…资料 B 说…"），再按来源权威性裁决；无法裁决时如实告知
         # 分歧给用户选择，而不是静默选边或把矛盾揉成一句含糊话。
         many_reports = len(reports) > 1

@@ -1,4 +1,4 @@
-"""seed 随机种子 + 一等指标（list.md 面试缺口 #19）。"""
+"""seed 随机种子 + 一等指标。"""
 
 from __future__ import annotations
 

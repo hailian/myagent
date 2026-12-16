@@ -1,4 +1,4 @@
-"""OTel LLM 子 span（list.md 面试缺口 #18）：llm.request ↔ message.completed
+"""OTel LLM 子 span：llm.request ↔ message.completed
 配对导出 llm.chat.* span（含 model 与 token 属性）。"""
 
 from __future__ import annotations

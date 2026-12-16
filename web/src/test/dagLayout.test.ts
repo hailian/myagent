@@ -1,5 +1,5 @@
 /**
- * dagLayout 纯函数（面试缺口 #12）：图校验、分层布局、连线几何。
+ * dagLayout 纯函数：图校验、分层布局、连线几何。
  */
 import { describe, expect, it } from "vitest";
 

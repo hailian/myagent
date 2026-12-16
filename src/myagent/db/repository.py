@@ -209,7 +209,7 @@ class DatabaseStore(SessionStore):
                 if event.type in (EventType.TOOL_CALL.value, EventType.APPROVAL_REQUIRED.value):
                     data = _redact_pii_in(redact_mapping(data))
                 elif event.type == EventType.LLM_REQUEST.value:
-                    # 输入快照（list.md 面试缺口 #17）：llm.request 载荷含用户消息全文，
+                    # 输入快照：llm.request 载荷含用户消息全文，
                     # 与 message.* 同口径递归脱敏——手机号/卡号等 PII 不落 run_events。
                     data = _redact_pii_in(dict(data))
                     for field in ("messages",):

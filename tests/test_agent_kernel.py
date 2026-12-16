@@ -780,14 +780,14 @@ async def test_plan_parse_rejects_garbage(settings):
 
     assert PlanExecuteLoop._parse_plan("不是 JSON") == []
     assert PlanExecuteLoop._parse_plan(json.dumps({"steps": []})) == []
-    # depends_on 键默认存在（面试点 #1：空列表 = 无依赖声明，走原顺序路径）
+    # depends_on 键默认存在（空列表 = 无依赖声明，走原顺序路径）
     assert PlanExecuteLoop._parse_plan(json.dumps({"steps": ["只查数"]})) == [
         {"id": 1, "title": "只查数", "detail": "", "depends_on": []}
     ]
 
 
 async def test_plan_parse_accepts_depends_on_declaration(settings):
-    """面试点 #1：计划声明 depends_on 时解析保留依赖（非法引用被过滤而非整计划失败）。"""
+    """计划声明 depends_on 时解析保留依赖（非法引用被过滤而非整计划失败）。"""
     from myagent.core.agents.loops import PlanExecuteLoop
 
     plan = PlanExecuteLoop._parse_plan(
@@ -1313,7 +1313,7 @@ async def test_assembled_rewrite_failure_is_not_annotated_as_unavailable(setting
 
 
 async def test_plan_execute_dag_skips_steps_after_dependency_failure(settings):
-    """面试点 #1 DAG 编排：依赖声明的计划走波次调度——上游步骤失败时，
+    """DAG 编排：依赖声明的计划走波次调度——上游步骤失败时，
     依赖它的下游标 skipped（fail-fast 级联，不烧预算重跑），无依赖的兄弟照常完成。"""
     dag_plan = json.dumps(
         {
@@ -1345,7 +1345,7 @@ async def test_plan_execute_dag_skips_steps_after_dependency_failure(settings):
 
 
 async def test_plan_execute_dag_skips_transitive_downstream(settings):
-    """面试点 #1 DAG 级联：A 失败 → B 跳过 → C(依赖 B) 也必须跳过。
+    """DAG 级联：A 失败 → B 跳过 → C(依赖 B) 也必须跳过。
     回归：旧实现把 skipped 算进 done_ok，且本轮无 ready 时兜底把 C 当独立层执行。"""
     dag_plan = json.dumps(
         {
@@ -1422,7 +1422,7 @@ async def test_plan_execute_dag_cancels_siblings_on_approval(settings):
 
 
 async def test_supervisor_integration_prompt_includes_conflict_arbitration(settings):
-    """面试点 #2：多专家报告冲突时，整合提示词带冲突仲裁条款——先列差异、
+    """多专家报告冲突时，整合提示词带冲突仲裁条款——先列差异、
     按来源权威性裁决、无法判定时如实告知分歧。单报告不带该条款（零开销）。"""
     from myagent.core.events import EventType
 
@@ -1493,11 +1493,11 @@ async def test_supervisor_single_report_omits_conflict_rule(settings):
     assert systems and all("冲突处理" not in s for s in systems), "单报告不应带冲突条款"
 
 
-# ───────────────────────── 面试缺口 #3：职责边界声明 + 上限可配置 ─────────────────────────
+# ───────────────────────── 职责边界声明 + 上限可配置 ─────────────────────────
 
 
 async def test_supervisor_limits_configurable_via_spec(settings):
-    """面试点 #3：max_handoffs/max_parallel 从 AgentSpec 读取（默认 3/4，yaml 可覆盖）。"""
+    """max_handoffs/max_parallel 从 AgentSpec 读取（默认 3/4，yaml 可覆盖）。"""
     from myagent.core.agents.loops import SupervisorLoop
     from myagent.core.events import EventEmitter
 
@@ -1559,11 +1559,11 @@ async def test_supervisor_roster_declares_role_boundaries(settings):
     assert any("职责：回答知识库问题" in s and "knowledge_search" in s for s in decide_systems), "roster 缺职责/工具边界声明"
 
 
-# ───────────────────────── 面试缺口 #4：run 级共享黑板 ─────────────────────────
+# ───────────────────────── run 级共享黑板 ─────────────────────────
 
 
 async def test_supervisor_blackboard_shared_across_handoffs(settings):
-    """面试点 #4：run 级共享黑板——子代理经共享 scratchpad 互见进展：handoff
+    """run 级共享黑板——子代理经共享 scratchpad 互见进展：handoff
     报告写入 scratchpad["blackboard"]，工具层（ctx.scratchpad 活引用）可直接读。"""
     kb = AgentSpec(name="kb_qa", mode="react", system_prompt="知识库助手", use_knowledge=False, max_steps=3)
     supervisor = AgentSpec(name="sup_bb", mode="supervisor", system_prompt="主管", subagents=["kb_qa"], max_steps=8)

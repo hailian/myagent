@@ -105,7 +105,7 @@ export function restoreCitationTokens(html: string, tokens: CitationToken[], cit
 }
 
 /**
- * 原文 spans 高亮（面试缺口 #11）：后端 provenance.resolve_citations 回填的
+ * 原文 spans 高亮：后端 provenance.resolve_citations 回填的
  * spans（被支撑结论的原文区间 [start, end]）在来源条目里高亮——鼠标悬停答案
  * 角标时用户能直接看到"结论对应原文哪一段"，而不是只有标题 + 片段 tooltip。
  *

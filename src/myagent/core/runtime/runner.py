@@ -481,14 +481,14 @@ class AgentRunner:
             # （cancel 返回 False、SSE 只剩 keepalive、3 条后会话 429）。
             loop = build_loop(self.services, spec, EventEmitter(run.id), subagents)
             if plan and not isinstance(loop, PlanExecuteLoop):
-                # 显式计划只对 plan_execute 有意义（面试缺口 #12）：投给 react/
+                # 显式计划只对 plan_execute 有意义：投给 react/
                 # supervisor 会被静默忽略——用户以为编排生效实际没有。fail-fast
                 # 让调用方（HTTP 层转 422）拿到可操作错误。
                 raise ValueError(f"explicit plan requires a plan_execute agent, got '{spec.mode}'")
             await self.store.create_run(run)
             session.messages.append(user_message(content))
             if plan:
-                # 用户显式编排的 DAG 计划（面试缺口 #12）：写入 scratchpad 复用
+                # 用户显式编排的 DAG 计划：写入 scratchpad 复用
                 # PlanExecuteLoop 的计划快照入口——从步骤 0 执行预置计划，跳过
                 # 规划 LLM 调用，但仍走 depends_on 波次调度/审批/预算/收尾。
                 # explicit 标记区分"新预置计划"与审批恢复快照（后者才有
@@ -1109,7 +1109,7 @@ class AgentRunner:
         resolution = resolve_citations(final_content, evidence) if (evidence is not None and final_content) else None
         run.citations = evidence.citations() if resolution is not None else result.citations
         if run.citations:
-            # 引用命中率计数（面试缺口 #19）：cited True/False 各计一次——
+            # 引用命中率计数：cited True/False 各计一次——
             # citation_hit_rate = cited/(cited+uncited)，命中率走低说明答案在脱离
             # 检索上下文作答（幻觉面扩大），可直接接告警
             metrics = getattr(self.services, "metrics", None)
@@ -1331,7 +1331,7 @@ class AgentRunner:
                 attributes={"run_id": run.id, "session_id": run.session_id, "steps": run.usage.get("steps", 0)},
             )
             tool_start: dict[str, float] = {}
-            # LLM 子 span（面试缺口 #18）：llm.request（#17 输入快照事件）标记调用
+            # LLM 子 span：llm.request（#17 输入快照事件）标记调用
             # 开始，message.completed 的 usage 载荷标记结束并带 token 属性——
             # 全链路 trace 里此前只有 run 总 span + tool.*，模型调用时长/成本不可见
             llm_starts: list[tuple[float, str]] = []
@@ -1575,7 +1575,7 @@ class AgentRunner:
         return await self.store.get_run(run.id) or run
 
     async def resume_run(self, run_id: str, *, wait: bool = False) -> RunRecord:
-        """崩溃/中断续跑（list.md 面试缺口 #5）：从持久化检查点恢复 failed run。
+        """崩溃/中断续跑：从持久化检查点恢复 failed run。
 
         检查点即事件流与会话历史：会话消息全量持久化（每次工具结果 add 进历史
         即落库）、run_events 存全过程、run.usage 存预算消耗——重启后按消息重建

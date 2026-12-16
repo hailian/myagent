@@ -1,5 +1,5 @@
 /**
- * ToolsView JSON Schema 动态表单（面试缺口 #6）：schema 驱动的调试面板——
+ * ToolsView JSON Schema 动态表单：schema 驱动的调试面板——
  * 渲染字段、required 校验、类型转换提交。fetch 打桩无网络。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";

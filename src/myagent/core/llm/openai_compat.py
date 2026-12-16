@@ -144,7 +144,7 @@ class OpenAICompatLLM(BaseLLM):
         parse_think_tags: bool = True,
         max_tokens_field: str = "max_tokens",  # "max_completion_tokens" for OpenAI reasoning models
         http_client: Any | None = None,
-        prompt_cache: bool = False,  # 前缀缓存断点（面试缺口 #13）：系统前缀加 cache_control
+        prompt_cache: bool = False,  # 前缀缓存断点：系统前缀加 cache_control
     ) -> None:
         super().__init__(
             model=model,
@@ -183,7 +183,7 @@ class OpenAICompatLLM(BaseLLM):
             "messages": openai_messages,
             "stream": stream,
         }
-        # 前缀缓存断点（面试缺口 #13）：给**最后一条系统消息**加 cache_control——
+        # 前缀缓存断点：给**最后一条系统消息**加 cache_control——
         # 系统提示 + 工具定义是每 run 前缀里最稳定最长的一段（persona/规则/工具
         # schema），多轮对话里它逐字节重复，标记后命中 KV 缓存（Anthropic 语义，
         # 经 OpenAI 兼容网关同样生效；不支持的端点忽略该字段）。
@@ -194,7 +194,7 @@ class OpenAICompatLLM(BaseLLM):
         for key in ("temperature", "top_p", "stop", "tool_choice"):
             if (value := getattr(merged, key)) is not None:
                 kwargs[key] = value
-        # 随机种子（面试缺口 #19）：固定 seed 后同输入同参数可复现——与 #17
+        # 随机种子：固定 seed 后同输入同参数可复现——与 #17
         # 输入快照组合成完整复现条件（拿快照 + seed 离线重放）
         if merged.seed is not None:
             kwargs["seed"] = merged.seed
