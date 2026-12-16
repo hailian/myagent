@@ -824,16 +824,16 @@ class AgentRunner:
                 }
                 # 停车持久化当时的证据台账：恢复时 adopt 接回原编号（原停车 citations 恒空）
                 run.citations = ctx.evidence.citations()
-                # Persist *before* fanning out: the client may POST its decision the
-                # moment the event arrives, and the endpoint must already see the parked status.
-                await self.store.update_run(run)
-                # approval.required 先 stage 入列、与事件一并落库**之后**才 flush（全库核对七
-                # 在线验证）：原实现 emit 即推流、事件表在其后的第二次 update_run 才提交——
-                # 客户端"见帧即 approve"与该提交并发时，decide_approval 的 get_run 读到
-                # 截断事件表，恢复 emitter 的 seq 种子偏低，恢复期所有 seq ≤ 停车已落库
-                # max 的事件被 update_run 的 seq>stored_max 过滤器静默丢弃（含批准执行的
-                # tool.call/tool.result 执行证据；真实 GLM 在线验证实测复现：run_events
-                # 只剩 parking 段与恢复的尾部 delta，批准执行的执行段永久丢失）。
+                # 停车状态与完整事件（含 approval.required）在**同一笔** update_run 落库，
+                # 落库完成后才 flush 推流（全库核对七 在线验证）。原实现在 stage 之前先
+                # update_run 落 parked 状态、再 update_run 补事件，两笔之间留下"状态已
+                # waiting_approval、事件却不完整"的窗口：客户端"见状态/帧即 approve"与
+                # 该窗口并发时 decide_approval 的 get_run 读到截断事件表，恢复 emitter
+                # 的 seq 种子偏低，恢复期事件被 update_run 的 seq>stored_max 过滤器静默
+                # 丢弃（含批准执行的 tool.call/tool.result；真实 GLM 在线验证实测复现：
+                # run_events 只剩 parking 段与恢复的尾部 delta，执行段永久丢失）。stage
+                # 立即分配 seq 并入内存序列、flush 才推流，故 stage→collect→单次
+                # update_run→flush 同时满足"轮询见状态即事件完整"与"收帧即状态可见"。
                 staged = loop.events.stage(
                     EventType.APPROVAL_REQUIRED,
                     {
@@ -1724,16 +1724,8 @@ class AgentRunner:
                 }
                 # 再次停车同样落台账（与 _execute_bound 停车分支同口径）
                 run.citations = ctx.evidence.citations()
-                # Persist *before* fanning out: the client may POST its decision the
-                # moment the event arrives, and the endpoint must already see the parked status.
-                await self.store.update_run(run)
-                # approval.required 先 stage 入列、与事件一并落库**之后**才 flush（全库核对七
-                # 在线验证）：原实现 emit 即推流、事件表在其后的第二次 update_run 才提交——
-                # 客户端"见帧即 approve"与该提交并发时，decide_approval 的 get_run 读到
-                # 截断事件表，恢复 emitter 的 seq 种子偏低，恢复期所有 seq ≤ 停车已落库
-                # max 的事件被 update_run 的 seq>stored_max 过滤器静默丢弃（含批准执行的
-                # tool.call/tool.result 执行证据；真实 GLM 在线验证实测复现：run_events
-                # 只剩 parking 段与恢复的尾部 delta，批准执行的执行段永久丢失）。
+                # 同首轮停车分支：状态与完整事件在**同一笔** update_run 落库后才 flush，
+                # 消除"状态已 waiting_approval、事件不完整"的窗口（见 _execute_bound 注释）。
                 staged = loop.events.stage(
                     EventType.APPROVAL_REQUIRED,
                     {
