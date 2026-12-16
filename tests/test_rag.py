@@ -1170,6 +1170,64 @@ async def test_qdrant_store_auto_dim_pagination_and_migration(tmp_path):
 
 
 @pytest.mark.skipif(not _qdrant_available(), reason="未安装 qdrant-client（qdrant extra）")
+def test_qdrant_get_chunks_and_prune_paginate(tmp_path):
+    """增量同步的 Qdrant 读路径必须翻页：get_chunks 取全部旧向量基线，
+    prune_chunks 能发现第一页之外的陈旧段落（单页 scroll 会静默漏掉）。"""
+    import contextlib
+    import gc
+
+    import numpy as np
+
+    from myagent.rag.qdrant_store import QdrantVectorStore
+
+    store = QdrantVectorStore(str(tmp_path / "q"), dim=8, page_size=10)
+    chunks = [
+        StoredChunk(
+            id=f"d:{i}", document_id="d", kb="kb", index=i, text=f"第 {i} 块", embedding=np.ones((8,), dtype=np.float32)
+        )
+        for i in range(25)
+    ]
+    assert store.add_chunks(chunks) == 25
+
+    # 包一层 scroll，强制每页最多 10 条并记下 offset —— 模拟服务端分页上限
+    class _CappedScroll:
+        def __init__(self, inner, cap=10):
+            self._inner = inner
+            self.cap = cap
+            self.offsets = []
+
+        def scroll(self, collection, *, scroll_filter=None, limit=None, offset=None, with_vectors=False, **kwargs):
+            self.offsets.append(offset)
+            return self._inner.scroll(
+                collection,
+                scroll_filter=scroll_filter,
+                limit=min(limit or self.cap, self.cap),
+                offset=offset,
+                with_vectors=with_vectors,
+                **kwargs,
+            )
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    capped = _CappedScroll(store._client)
+    store._client = capped
+
+    got = store.get_chunks("d")
+    assert len(got) == 25, "get_chunks 应翻页取回全部 25 块"
+    assert any(offset is not None for offset in capped.offsets), "必须发起过带 offset 的翻页请求"
+
+    # 只保留前 20 块 → 后 5 块应被 prune（单页实现只看前 10 块，什么也删不掉）
+    removed = store.prune_chunks("d", {f"d:{i}" for i in range(20)})
+    assert removed == 5
+
+    with contextlib.suppress(Exception):
+        store.close()
+    del store
+    gc.collect()
+
+
+@pytest.mark.skipif(not _qdrant_available(), reason="未安装 qdrant-client（qdrant extra）")
 async def test_qdrant_reembed_refills_all_kbs(tmp_path):
     """全库核对二 高-7：Qdrant 集合全库共享且维度强制——reembed 重建集合后必须用
     全库全部块回填、所有维度不匹配块一律重嵌（不受 kb 过滤限制）。原实现只回填

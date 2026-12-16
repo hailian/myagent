@@ -324,7 +324,7 @@ class QdrantVectorStore:
             flt.must.append(doc_cond)
         else:
             flt = Filter(must=[doc_cond])
-        points = self._client.scroll(_COLLECTION_CHUNKS, scroll_filter=flt, limit=500, with_vectors=True)[0]
+        points = self._scroll_all(_COLLECTION_CHUNKS, flt, with_vectors=True)
         out = []
         for point in points:
             payload = point.payload
@@ -370,7 +370,7 @@ class QdrantVectorStore:
             flt.must.append(doc_cond)
         else:
             flt = Filter(must=[doc_cond])
-        points = self._client.scroll(_COLLECTION_CHUNKS, scroll_filter=flt, limit=1000, with_vectors=False)[0]
+        points = self._scroll_all(_COLLECTION_CHUNKS, flt, with_vectors=False)
         stale = [
             str(uuid.uuid5(uuid.NAMESPACE_URL, p.payload.get("chunk_id", "")))
             for p in points
